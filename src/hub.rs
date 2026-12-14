@@ -492,6 +492,7 @@ mod tests {
             token: "secret".to_string(),
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions,
+            allow_danger_full_access: false,
             max_concurrent_dsh_jobs: 10,
             adb_model: "TEST-MODEL".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),

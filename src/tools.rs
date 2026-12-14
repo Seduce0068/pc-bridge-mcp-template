@@ -9,7 +9,7 @@ use std::time::Duration;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-pub fn tool_definitions(allow_actions: bool) -> Vec<Value> {
+pub fn tool_definitions(allow_actions: bool, allow_danger_full_access: bool) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "pc.system_status",
@@ -228,7 +228,7 @@ pub fn tool_definitions(allow_actions: bool) -> Vec<Value> {
                     "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp)" },
                     "permission_mode": {
                         "type": "string",
-                        "enum": ["read-only", "workspace-write", "danger-full-access"],
+                        "enum": permission_mode_enum(allow_danger_full_access),
                         "default": "workspace-write"
                     },
                     "timeout_secs": { "type": "integer", "minimum": 30, "maximum": 1800, "default": 600 },
@@ -273,6 +273,14 @@ pub fn tool_definitions(allow_actions: bool) -> Vec<Value> {
     }
 
     tools
+}
+
+fn permission_mode_enum(allow_danger_full_access: bool) -> Vec<Value> {
+    let mut modes = vec![json!("read-only"), json!("workspace-write")];
+    if allow_danger_full_access {
+        modes.push(json!("danger-full-access"));
+    }
+    modes
 }
 
 pub fn call_tool(name: &str, args: &Value, config: &Config) -> Result<String, String> {
@@ -1122,6 +1130,7 @@ mod tests {
             token: "secret".to_string(),
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions,
+            allow_danger_full_access: false,
             max_concurrent_dsh_jobs: 10,
             adb_model: "TEST-MODEL".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),
@@ -1134,7 +1143,7 @@ mod tests {
 
     #[test]
     fn test_phase1_excludes_and_blocks_open_url() {
-        let tools = tool_definitions(false);
+        let tools = tool_definitions(false, false);
         assert_eq!(tools.len(), 12);
         assert!(tools.iter().all(|t| t["name"] != "phone.open_url"));
         assert!(tools.iter().all(|t| t["name"] != "hub.log_event"));
@@ -1143,7 +1152,7 @@ mod tests {
         assert!(tools.iter().all(|t| t["name"] != "pc.dsh_run_status"));
         assert!(tools.iter().all(|t| t["name"] != "pc.dsh_run_cancel"));
 
-        let action_tools = tool_definitions(true);
+        let action_tools = tool_definitions(true, false);
         assert!(action_tools.iter().any(|t| t["name"] == "pc.dsh_run_start"));
         assert!(
             action_tools
@@ -1189,6 +1198,36 @@ mod tests {
         let err =
             call_tool("pc.dsh_run_cancel", &json!({ "job_id": "dsh-1-1" }), &cfg).unwrap_err();
         assert!(err.contains("action disabled (Phase 1)"));
+    }
+
+    #[test]
+    fn test_dsh_run_start_permission_mode_enum_reflects_danger_flag() {
+        fn permission_modes(allow_danger_full_access: bool) -> Vec<String> {
+            let tools = tool_definitions(true, allow_danger_full_access);
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == "pc.dsh_run_start")
+                .expect("pc.dsh_run_start present when actions enabled");
+            tool["inputSchema"]["properties"]["permission_mode"]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        }
+
+        assert_eq!(
+            permission_modes(false),
+            vec!["read-only".to_string(), "workspace-write".to_string()]
+        );
+        assert_eq!(
+            permission_modes(true),
+            vec![
+                "read-only".to_string(),
+                "workspace-write".to_string(),
+                "danger-full-access".to_string()
+            ]
+        );
     }
 
     #[test]

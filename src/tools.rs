@@ -106,7 +106,7 @@ pub fn tool_definitions(allow_actions: bool) -> Vec<Value> {
         }),
         json!({
             "name": "phone.status",
-            "description": "Get Galaxy S26 Ultra (SM-S948Q) battery, display, foreground app via wireless ADB (LAN) plus HA Companion & Muse node status.",
+            "description": "Get Android device battery, display, foreground app via ADB plus HA Companion & Muse node status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -721,9 +721,10 @@ fn find_target_adb_device(preferred_model: &str) -> Result<Option<AdbDevice>, St
         });
     }
 
-    if let Some(found) = devices
-        .iter()
-        .position(|d| !d.model.is_empty() && normalize_model_name(&d.model) == target_norm)
+    if !target_norm.is_empty()
+        && let Some(found) = devices
+            .iter()
+            .position(|d| !d.model.is_empty() && normalize_model_name(&d.model) == target_norm)
     {
         return Ok(Some(devices.remove(found)));
     }
@@ -1121,7 +1122,8 @@ mod tests {
             token: "secret".to_string(),
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions,
-            adb_model: "SM-S948Q".to_string(),
+            max_concurrent_dsh_jobs: 10,
+            adb_model: "TEST-MODEL".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),
             ha_token_file: PathBuf::from("/nonexistent"),
             ntfy_topic: None,
@@ -1167,7 +1169,7 @@ mod tests {
             "hub.log_event",
             &json!({
                 "harness": "dsh",
-                "repo": "<owner>/agent-hub",
+                "repo": "example/agent-hub",
                 "action": "collect",
                 "status": "ok",
                 "summary": "test"
@@ -1191,8 +1193,8 @@ mod tests {
 
     #[test]
     fn test_normalize_model_name() {
-        assert_eq!(normalize_model_name("SM-S948Q"), "sm_s948q");
-        assert_eq!(normalize_model_name("SM_S948Q"), "sm_s948q");
+        assert_eq!(normalize_model_name("TEST-MODEL"), "test_model");
+        assert_eq!(normalize_model_name("TEST_MODEL"), "test_model");
     }
 
     #[test]

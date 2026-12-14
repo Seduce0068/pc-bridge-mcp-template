@@ -15,8 +15,7 @@ const MIN_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
 const MAX_TIMEOUT_SECS: u64 = 1800;
 const MAX_ADD_DIRS: usize = 4;
-const MAX_CONCURRENT_JOBS: usize = 2;
-const MAX_RETAINED_JOBS: usize = 20;
+const MAX_RETAINED_JOBS: usize = 32;
 const MAX_JOB_OUTPUT_BYTES: usize = 256 * 1024;
 const MIN_TAIL_BYTES: usize = 256;
 const DEFAULT_TAIL_BYTES: usize = 16 * 1024;
@@ -267,13 +266,15 @@ struct SpawnSpec {
 fn spawn_job_in_registry(
     registry: &Mutex<JobRegistry>,
     spec: SpawnSpec,
+    max_concurrent_jobs: usize,
 ) -> Result<Arc<JobRecord>, String> {
     let mut reg = registry
         .lock()
         .map_err(|_| "dsh job registry lock poisoned".to_string())?;
-    if reg.running_count() >= MAX_CONCURRENT_JOBS {
+    let limit = max_concurrent_jobs.max(1);
+    if reg.running_count() >= limit {
         return Err(format!(
-            "too many concurrent dsh jobs (max {MAX_CONCURRENT_JOBS}); wait or cancel an active job"
+            "too many concurrent dsh jobs (max {limit}); wait or cancel an active job"
         ));
     }
 
@@ -485,6 +486,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
             timeout_secs,
             set_node_options: true,
         },
+        config.max_concurrent_dsh_jobs,
     )?;
 
     Ok(json!({
@@ -741,6 +743,7 @@ mod tests {
                 timeout_secs: 5,
                 set_node_options: false,
             },
+            2,
         )
         .unwrap();
 
@@ -765,6 +768,7 @@ mod tests {
                 timeout_secs: 30,
                 set_node_options: false,
             },
+            2,
         )
         .unwrap();
 
@@ -792,6 +796,7 @@ mod tests {
                 timeout_secs: 1,
                 set_node_options: false,
             },
+            2,
         )
         .unwrap();
 
@@ -814,6 +819,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
             },
+            2,
         )
         .unwrap();
         let j2 = spawn_job_in_registry(
@@ -827,6 +833,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
             },
+            2,
         )
         .unwrap();
 
@@ -841,6 +848,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
             },
+            2,
         )
         .err()
         .expect("3rd concurrent job must fail");

@@ -492,7 +492,8 @@ mod tests {
             token: "secret".to_string(),
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions,
-            adb_model: "SM-S948Q".to_string(),
+            max_concurrent_dsh_jobs: 10,
+            adb_model: "TEST-MODEL".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),
             ha_token_file: PathBuf::from("/nonexistent"),
             ntfy_topic: None,
@@ -509,7 +510,7 @@ mod tests {
             &config,
             &json!({
                 "harness": "dsh",
-                "repo": "<owner>/agent-hub",
+                "repo": "example/agent-hub",
                 "action": "collect",
                 "status": "ok",
                 "summary": "test"
@@ -528,7 +529,7 @@ mod tests {
             &config,
             &json!({
                 "harness": "dsh",
-                "repo": "<owner>/agent-hub",
+                "repo": "example/agent-hub",
                 "action": "collect",
                 "status": "ok",
                 "summary": "dsh=active"
@@ -552,7 +553,7 @@ mod tests {
             &config,
             &json!({
                 "harness": "dsh",
-                "repo": "<owner>/agent-hub",
+                "repo": "example/agent-hub",
                 "action": "collect",
                 "status": "ok",
                 "summary": "Authorization: Bearer abc"

@@ -5,18 +5,40 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub const DEFAULT_MAX_CONCURRENT_DSH_JOBS: usize = 10;
+pub const MIN_MAX_CONCURRENT_DSH_JOBS: usize = 1;
+pub const MAX_MAX_CONCURRENT_DSH_JOBS: usize = 32;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: String,
     pub token: String,
     pub allowed_roots: Vec<PathBuf>,
     pub allow_actions: bool,
+    pub max_concurrent_dsh_jobs: usize,
     pub adb_model: String,
     pub ha_url: String,
     pub ha_token_file: PathBuf,
     pub ntfy_topic: Option<String>,
     pub audit_log_path: PathBuf,
     pub hub_root: PathBuf,
+}
+
+pub fn parse_max_concurrent_dsh_jobs(raw: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_MAX_CONCURRENT_DSH_JOBS);
+    };
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        format!(
+            "PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS must be an integer between {MIN_MAX_CONCURRENT_DSH_JOBS} and {MAX_MAX_CONCURRENT_DSH_JOBS}"
+        )
+    })?;
+    if !(MIN_MAX_CONCURRENT_DSH_JOBS..=MAX_MAX_CONCURRENT_DSH_JOBS).contains(&parsed) {
+        return Err(format!(
+            "PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS must be between {MIN_MAX_CONCURRENT_DSH_JOBS} and {MAX_MAX_CONCURRENT_DSH_JOBS}"
+        ));
+    }
+    Ok(parsed)
 }
 
 impl Config {
@@ -54,11 +76,12 @@ impl Config {
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| expand_tilde(s.trim(), &home))
                 .collect(),
-            _ => vec![
-                home.join("work"),
-                home.join("document/deepseek-harness/default-workspace"),
-                home.join(".agents/references"),
-            ],
+            _ => {
+                return Err(
+                    "PC_BRIDGE_ALLOWED_ROOTS must be set (colon-separated directory paths)"
+                        .to_string(),
+                );
+            }
         };
 
         let mut allowed_roots = Vec::new();
@@ -75,7 +98,15 @@ impl Config {
             env::var("PC_BRIDGE_ALLOW_ACTIONS").ok().as_deref(),
             Some("true") | Some("1")
         );
-        let adb_model = env::var("PC_BRIDGE_ADB_MODEL").unwrap_or_else(|_| "SM-S948Q".to_string());
+        let max_concurrent_dsh_jobs = parse_max_concurrent_dsh_jobs(
+            env::var("PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS")
+                .ok()
+                .as_deref(),
+        )?;
+        let adb_model = env::var("PC_BRIDGE_ADB_MODEL")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let ha_url =
             env::var("PC_BRIDGE_HA_URL").unwrap_or_else(|_| "http://127.0.0.1:8123".to_string());
         let ha_token_file = match env::var("PC_BRIDGE_HA_TOKEN_FILE") {
@@ -109,6 +140,7 @@ impl Config {
             token,
             allowed_roots,
             allow_actions,
+            max_concurrent_dsh_jobs,
             adb_model,
             ha_url,
             ha_token_file,
@@ -410,18 +442,18 @@ mod tests {
     #[test]
     fn test_sensitive_path_detection() {
         assert!(is_sensitive_path(Path::new(
-            "/home/user/.cloudflared/token"
+            "/home/tester/.cloudflared/token"
         )));
-        assert!(is_sensitive_path(Path::new("/home/user/proj/.env")));
-        assert!(is_sensitive_path(Path::new("/home/user/proj/.env.local")));
+        assert!(is_sensitive_path(Path::new("/home/tester/proj/.env")));
+        assert!(is_sensitive_path(Path::new("/home/tester/proj/.env.local")));
         assert!(is_sensitive_path(Path::new(
-            "/home/user/.config/opencode/secrets/gemini.key"
+            "/home/tester/.config/opencode/secrets/gemini.key"
         )));
         assert!(is_sensitive_path(Path::new(
-            "/home/user/.dsh/.credentials.yaml"
+            "/home/tester/.dsh/.credentials.yaml"
         )));
         assert!(!is_sensitive_path(Path::new(
-            "/home/user/work/README.md"
+            "/home/tester/workspace/README.md"
         )));
     }
 
@@ -504,7 +536,8 @@ mod tests {
             token: "bridge-tok-99999999".to_string(),
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions: false,
-            adb_model: "SM-S948Q".to_string(),
+            max_concurrent_dsh_jobs: DEFAULT_MAX_CONCURRENT_DSH_JOBS,
+            adb_model: "TEST-MODEL".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),
             ha_token_file: PathBuf::from("/nonexistent"),
             ntfy_topic: Some("private-topic-xyz".to_string()),
@@ -539,5 +572,24 @@ mod tests {
             PathBuf::from("~other/docs")
         );
         assert_eq!(expand_tilde("/tmp/x", home), PathBuf::from("/tmp/x"));
+    }
+
+    #[test]
+    fn test_parse_max_concurrent_dsh_jobs() {
+        assert_eq!(
+            parse_max_concurrent_dsh_jobs(None).unwrap(),
+            DEFAULT_MAX_CONCURRENT_DSH_JOBS
+        );
+        assert_eq!(
+            parse_max_concurrent_dsh_jobs(Some("  ")).unwrap(),
+            DEFAULT_MAX_CONCURRENT_DSH_JOBS
+        );
+        assert_eq!(parse_max_concurrent_dsh_jobs(Some("1")).unwrap(), 1);
+        assert_eq!(parse_max_concurrent_dsh_jobs(Some("6")).unwrap(), 6);
+        assert_eq!(parse_max_concurrent_dsh_jobs(Some("10")).unwrap(), 10);
+        assert_eq!(parse_max_concurrent_dsh_jobs(Some("32")).unwrap(), 32);
+        assert!(parse_max_concurrent_dsh_jobs(Some("0")).is_err());
+        assert!(parse_max_concurrent_dsh_jobs(Some("33")).is_err());
+        assert!(parse_max_concurrent_dsh_jobs(Some("abc")).is_err());
     }
 }

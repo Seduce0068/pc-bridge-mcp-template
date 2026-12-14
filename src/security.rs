@@ -442,18 +442,18 @@ mod tests {
     #[test]
     fn test_sensitive_path_detection() {
         assert!(is_sensitive_path(Path::new(
-            "/home/tester/.cloudflared/token"
+            "/home/<user>/.cloudflared/token"
         )));
-        assert!(is_sensitive_path(Path::new("/home/tester/proj/.env")));
-        assert!(is_sensitive_path(Path::new("/home/tester/proj/.env.local")));
+        assert!(is_sensitive_path(Path::new("/home/<user>/proj/.env")));
+        assert!(is_sensitive_path(Path::new("/home/<user>/proj/.env.local")));
         assert!(is_sensitive_path(Path::new(
-            "/home/tester/.config/opencode/secrets/gemini.key"
+            "/home/<user>/.config/opencode/secrets/gemini.key"
         )));
         assert!(is_sensitive_path(Path::new(
-            "/home/tester/.dsh/.credentials.yaml"
+            "/home/<user>/.dsh/.credentials.yaml"
         )));
         assert!(!is_sensitive_path(Path::new(
-            "/home/tester/workspace/README.md"
+            "/home/<user>/workspace/README.md"
         )));
     }
 
@@ -561,11 +561,11 @@ mod tests {
 
     #[test]
     fn test_expand_tilde() {
-        let home = Path::new("/home/tester");
-        assert_eq!(expand_tilde("~", home), PathBuf::from("/home/tester"));
+        let home = Path::new("/home/<user>");
+        assert_eq!(expand_tilde("~", home), PathBuf::from("/home/<user>"));
         assert_eq!(
             expand_tilde("~/docs/a.txt", home),
-            PathBuf::from("/home/tester/docs/a.txt")
+            PathBuf::from("/home/<user>/docs/a.txt")
         );
         assert_eq!(
             expand_tilde("~other/docs", home),

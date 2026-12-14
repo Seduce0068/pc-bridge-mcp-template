@@ -15,6 +15,7 @@ pub struct Config {
     pub token: String,
     pub allowed_roots: Vec<PathBuf>,
     pub allow_actions: bool,
+    pub allow_danger_full_access: bool,
     pub max_concurrent_dsh_jobs: usize,
     pub adb_model: String,
     pub ha_url: String,
@@ -98,6 +99,12 @@ impl Config {
             env::var("PC_BRIDGE_ALLOW_ACTIONS").ok().as_deref(),
             Some("true") | Some("1")
         );
+        let allow_danger_full_access = matches!(
+            env::var("PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS")
+                .ok()
+                .as_deref(),
+            Some("true") | Some("1")
+        );
         let max_concurrent_dsh_jobs = parse_max_concurrent_dsh_jobs(
             env::var("PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS")
                 .ok()
@@ -140,6 +147,7 @@ impl Config {
             token,
             allowed_roots,
             allow_actions,
+            allow_danger_full_access,
             max_concurrent_dsh_jobs,
             adb_model,
             ha_url,
@@ -442,18 +450,18 @@ mod tests {
     #[test]
     fn test_sensitive_path_detection() {
         assert!(is_sensitive_path(Path::new(
-            "/home/<user>/.cloudflared/token"
+            "/home/tester/.cloudflared/token"
         )));
-        assert!(is_sensitive_path(Path::new("/home/<user>/proj/.env")));
-        assert!(is_sensitive_path(Path::new("/home/<user>/proj/.env.local")));
+        assert!(is_sensitive_path(Path::new("/home/tester/proj/.env")));
+        assert!(is_sensitive_path(Path::new("/home/tester/proj/.env.local")));
         assert!(is_sensitive_path(Path::new(
-            "/home/<user>/.config/opencode/secrets/gemini.key"
+            "/home/tester/.config/opencode/secrets/gemini.key"
         )));
         assert!(is_sensitive_path(Path::new(
-            "/home/<user>/.dsh/.credentials.yaml"
+            "/home/tester/.dsh/.credentials.yaml"
         )));
         assert!(!is_sensitive_path(Path::new(
-            "/home/<user>/workspace/README.md"
+            "/home/tester/workspace/README.md"
         )));
     }
 
@@ -536,6 +544,7 @@ mod tests {
             token: "bridge-tok-99999999".to_string(),
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions: false,
+            allow_danger_full_access: false,
             max_concurrent_dsh_jobs: DEFAULT_MAX_CONCURRENT_DSH_JOBS,
             adb_model: "TEST-MODEL".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),
@@ -561,11 +570,11 @@ mod tests {
 
     #[test]
     fn test_expand_tilde() {
-        let home = Path::new("/home/<user>");
-        assert_eq!(expand_tilde("~", home), PathBuf::from("/home/<user>"));
+        let home = Path::new("/home/tester");
+        assert_eq!(expand_tilde("~", home), PathBuf::from("/home/tester"));
         assert_eq!(
             expand_tilde("~/docs/a.txt", home),
-            PathBuf::from("/home/<user>/docs/a.txt")
+            PathBuf::from("/home/tester/docs/a.txt")
         );
         assert_eq!(
             expand_tilde("~other/docs", home),

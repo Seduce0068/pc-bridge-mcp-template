@@ -3,8 +3,10 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::env;
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -20,6 +22,8 @@ const MAX_JOB_OUTPUT_BYTES: usize = 256 * 1024;
 const MIN_TAIL_BYTES: usize = 256;
 const DEFAULT_TAIL_BYTES: usize = 16 * 1024;
 const MAX_TAIL_BYTES: usize = 64 * 1024;
+const GROUP_TERM_GRACE: Duration = Duration::from_millis(500);
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobStatus {
@@ -124,12 +128,16 @@ impl JobRecord {
 
 struct JobRegistry {
     jobs: VecDeque<Arc<JobRecord>>,
+    reserved_slots: usize,
+    shutting_down: bool,
 }
 
 impl JobRegistry {
     fn new() -> Self {
         Self {
             jobs: VecDeque::new(),
+            reserved_slots: 0,
+            shutting_down: false,
         }
     }
 
@@ -143,6 +151,10 @@ impl JobRegistry {
                     .unwrap_or(false)
             })
             .count()
+    }
+
+    fn occupied_slots(&self) -> usize {
+        self.reserved_slots + self.running_count()
     }
 
     fn prune_finished(&mut self) {
@@ -182,11 +194,23 @@ fn next_job_id() -> String {
     format!("dsh-{secs}-{seq}")
 }
 
-fn validate_permission_mode(raw: &str) -> Result<&'static str, String> {
+fn validate_permission_mode(
+    raw: &str,
+    allow_danger_full_access: bool,
+) -> Result<&'static str, String> {
     match raw {
         "read-only" => Ok("read-only"),
         "workspace-write" => Ok("workspace-write"),
-        "danger-full-access" => Ok("danger-full-access"),
+        "danger-full-access" => {
+            if allow_danger_full_access {
+                Ok("danger-full-access")
+            } else {
+                Err(
+                    "permission_mode 'danger-full-access' is disabled (set PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true to enable)"
+                        .to_string(),
+                )
+            }
+        }
         _ => Err(
             "permission_mode must be one of: read-only, workspace-write, danger-full-access"
                 .to_string(),
@@ -263,33 +287,271 @@ struct SpawnSpec {
     set_node_options: bool,
 }
 
+// INVARIANT: jobs are spawned with process_group(0) on Unix, so the child
+// pid is also its process-group id. Signalling `-pgid` therefore reaches the
+// leader and every descendant that stayed in the group (grandchildren).
+// Descendants that explicitly detach into a new session/group (e.g. `setsid`)
+// are outside PGID containment and rely on systemd cgroup cleanup on stop.
+// `unsafe` is forbidden in this crate, so group signalling goes through the
+// external `kill` utility (procps-ng) instead of libc `killpg`.
+#[cfg(unix)]
+fn signal_process_group(pgid: i32, signal: &str) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    for program in ["/bin/kill", "/usr/bin/kill"] {
+        match Command::new(program)
+            .arg(format!("-{signal}"))
+            .arg("--")
+            .arg(format!("-{pgid}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => return status.success(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                if signal != "0" {
+                    eprintln!(
+                        "WARN: pc-bridge-mcp failed to invoke {program} -{signal} -- -{pgid}: {e}; falling back to leader-only kill"
+                    );
+                }
+                return false;
+            }
+        }
+    }
+    if signal != "0" {
+        eprintln!(
+            "WARN: pc-bridge-mcp could not find /bin/kill or /usr/bin/kill for -{signal} -- -{pgid}; falling back to leader-only kill"
+        );
+    }
+    false
+}
+
+#[cfg(unix)]
+fn process_group_alive(pgid: i32) -> bool {
+    signal_process_group(pgid, "0")
+}
+
+fn terminate_child_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = i32::try_from(child.id()).unwrap_or(-1);
+        if pgid > 1 && signal_process_group(pgid, "TERM") {
+            let deadline = Instant::now() + GROUP_TERM_GRACE;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            // The leader may have died from TERM while a grandchild ignored
+            // it, or the leader itself ignored TERM. Escalate the whole
+            // group to KILL if anything in it is still alive.
+            if process_group_alive(pgid) {
+                let _ = signal_process_group(pgid, "KILL");
+            }
+            let _ = child.wait();
+            return;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct SlotReservation<'a> {
+    registry: &'a Mutex<JobRegistry>,
+    active: bool,
+}
+
+impl SlotReservation<'_> {
+    fn release(&mut self, reg: &mut JobRegistry) {
+        if self.active {
+            reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for SlotReservation<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        match self.registry.lock() {
+            Ok(mut reg) => {
+                reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
+            }
+            Err(poisoned) => {
+                let mut reg = poisoned.into_inner();
+                reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
+            }
+        }
+    }
+}
+
+fn reserve_slot<'a>(
+    registry: &'a Mutex<JobRegistry>,
+    max_concurrent_jobs: usize,
+) -> Result<SlotReservation<'a>, String> {
+    let mut reg = registry
+        .lock()
+        .map_err(|_| "dsh job registry lock poisoned".to_string())?;
+    if reg.shutting_down {
+        return Err("server is shutting down; cannot start new dsh jobs".to_string());
+    }
+    let limit = max_concurrent_jobs.max(1);
+    if reg.occupied_slots() >= limit {
+        return Err(format!(
+            "too many concurrent dsh jobs (max {limit}); wait or cancel an active job"
+        ));
+    }
+    reg.reserved_slots += 1;
+    Ok(SlotReservation {
+        registry,
+        active: true,
+    })
+}
+
+fn publish_job_in_registry(
+    registry: &Mutex<JobRegistry>,
+    record: &Arc<JobRecord>,
+    reservation: &mut SlotReservation<'_>,
+    child: &mut Child,
+) -> Result<(), String> {
+    let shutting_down = {
+        let mut reg = match registry.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                terminate_child_group(child);
+                return Err("dsh job registry lock poisoned".to_string());
+            }
+        };
+        if reg.shutting_down {
+            true
+        } else {
+            reg.prune_finished();
+            reg.jobs.push_back(Arc::clone(record));
+            reservation.release(&mut reg);
+            false
+        }
+    };
+    if shutting_down {
+        // Keep `reservation` active until `terminate_child_group` finishes so
+        // `shutdown_jobs_in_registry` waits for this in-flight child to be reaped.
+        terminate_child_group(child);
+        return Err("server is shutting down; aborted newly spawned dsh job".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShutdownReport {
+    pub(crate) requested: usize,
+    pub(crate) stopped: usize,
+    pub(crate) still_running: Vec<String>,
+    pub(crate) remaining_in_flight_spawns: usize,
+}
+
+fn shutdown_jobs_in_registry(registry: &Mutex<JobRegistry>, grace: Duration) -> ShutdownReport {
+    let running: Vec<Arc<JobRecord>> = {
+        let mut reg = match registry.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        reg.shutting_down = true;
+        reg.jobs
+            .iter()
+            .filter(|job| {
+                job.state
+                    .lock()
+                    .map(|s| !s.status.is_terminal())
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    };
+    let requested = running.len();
+    for job in &running {
+        job.cancel_requested.store(true, Ordering::Relaxed);
+    }
+    let deadline = Instant::now() + grace;
+    loop {
+        let any_running = running.iter().any(|job| {
+            job.state
+                .lock()
+                .map(|s| !s.status.is_terminal())
+                .unwrap_or(false)
+        });
+        let in_flight = match registry.lock() {
+            Ok(reg) => reg.reserved_slots,
+            Err(poisoned) => poisoned.into_inner().reserved_slots,
+        };
+        if (!any_running && in_flight == 0) || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let still_running: Vec<String> = running
+        .iter()
+        .filter(|job| {
+            job.state
+                .lock()
+                .map(|s| !s.status.is_terminal())
+                .unwrap_or(false)
+        })
+        .map(|job| job.id.clone())
+        .collect();
+    let stopped = requested.saturating_sub(still_running.len());
+    let remaining_in_flight_spawns = match registry.lock() {
+        Ok(reg) => reg.reserved_slots,
+        Err(poisoned) => poisoned.into_inner().reserved_slots,
+    };
+    ShutdownReport {
+        requested,
+        stopped,
+        still_running,
+        remaining_in_flight_spawns,
+    }
+}
+
+pub(crate) fn shutdown_all_running_jobs(grace: Duration) -> ShutdownReport {
+    shutdown_jobs_in_registry(global_registry(), grace)
+}
+
 fn spawn_job_in_registry(
     registry: &Mutex<JobRegistry>,
     spec: SpawnSpec,
     max_concurrent_jobs: usize,
 ) -> Result<Arc<JobRecord>, String> {
-    let mut reg = registry
-        .lock()
-        .map_err(|_| "dsh job registry lock poisoned".to_string())?;
-    let limit = max_concurrent_jobs.max(1);
-    if reg.running_count() >= limit {
-        return Err(format!(
-            "too many concurrent dsh jobs (max {limit}); wait or cancel an active job"
-        ));
-    }
+    // Phase 1 (short lock): reserve a slot, then release the registry lock
+    // before spawning so a slow spawn/stdin write cannot block other jobs.
+    // The reservation guard frees the slot on any early return (RAII).
+    let mut reservation = reserve_slot(registry, max_concurrent_jobs)?;
 
+    // Phase 2 (no registry lock held): build and spawn the child. On Unix
+    // process_group(0) gives the child its own process group (pgid == pid).
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
     if spec.set_node_options
         && let Some(node_opts) = build_node_options()
     {
         cmd.env("NODE_OPTIONS", node_opts);
     }
 
+    let started_at = Instant::now();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", spec.program))?;
@@ -298,17 +560,22 @@ fn spawn_job_in_registry(
         let _ = stdin.write_all(&spec.stdin_data);
     }
 
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| format!("{}: stdout unavailable", spec.program))?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .ok_or_else(|| format!("{}: stderr unavailable", spec.program))?;
+    let stdout_pipe = match child.stdout.take() {
+        Some(pipe) => pipe,
+        None => {
+            terminate_child_group(&mut child);
+            return Err(format!("{}: stdout unavailable", spec.program));
+        }
+    };
+    let stderr_pipe = match child.stderr.take() {
+        Some(pipe) => pipe,
+        None => {
+            terminate_child_group(&mut child);
+            return Err(format!("{}: stderr unavailable", spec.program));
+        }
+    };
 
     let job_id = next_job_id();
-    let started_at = Instant::now();
     let state = Arc::new(Mutex::new(JobState {
         status: JobStatus::Running,
         exit_code: None,
@@ -331,9 +598,10 @@ fn spawn_job_in_registry(
         cancel_requested: Arc::clone(&cancel_requested),
     });
 
-    reg.prune_finished();
-    reg.jobs.push_back(Arc::clone(&record));
-    drop(reg);
+    // Phase 3 (short lock): publish the job and convert the reservation in
+    // the same critical section so the slot is never lost or double-counted.
+    // If shutdown started during Phase 2, abort and terminate the child group.
+    publish_job_in_registry(registry, &record, &mut reservation, &mut child)?;
 
     let t_out = thread::spawn(move || read_stream_into(stdout_pipe, stdout));
     let t_err = thread::spawn(move || read_stream_into(stderr_pipe, stderr));
@@ -342,8 +610,7 @@ fn spawn_job_in_registry(
     thread::spawn(move || {
         let (final_status, exit_code, err_msg) = loop {
             if cancel_requested.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_group(&mut child);
                 break (JobStatus::Cancelled, None, None);
             }
             match child.try_wait() {
@@ -358,8 +625,7 @@ fn spawn_job_in_registry(
                 }
                 Ok(None) => {
                     if started_at.elapsed() >= timeout {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        terminate_child_group(&mut child);
                         break (
                             JobStatus::TimedOut,
                             None,
@@ -369,8 +635,7 @@ fn spawn_job_in_registry(
                     thread::sleep(Duration::from_millis(100));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_group(&mut child);
                     break (
                         JobStatus::Failed,
                         None,
@@ -434,7 +699,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         .get("permission_mode")
         .and_then(|v| v.as_str())
         .unwrap_or("workspace-write");
-    let permission_mode = validate_permission_mode(mode_raw)?;
+    let permission_mode = validate_permission_mode(mode_raw, config.allow_danger_full_access)?;
     let timeout_secs = parse_timeout_secs(args)?;
 
     let mut add_dirs = Vec::new();
@@ -646,17 +911,72 @@ mod tests {
 
     #[test]
     fn test_validate_permission_mode() {
-        assert_eq!(validate_permission_mode("read-only").unwrap(), "read-only");
         assert_eq!(
-            validate_permission_mode("workspace-write").unwrap(),
+            validate_permission_mode("read-only", false).unwrap(),
+            "read-only"
+        );
+        assert_eq!(
+            validate_permission_mode("read-only", true).unwrap(),
+            "read-only"
+        );
+        assert_eq!(
+            validate_permission_mode("workspace-write", false).unwrap(),
             "workspace-write"
         );
         assert_eq!(
-            validate_permission_mode("danger-full-access").unwrap(),
+            validate_permission_mode("workspace-write", true).unwrap(),
+            "workspace-write"
+        );
+        assert_eq!(
+            validate_permission_mode("danger-full-access", true).unwrap(),
             "danger-full-access"
         );
-        assert!(validate_permission_mode("full-access").is_err());
-        assert!(validate_permission_mode("auto").is_err());
+        assert!(validate_permission_mode("full-access", true).is_err());
+        assert!(validate_permission_mode("auto", true).is_err());
+        assert!(validate_permission_mode("full-access", false).is_err());
+    }
+
+    fn dummy_dsh_config(allow_danger_full_access: bool) -> Config {
+        Config {
+            bind: "127.0.0.1:8088".to_string(),
+            token: "secret".to_string(),
+            allowed_roots: vec![PathBuf::from("/tmp")],
+            allow_actions: true,
+            allow_danger_full_access,
+            max_concurrent_dsh_jobs: 10,
+            adb_model: "TEST-MODEL".to_string(),
+            ha_url: "http://127.0.0.1:8123".to_string(),
+            ha_token_file: PathBuf::from("/nonexistent"),
+            ntfy_topic: None,
+            audit_log_path: PathBuf::from("/tmp/pc-bridge-dsh-test-audit.jsonl"),
+            hub_root: PathBuf::from("/tmp/pc-bridge-dsh-test-hub"),
+        }
+    }
+
+    #[test]
+    fn test_danger_full_access_rejected_when_not_allowed() {
+        let err = validate_permission_mode("danger-full-access", false).unwrap_err();
+        assert_eq!(
+            err,
+            "permission_mode 'danger-full-access' is disabled (set PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true to enable)"
+        );
+
+        assert_eq!(
+            validate_permission_mode("danger-full-access", true).unwrap(),
+            "danger-full-access"
+        );
+    }
+
+    #[test]
+    fn test_dsh_run_start_rejects_danger_full_access_when_disabled() {
+        let cfg = dummy_dsh_config(false);
+        let err = dsh_run_start(
+            &json!({ "prompt": "hello", "permission_mode": "danger-full-access" }),
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(err.contains("permission_mode 'danger-full-access' is disabled"));
+        assert!(err.contains("PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true"));
     }
 
     #[test]
@@ -858,5 +1178,386 @@ mod tests {
         let _ = dsh_run_cancel_in_registry(&registry, &json!({ "job_id": j2.id }));
         let _ = wait_until_terminal(&registry, &j1.id);
         let _ = wait_until_terminal(&registry, &j2.id);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 1..)) else {
+            return false;
+        };
+        let Some(state) = after_comm.split_whitespace().next() else {
+            return false;
+        };
+        !matches!(state, "Z" | "X" | "x")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_pid_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !pid_alive(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn grandchild_test_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("pc-bridge-{tag}-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_grandchild_pid(pidfile: &Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(pidfile)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "grandchild pid file not written");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    // The leader and its grandchild both ignore SIGTERM (ignored dispositions
+    // are inherited across exec), so only the TERM-to-KILL group escalation
+    // can stop them.
+    #[cfg(target_os = "linux")]
+    fn spawn_job_with_term_ignoring_grandchild(
+        registry: &Mutex<JobRegistry>,
+        timeout_secs: u64,
+    ) -> (Arc<JobRecord>, u32, PathBuf) {
+        let dir = grandchild_test_dir("grandchild");
+        let pidfile = dir.join("grandchild.pid");
+        let script = format!(
+            "trap '' TERM; sleep 30 & echo $! > {}; wait",
+            pidfile.display()
+        );
+        let record = spawn_job_in_registry(
+            registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script],
+                cwd: dir.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "read-only".to_string(),
+                timeout_secs,
+                set_node_options: false,
+            },
+            10,
+        )
+        .unwrap();
+        let grandchild_pid = wait_for_grandchild_pid(&pidfile);
+        (record, grandchild_pid, dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_cancel_kills_grandchild_ignoring_term() {
+        let registry = Mutex::new(JobRegistry::new());
+        let (record, grandchild_pid, dir) = spawn_job_with_term_ignoring_grandchild(&registry, 30);
+        assert!(pid_alive(grandchild_pid));
+
+        let _ = dsh_run_cancel_in_registry(&registry, &json!({ "job_id": record.id }));
+        let status = wait_until_terminal(&registry, &record.id);
+        assert_eq!(status["status"], "cancelled");
+
+        let dead = wait_pid_dead(grandchild_pid, Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dead, "grandchild {grandchild_pid} survived cancel");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_timeout_kills_grandchild_ignoring_term() {
+        let registry = Mutex::new(JobRegistry::new());
+        let (record, grandchild_pid, dir) = spawn_job_with_term_ignoring_grandchild(&registry, 1);
+        assert!(pid_alive(grandchild_pid));
+
+        let status = wait_until_terminal(&registry, &record.id);
+        assert_eq!(status["status"], "timed_out");
+
+        let dead = wait_pid_dead(grandchild_pid, Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dead, "grandchild {grandchild_pid} survived timeout");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_shutdown_stops_all_running_jobs_and_grandchildren() {
+        let registry = Mutex::new(JobRegistry::new());
+        let (record, grandchild_pid, dir) = spawn_job_with_term_ignoring_grandchild(&registry, 30);
+        let plain = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exec sleep 30".to_string()],
+                cwd: PathBuf::from("/tmp"),
+                stdin_data: Vec::new(),
+                permission_mode: "read-only".to_string(),
+                timeout_secs: 30,
+                set_node_options: false,
+            },
+            10,
+        )
+        .unwrap();
+
+        let report = shutdown_jobs_in_registry(&registry, Duration::from_secs(5));
+        assert_eq!(report.requested, 2);
+        assert_eq!(report.stopped, 2);
+        assert!(report.still_running.is_empty());
+        assert_eq!(report.remaining_in_flight_spawns, 0);
+
+        assert_eq!(
+            wait_until_terminal(&registry, &record.id)["status"],
+            "cancelled"
+        );
+        assert_eq!(
+            wait_until_terminal(&registry, &plain.id)["status"],
+            "cancelled"
+        );
+
+        let dead = wait_pid_dead(grandchild_pid, Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dead, "grandchild {grandchild_pid} survived shutdown");
+    }
+
+    #[test]
+    fn test_spawn_failure_releases_reserved_slot() {
+        let registry = Mutex::new(JobRegistry::new());
+        for _ in 0..3 {
+            let err = spawn_job_in_registry(
+                &registry,
+                SpawnSpec {
+                    program: "/nonexistent/pc-bridge-no-such-program".to_string(),
+                    args: Vec::new(),
+                    cwd: PathBuf::from("/tmp"),
+                    stdin_data: Vec::new(),
+                    permission_mode: "read-only".to_string(),
+                    timeout_secs: 5,
+                    set_node_options: false,
+                },
+                1,
+            )
+            .err()
+            .expect("spawn of a nonexistent program must fail");
+            assert!(err.contains("failed to spawn"), "unexpected error: {err}");
+            assert!(
+                !err.contains("too many concurrent"),
+                "slot leaked after spawn failure: {err}"
+            );
+        }
+        assert_eq!(registry.lock().unwrap().reserved_slots, 0);
+        assert_eq!(registry.lock().unwrap().occupied_slots(), 0);
+
+        let record = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo ok".to_string()],
+                cwd: PathBuf::from("/tmp"),
+                stdin_data: Vec::new(),
+                permission_mode: "read-only".to_string(),
+                timeout_secs: 5,
+                set_node_options: false,
+            },
+            1,
+        )
+        .unwrap();
+        let status = wait_until_terminal(&registry, &record.id);
+        assert_eq!(status["status"], "completed");
+    }
+
+    #[test]
+    fn test_concurrent_spawn_respects_limit() {
+        let registry = Arc::new(Mutex::new(JobRegistry::new()));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let reg = Arc::clone(&registry);
+            handles.push(thread::spawn(move || {
+                spawn_job_in_registry(
+                    &reg,
+                    SpawnSpec {
+                        program: "/bin/sh".to_string(),
+                        args: vec!["-c".to_string(), "exec sleep 10".to_string()],
+                        cwd: PathBuf::from("/tmp"),
+                        stdin_data: Vec::new(),
+                        permission_mode: "read-only".to_string(),
+                        timeout_secs: 10,
+                        set_node_options: false,
+                    },
+                    2,
+                )
+                .map(|record| record.id.clone())
+            }));
+        }
+        let results: Vec<Result<String, String>> =
+            handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let spawned: Vec<&String> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let rejected: Vec<&String> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+        assert_eq!(spawned.len(), 2, "results: {results:?}");
+        assert_eq!(rejected.len(), 4, "results: {results:?}");
+        assert!(
+            rejected
+                .iter()
+                .all(|e| e.contains("too many concurrent dsh jobs")),
+            "results: {results:?}"
+        );
+
+        for job_id in &spawned {
+            let _ = dsh_run_cancel_in_registry(&registry, &json!({ "job_id": *job_id }));
+        }
+        for job_id in &spawned {
+            assert_eq!(
+                wait_until_terminal(&registry, job_id)["status"],
+                "cancelled"
+            );
+        }
+    }
+
+    #[test]
+    fn test_shutdown_rejects_new_spawns() {
+        let registry = Mutex::new(JobRegistry::new());
+        let report = shutdown_jobs_in_registry(&registry, Duration::from_secs(1));
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.stopped, 0);
+        assert!(report.still_running.is_empty());
+        assert_eq!(report.remaining_in_flight_spawns, 0);
+
+        let err = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo should-not-run".to_string()],
+                cwd: PathBuf::from("/tmp"),
+                stdin_data: Vec::new(),
+                permission_mode: "read-only".to_string(),
+                timeout_secs: 5,
+                set_node_options: false,
+            },
+            4,
+        )
+        .err()
+        .expect("spawn after shutdown must be rejected");
+        assert!(err.contains("shutting down"), "unexpected error: {err}");
+        assert_eq!(registry.lock().unwrap().reserved_slots, 0);
+        assert!(registry.lock().unwrap().jobs.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_shutdown_aborts_and_waits_for_in_flight_spawn() {
+        let registry = Arc::new(Mutex::new(JobRegistry::new()));
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel::<u32>();
+        let (tx_proceed, rx_proceed) = std::sync::mpsc::channel::<()>();
+
+        let reg_spawn = Arc::clone(&registry);
+        let spawn_thread = thread::spawn(move || {
+            let mut reservation = reserve_slot(&reg_spawn, 2).unwrap();
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "exec sleep 30"])
+                .current_dir("/tmp")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0);
+            let mut child = cmd.spawn().unwrap();
+            let pid = child.id();
+            tx_ready.send(pid).unwrap();
+            rx_proceed.recv().unwrap();
+
+            let record = Arc::new(JobRecord {
+                id: next_job_id(),
+                cwd: PathBuf::from("/tmp"),
+                permission_mode: "read-only".to_string(),
+                timeout_secs: 30,
+                started_at: Instant::now(),
+                state: Arc::new(Mutex::new(JobState {
+                    status: JobStatus::Running,
+                    exit_code: None,
+                    finished_elapsed_secs: None,
+                    error: None,
+                })),
+                stdout: Arc::new(Mutex::new(StreamBuf::new())),
+                stderr: Arc::new(Mutex::new(StreamBuf::new())),
+                cancel_requested: Arc::new(AtomicBool::new(false)),
+            });
+            publish_job_in_registry(&reg_spawn, &record, &mut reservation, &mut child)
+        });
+
+        let child_pid = rx_ready.recv().unwrap();
+        assert!(pid_alive(child_pid));
+
+        let reg_shutdown = Arc::clone(&registry);
+        let shutdown_thread =
+            thread::spawn(move || shutdown_jobs_in_registry(&reg_shutdown, Duration::from_secs(5)));
+
+        // Wait until shutdown has flipped `shutting_down = true` while the
+        // reservation is still held.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if registry.lock().unwrap().shutting_down {
+                break;
+            }
+            assert!(Instant::now() < deadline, "shutdown flag was not set");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        tx_proceed.send(()).unwrap();
+        let publish_res = spawn_thread.join().unwrap();
+        let err = publish_res.expect_err("in-flight publish during shutdown must abort");
+        assert!(err.contains("shutting down"), "unexpected error: {err}");
+
+        let report = shutdown_thread.join().unwrap();
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.stopped, 0);
+        assert!(report.still_running.is_empty());
+        assert_eq!(report.remaining_in_flight_spawns, 0);
+        assert!(registry.lock().unwrap().jobs.is_empty());
+        assert_eq!(registry.lock().unwrap().reserved_slots, 0);
+        assert!(
+            wait_pid_dead(child_pid, Duration::from_secs(2)),
+            "in-flight child {child_pid} survived shutdown abort"
+        );
+    }
+
+    #[test]
+    fn test_shutdown_report_tracks_still_running_on_zero_grace() {
+        let registry = Mutex::new(JobRegistry::new());
+        let job = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exec sleep 30".to_string()],
+                cwd: PathBuf::from("/tmp"),
+                stdin_data: Vec::new(),
+                permission_mode: "read-only".to_string(),
+                timeout_secs: 30,
+                set_node_options: false,
+            },
+            4,
+        )
+        .unwrap();
+
+        let report = shutdown_jobs_in_registry(&registry, Duration::ZERO);
+        assert_eq!(report.requested, 1);
+        assert_eq!(report.stopped + report.still_running.len(), 1);
+        assert_eq!(report.remaining_in_flight_spawns, 0);
+
+        let status = wait_until_terminal(&registry, &job.id);
+        assert_eq!(status["status"], "cancelled");
     }
 }

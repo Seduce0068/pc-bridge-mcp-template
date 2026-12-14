@@ -112,7 +112,7 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
             "result": {}
         }),
         "tools/list" => {
-            let tools = tool_definitions(config.allow_actions);
+            let tools = tool_definitions(config.allow_actions, config.allow_danger_full_access);
             json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -145,15 +145,16 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
                 })
                 .unwrap_or_default();
 
-            let allowed_names: BTreeSet<String> = tool_definitions(config.allow_actions)
-                .into_iter()
-                .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string))
-                .collect();
+            let allowed_names: BTreeSet<String> =
+                tool_definitions(config.allow_actions, config.allow_danger_full_access)
+                    .into_iter()
+                    .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string))
+                    .collect();
 
             let started = Instant::now();
             if !allowed_names.contains(name) {
                 let is_action_tool = !config.allow_actions
-                    && tool_definitions(true)
+                    && tool_definitions(true, config.allow_danger_full_access)
                         .iter()
                         .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name));
                 let err_msg = if is_action_tool {
@@ -234,6 +235,7 @@ mod tests {
             token: "tok-super-secret-value".to_string(),
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions: false,
+            allow_danger_full_access: false,
             max_concurrent_dsh_jobs: 10,
             adb_model: "TEST-MODEL".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),

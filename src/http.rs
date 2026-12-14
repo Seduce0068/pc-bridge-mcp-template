@@ -1,9 +1,10 @@
 use crate::mcp::{McpOutcome, handle_payload};
 use crate::security::{Config, constant_time_eq};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -13,20 +14,61 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub fn serve(config: Arc<Config>) -> Result<(), String> {
     let listener = TcpListener::bind(&config.bind)
         .map_err(|e| format!("failed to bind {}: {e}", config.bind))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to set listener nonblocking: {e}"))?;
+
+    // INVARIANT (unix): signal-hook flips `shutdown` on SIGTERM/SIGINT (safe
+    // wrapper; this crate forbids unsafe). The accept loop polls the flag,
+    // stops accepting, then cancels and reaps all running dsh jobs.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+            signal_hook::flag::register(signal, Arc::clone(&shutdown))
+                .map_err(|e| format!("failed to register shutdown signal: {e}"))?;
+        }
+    }
+
     eprintln!("pc-bridge-mcp listening on http://{}", config.bind);
 
-    for conn in listener.incoming() {
-        match conn {
-            Ok(stream) => {
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
                 let cfg = Arc::clone(&config);
                 thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
                     handle_connection(stream, &cfg);
                 });
             }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => {
                 eprintln!("accept error: {e}");
+                thread::sleep(Duration::from_millis(50));
             }
         }
+    }
+
+    let report = crate::dsh_jobs::shutdown_all_running_jobs(crate::dsh_jobs::SHUTDOWN_GRACE);
+    if !report.still_running.is_empty() || report.remaining_in_flight_spawns > 0 {
+        eprintln!(
+            "WARN: pc-bridge-mcp shutdown grace elapsed: stopped={}/{}, still_running={:?}, in_flight_spawns={}",
+            report.stopped,
+            report.requested,
+            report.still_running,
+            report.remaining_in_flight_spawns
+        );
+    } else if report.requested > 0 {
+        eprintln!(
+            "pc-bridge-mcp stopped {}/{} running dsh job(s) on shutdown",
+            report.stopped, report.requested
+        );
     }
     Ok(())
 }
@@ -312,6 +354,7 @@ mod tests {
             token: "test-http-token-12345".to_string(),
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions: false,
+            allow_danger_full_access: false,
             max_concurrent_dsh_jobs: 10,
             adb_model: "TEST-MODEL".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),

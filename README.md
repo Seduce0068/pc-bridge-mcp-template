@@ -1,0 +1,78 @@
+# pc-bridge-mcp
+
+Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
+（Rust, std + serde_json のみ, `#![forbid(unsafe_code)]`）。
+
+## 構成
+
+| ファイル | 内容 |
+| --- | --- |
+| `src/main.rs` | 設定の読み込みと HTTP サーバ起動 |
+| `src/security.rs` | `Config`（許可ルート・トークン・ADB/HA 設定）と入力検証 |
+| `src/http.rs` | Streamable HTTP の受け口 |
+| `src/mcp.rs` | MCP プロトコル（初期化・ツール一覧・呼び出し） |
+| `src/tools.rs` | ツール定義と実装 |
+| `src/dsh_jobs.rs` | 非同期 DSH ヘッドレスジョブ管理（開始・状態確認・キャンセル） |
+| `src/proc.rs` | 外部コマンド実行（タイムアウト・出力上限つき） |
+
+## 起動
+
+```bash
+cargo build --release
+PC_BRIDGE_TOKEN_FILE=~/.config/cloudflare/pc-bridge-token \
+PC_BRIDGE_ALLOWED_ROOTS="$HOME" \
+./target/release/pc-bridge-mcp
+```
+
+主要な環境変数:
+
+- `PC_BRIDGE_BIND`（既定 `127.0.0.1:8088`）
+- `PC_BRIDGE_TOKEN_FILE` または `PC_BRIDGE_TOKEN`（既定ファイル `~/.config/cloudflare/pc-bridge-token`）
+- `PC_BRIDGE_ALLOWED_ROOTS`（コロン区切り。未指定時は既定ルート）
+- `PC_BRIDGE_ALLOW_ACTIONS`（書き込み・実行系ツールを有効にする場合のみ）
+- `PC_BRIDGE_ADB_MODEL`・`PC_BRIDGE_HA_URL`・`PC_BRIDGE_HA_TOKEN_FILE`・`PC_BRIDGE_NTFY_TOPIC_FILE`
+- `PC_BRIDGE_HUB_ROOT`（agent-hub のローカルパス。既定 `~/agent-hub`）
+
+## ツール
+
+読み取り専用:
+
+| ツール | 内容 |
+| --- | --- |
+| `pc.system_status` | PC の状態 |
+| `pc.list_dir` / `pc.read_file` | 許可ルート内の一覧・読み取り |
+| `pc.git_status` / `pc.git_diff` | git 状態・差分 |
+| `phone.status` / `phone.list_files` | Android の状態・ファイル一覧 |
+
+通知・問い合わせ（常時）:
+
+| ツール | 内容 |
+| --- | --- |
+| `hub.get_state` / `hub.memory_search` | Tier 1 agent-hub の状態・共有メモリ検索 |
+| `pc.notify` / `phone.notify` | スマホ通知 |
+| `pc.dsh_ask` | DSH への同期読み取り専用問い合わせ（90秒上限） |
+
+`PC_BRIDGE_ALLOW_ACTIONS` を設定したときのみ有効:
+
+| ツール | 内容 |
+| --- | --- |
+| `hub.log_event` / `hub.memory_upsert` | agent-hub への追記・メモリ更新（秘密/PII/絶対パス拒否） |
+| `phone.open_url` | スマホで URL を開く（https のみ・1024 文字以内） |
+| `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` | DSH ヘッドレスの非同期実行・ポーリング・キャンセル（`read-only` / `workspace-write` / `danger-full-access`、最大同時2件、30〜1800秒） |
+
+## 安全方針
+
+- 許可ルート（`PC_BRIDGE_ALLOWED_ROOTS`）の外は読まない・書かない。パスは canonicalize 後に検証する。
+- 既定は読み取り専用。書き込み・通知・実行系は `PC_BRIDGE_ALLOW_ACTIONS` を明示したときだけ公開。
+- トークンは環境変数またはファイルから読み、ログ・応答に出さない。
+- `hub.*` の書き込みは `PC_BRIDGE_ALLOW_ACTIONS` 必須で、秘密値・PII・`/home/` 等の絶対パスを拒否する。
+  `hub.memory_search` / `hub.get_state` も Tier 2 相当のパス・行を返さない。
+- `pc.dsh_run_*` は `PC_BRIDGE_ALLOW_ACTIONS` 必須で、`cwd` / `add_dirs` は許可ルート内に制限し、同時実行数（最大2）・出力容量（ストリームあたり256KiB）・タイムアウト（最大1800秒）を強制する。
+
+## 開発
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```

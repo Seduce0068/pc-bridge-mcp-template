@@ -1,0 +1,28 @@
+#![forbid(unsafe_code)]
+
+mod dsh_jobs;
+mod http;
+mod hub;
+mod mcp;
+mod proc;
+mod security;
+mod tools;
+
+use security::Config;
+use std::process;
+use std::sync::Arc;
+
+fn main() {
+    let config = match Config::from_env() {
+        Ok(cfg) => Arc::new(cfg),
+        Err(err) => {
+            eprintln!("pc-bridge-mcp config error: {err}");
+            process::exit(1);
+        }
+    };
+
+    if let Err(err) = http::serve(config) {
+        eprintln!("pc-bridge-mcp server error: {err}");
+        process::exit(1);
+    }
+}

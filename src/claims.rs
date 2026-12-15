@@ -10,7 +10,7 @@ use crate::security::{Config, is_sensitive_path};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -548,6 +548,120 @@ fn claim_release_at(config: &Config, args: &Value, now: u64) -> Result<String, S
     .map_err(|e| format!("serialize: {e}"))
 }
 
+pub(crate) fn workspace_resource_key(cwd: &Path) -> String {
+    let raw = cwd
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace");
+    let mut slug = String::with_capacity(raw.len().min(120));
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || matches!(lower, '.' | '_' | '-')
+        {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 120 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches(|c: char| !c.is_ascii_lowercase() && !c.is_ascii_digit());
+    let final_slug = if trimmed.is_empty() {
+        "workspace".to_string()
+    } else {
+        trimmed.replace("..", "-")
+    };
+    format!("cwd:{final_slug}")
+}
+
+pub(crate) fn acquire_auto_lease(
+    config: &Config,
+    resource_key: &str,
+    holder: &str,
+    ttl_secs: u64,
+    reference: &str,
+) -> Result<bool, String> {
+    let key = validate_resource_key(resource_key)?;
+    let holder = validate_holder(holder)?;
+    let path = match claims_path(config) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("WARN: pc-bridge-mcp auto-lease skipped for '{key}': {e}");
+            return Ok(false);
+        }
+    };
+    let now = current_unix_secs();
+    let ttl = ttl_secs.clamp(MIN_TTL_SECS, MAX_TTL_SECS);
+    let ref_val = (!reference.trim().is_empty() && !contains_forbidden(reference))
+        .then(|| reference.trim().to_string());
+
+    let _guard = claims_mutex()
+        .lock()
+        .map_err(|_| "claims lock poisoned".to_string())?;
+    let mut store = load_store(&path)?;
+    store.purge_expired(now);
+
+    if let Some(existing) = store.active.get(&key)
+        && existing.holder != holder
+    {
+        let ref_note = existing
+            .reference
+            .as_deref()
+            .map(|r| format!(" (ref: {r})"))
+            .unwrap_or_default();
+        return Err(format!(
+            "workspace lease conflict: resource '{}' is held by '{}' until {}{}",
+            key, existing.holder, existing.expires_at_unix_secs, ref_note
+        ));
+    }
+    if !store.active.contains_key(&key) && store.active.len() >= MAX_ACTIVE_CLAIMS {
+        return Err(format!(
+            "too many active claims (max {MAX_ACTIVE_CLAIMS}); release finished claims first"
+        ));
+    }
+
+    let record = ClaimRecord {
+        resource_key: key.clone(),
+        holder,
+        acquired_at_unix_secs: now,
+        expires_at_unix_secs: now.saturating_add(ttl),
+        idempotency_key: None,
+        base_sha: None,
+        worktree: None,
+        reference: ref_val,
+    };
+    store.active.insert(key, record);
+    save_store(&path, &store)?;
+    Ok(true)
+}
+
+pub(crate) fn release_auto_lease(config: &Config, resource_key: &str, holder: &str) {
+    let Ok(path) = claims_path(config) else {
+        return;
+    };
+    let Ok(_guard) = claims_mutex().lock() else {
+        return;
+    };
+    let Ok(mut store) = load_store(&path) else {
+        return;
+    };
+    store.purge_expired(current_unix_secs());
+    if let Some(existing) = store.active.get(resource_key)
+        && existing.holder == holder
+    {
+        store.active.remove(resource_key);
+        if let Err(e) = save_store(&path, &store) {
+            eprintln!(
+                "WARN: pc-bridge-mcp auto-lease release save failed for '{resource_key}': {e}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,5 +920,21 @@ mod tests {
         assert!(err.contains("action disabled"));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_resource_key_normalizes_and_sanitizes() {
+        assert_eq!(
+            workspace_resource_key(Path::new("/home/user/work/pc-bridge-mcp")),
+            "cwd:pc-bridge-mcp"
+        );
+        assert_eq!(
+            workspace_resource_key(Path::new("/tmp/Policy_Discussion Casual")),
+            "cwd:policy_discussion-casual"
+        );
+        assert_eq!(workspace_resource_key(Path::new("/")), "cwd:workspace");
+        assert!(
+            validate_resource_key(&workspace_resource_key(Path::new("/tmp/..weird.."))).is_ok()
+        );
     }
 }

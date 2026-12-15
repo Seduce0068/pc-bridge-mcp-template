@@ -3,11 +3,47 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MAX_CONCURRENT_DSH_JOBS: usize = 10;
 pub const MIN_MAX_CONCURRENT_DSH_JOBS: usize = 1;
 pub const MAX_MAX_CONCURRENT_DSH_JOBS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DangerFullAccessPolicy {
+    Disabled,
+    Allowed,
+}
+
+impl DangerFullAccessPolicy {
+    pub fn from_allowed(allowed: bool) -> Self {
+        if allowed {
+            Self::Allowed
+        } else {
+            Self::Disabled
+        }
+    }
+
+    pub fn is_allowed(self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolPolicy {
+    pub allow_actions: bool,
+    pub danger_full_access: DangerFullAccessPolicy,
+}
+
+impl ToolPolicy {
+    pub fn with_actions_enabled(self) -> Self {
+        Self {
+            allow_actions: true,
+            ..self
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -17,12 +53,17 @@ pub struct Config {
     pub allow_actions: bool,
     pub allow_danger_full_access: bool,
     pub max_concurrent_dsh_jobs: usize,
+    pub notify_on_job_finish: bool,
     pub adb_model: String,
     pub ha_url: String,
     pub ha_token_file: PathBuf,
     pub ntfy_topic: Option<String>,
     pub audit_log_path: PathBuf,
     pub hub_root: PathBuf,
+}
+
+fn parse_bool_env(key: &str) -> bool {
+    matches!(env::var(key).ok().as_deref(), Some("true") | Some("1"))
 }
 
 pub fn parse_max_concurrent_dsh_jobs(raw: Option<&str>) -> Result<usize, String> {
@@ -47,9 +88,17 @@ impl Config {
         let home = home_dir()?;
         let bind = env::var("PC_BRIDGE_BIND").unwrap_or_else(|_| "127.0.0.1:8088".to_string());
 
-        let token = if let Ok(path) = env::var("PC_BRIDGE_TOKEN_FILE") {
-            fs::read_to_string(&path)
-                .map_err(|e| format!("failed to read PC_BRIDGE_TOKEN_FILE ({path}): {e}"))?
+        let token = if let Ok(path) = env::var("PC_BRIDGE_TOKEN_FILE")
+            && !path.trim().is_empty()
+        {
+            let resolved = resolve_token_file_path(&path, &home);
+            fs::read_to_string(&resolved)
+                .map_err(|e| {
+                    format!(
+                        "failed to read PC_BRIDGE_TOKEN_FILE ({}): {e}",
+                        resolved.display()
+                    )
+                })?
                 .trim()
                 .to_string()
         } else if let Ok(val) = env::var("PC_BRIDGE_TOKEN") {
@@ -67,9 +116,7 @@ impl Config {
                 .to_string()
         };
 
-        if token.is_empty() {
-            return Err("bridge token must not be empty".to_string());
-        }
+        validate_bridge_token(&token)?;
 
         let raw_roots: Vec<PathBuf> = match env::var("PC_BRIDGE_ALLOWED_ROOTS") {
             Ok(val) if !val.trim().is_empty() => val
@@ -95,16 +142,17 @@ impl Config {
             return Err("no existing allowed roots could be canonicalized".to_string());
         }
 
-        let allow_actions = matches!(
-            env::var("PC_BRIDGE_ALLOW_ACTIONS").ok().as_deref(),
-            Some("true") | Some("1")
-        );
-        let allow_danger_full_access = matches!(
-            env::var("PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS")
-                .ok()
-                .as_deref(),
-            Some("true") | Some("1")
-        );
+        let allow_actions = parse_bool_env("PC_BRIDGE_ALLOW_ACTIONS");
+        let allow_danger_full_access = parse_bool_env("PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS");
+        let notify_on_job_finish = env::var("PC_BRIDGE_NOTIFY_ON_JOB_FINISH")
+            .ok()
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            })
+            .unwrap_or(true);
         let max_concurrent_dsh_jobs = parse_max_concurrent_dsh_jobs(
             env::var("PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS")
                 .ok()
@@ -149,6 +197,7 @@ impl Config {
             allow_actions,
             allow_danger_full_access,
             max_concurrent_dsh_jobs,
+            notify_on_job_finish,
             adb_model,
             ha_url,
             ha_token_file,
@@ -156,6 +205,57 @@ impl Config {
             audit_log_path,
             hub_root,
         })
+    }
+
+    pub fn danger_full_access_policy(&self) -> DangerFullAccessPolicy {
+        DangerFullAccessPolicy::from_allowed(self.allow_danger_full_access)
+    }
+
+    pub fn tool_policy(&self) -> ToolPolicy {
+        ToolPolicy {
+            allow_actions: self.allow_actions,
+            danger_full_access: self.danger_full_access_policy(),
+        }
+    }
+
+    /// Non-secret single-line startup summary for operational logs.
+    pub fn startup_banner(&self) -> String {
+        format!(
+            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, allow_actions={}, allow_danger_full_access={}, max_concurrent_dsh_jobs={}, ntfy_configured={})",
+            env!("CARGO_PKG_VERSION"),
+            env!("PC_BRIDGE_GIT_SHA"),
+            self.bind,
+            self.allowed_roots.len(),
+            self.allow_actions,
+            self.allow_danger_full_access,
+            self.max_concurrent_dsh_jobs,
+            self.ntfy_topic.is_some(),
+        )
+    }
+
+    pub fn has_short_ntfy_topic(&self) -> bool {
+        self.ntfy_topic
+            .as_deref()
+            .is_some_and(|t| !t.is_empty() && t.len() < MIN_BARE_NTFY_TOPIC_REDACT_LEN)
+    }
+
+    #[cfg(test)]
+    pub fn test_default() -> Self {
+        Self {
+            bind: "127.0.0.1:8088".to_string(),
+            token: "test-token".to_string(),
+            allowed_roots: vec![PathBuf::from("/tmp")],
+            allow_actions: false,
+            allow_danger_full_access: false,
+            max_concurrent_dsh_jobs: DEFAULT_MAX_CONCURRENT_DSH_JOBS,
+            notify_on_job_finish: false,
+            adb_model: "TEST-MODEL".to_string(),
+            ha_url: "http://127.0.0.1:8123".to_string(),
+            ha_token_file: PathBuf::from("/nonexistent"),
+            ntfy_topic: None,
+            audit_log_path: PathBuf::from("/tmp/pc-bridge-mcp-test-audit.jsonl"),
+            hub_root: PathBuf::from("/tmp/pc-bridge-mcp-test-hub"),
+        }
     }
 }
 
@@ -222,9 +322,85 @@ pub fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
 }
 
 /// Masks known runtime secrets and common credential patterns in error messages.
-pub fn redact_secrets(input: &str, config: &Config) -> String {
+fn is_bridge_secret_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "PC_BRIDGE_TOKEN"
+            | "PC_BRIDGE_TOKEN_FILE"
+            | "PC_BRIDGE_HA_TOKEN_FILE"
+            | "PC_BRIDGE_NTFY_TOPIC_FILE"
+            | "NTFY_TOPIC"
+    ) || (key.starts_with("PC_BRIDGE_")
+        && (key.contains("TOKEN")
+            || key.contains("SECRET")
+            || key.contains("KEY")
+            || key.contains("PASSWORD")))
+}
+
+fn scrub_bridge_env_keys<'a>(
+    cmd: &mut std::process::Command,
+    keys: impl IntoIterator<Item = &'a std::ffi::OsStr>,
+) {
+    for key in keys {
+        if let Some(key_str) = key.to_str()
+            && is_bridge_secret_env_key(key_str)
+        {
+            cmd.env_remove(key);
+        }
+    }
+}
+
+/// Remove pc-bridge-mcp's own secret/credential environment variables (such as
+/// `PC_BRIDGE_TOKEN`, `PC_BRIDGE_*_TOKEN_FILE`, and `NTFY_TOPIC`) from spawned
+/// child processes while preserving non-secret bridge config (`PC_BRIDGE_BIND`,
+/// `PC_BRIDGE_ALLOWED_ROOTS`, etc.) and user/DSH environment variables (`DSH_*`,
+/// provider keys, `SSH_AUTH_SOCK`, `PATH`, etc.).
+/// Uses `env::vars_os()` to avoid panicking on non-UTF-8 environment values.
+pub fn scrub_bridge_env(cmd: &mut std::process::Command) {
+    let keys: Vec<std::ffi::OsString> = env::vars_os().map(|(k, _)| k).collect();
+    scrub_bridge_env_keys(cmd, keys.iter().map(|k| k.as_os_str()));
+}
+
+/// Construct a `Command` with bridge secret environment variables scrubbed.
+/// All production subprocess launches should go through this helper so secret
+/// scrubbing cannot be forgotten at individual call sites.
+pub fn scrubbed_command(program: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    scrub_bridge_env(&mut cmd);
+    cmd
+}
+
+const MIN_BRIDGE_TOKEN_LEN: usize = 8;
+const MIN_BARE_NTFY_TOPIC_REDACT_LEN: usize = 8;
+
+fn resolve_token_file_path(raw: &str, home: &Path) -> PathBuf {
+    expand_tilde(raw.trim(), home)
+}
+
+fn validate_bridge_token(token: &str) -> Result<(), String> {
+    if token.is_empty() {
+        return Err("bridge token must not be empty".to_string());
+    }
+    if token.len() < MIN_BRIDGE_TOKEN_LEN {
+        return Err(format!(
+            "bridge token must be at least {MIN_BRIDGE_TOKEN_LEN} characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Redact only this server's known runtime secrets (`config.token` and
+/// `config.ntfy_topic`). Safe for normal tool stdout/output boundaries where
+/// generic `token=` / `api_key=` pattern replacement would corrupt code diffs
+/// or documentation examples.
+///
+/// `config.token` is enforced to be at least `MIN_BRIDGE_TOKEN_LEN` (8) bytes
+/// at startup. For `ntfy_topic`, the full URL (`https://ntfy.sh/<topic>`) is
+/// always redacted, while bare-string replacement requires at least 8 bytes so
+/// short topics do not corrupt unrelated text in tool outputs.
+pub fn redact_known_secrets(input: &str, config: &Config) -> String {
     let mut out = input.to_string();
-    if config.token.len() >= 8 {
+    if config.token.len() >= MIN_BRIDGE_TOKEN_LEN {
         out = out.replace(&config.token, "[REDACTED]");
     }
     if let Some(topic) = config.ntfy_topic.as_deref()
@@ -234,10 +410,17 @@ pub fn redact_secrets(input: &str, config: &Config) -> String {
             &format!("https://ntfy.sh/{topic}"),
             "https://ntfy.sh/[REDACTED]",
         );
-        if topic.len() >= 4 {
+        if topic.len() >= MIN_BARE_NTFY_TOPIC_REDACT_LEN {
             out = out.replace(topic, "[REDACTED]");
         }
     }
+    out
+}
+
+/// Redact known bridge secrets plus generic credential patterns (`bearer `,
+/// `api_key=`, `token=`, etc.). Intended for error messages and diagnostics.
+pub fn redact_secrets(input: &str, config: &Config) -> String {
+    let mut out = redact_known_secrets(input, config);
     for prefix in [
         "bearer ",
         "x-bridge-token:",
@@ -365,17 +548,35 @@ pub fn resolve_allowed_path(raw: &str, allowed_roots: &[PathBuf]) -> Result<Path
     Ok(canon)
 }
 
-pub fn write_audit_log(
+static AUDIT_LOG_FAILURE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub fn audit_log_failure_count() -> u64 {
+    AUDIT_LOG_FAILURE_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn try_write_audit_log(
     audit_path: &Path,
     tool: &str,
     arg_keys: &[String],
     ok: bool,
     elapsed_ms: u128,
-) {
+) -> Result<(), String> {
     if let Some(parent) = audit_path.parent()
-        && fs::create_dir_all(parent).is_ok()
+        && !parent.as_os_str().is_empty()
     {
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        let existed = parent.exists();
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create audit log directory ({}): {e}",
+                parent.display()
+            )
+        })?;
+        if !existed && let Err(e) = fs::set_permissions(parent, fs::Permissions::from_mode(0o700)) {
+            eprintln!(
+                "WARN: pc-bridge-mcp failed to chmod 0700 audit log directory ({}): {e}",
+                parent.display()
+            );
+        }
     }
     let ts = format_utc_now();
     let entry = serde_json::json!({
@@ -385,13 +586,26 @@ pub fn write_audit_log(
         "ok": ok,
         "elapsed_ms": elapsed_ms,
     });
-    if let Ok(mut file) = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .open(audit_path)
-    {
-        let _ = writeln!(file, "{entry}");
+        .map_err(|e| format!("failed to open audit log ({}): {e}", audit_path.display()))?;
+    writeln!(file, "{entry}")
+        .map_err(|e| format!("failed to write audit log ({}): {e}", audit_path.display()))
+}
+
+pub fn write_audit_log(
+    audit_path: &Path,
+    tool: &str,
+    arg_keys: &[String],
+    ok: bool,
+    elapsed_ms: u128,
+) {
+    if let Err(e) = try_write_audit_log(audit_path, tool, arg_keys, ok, elapsed_ms) {
+        AUDIT_LOG_FAILURE_COUNT.fetch_add(1, Ordering::Relaxed);
+        eprintln!("WARN: pc-bridge-mcp audit log write failed: {e}");
     }
 }
 
@@ -436,6 +650,121 @@ mod tests {
             .as_nanos();
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         env::temp_dir().join(format!("{prefix}-{uniq}-{seq}"))
+    }
+
+    #[test]
+    fn test_is_bridge_secret_env_key() {
+        assert!(is_bridge_secret_env_key("PC_BRIDGE_TOKEN"));
+        assert!(is_bridge_secret_env_key("PC_BRIDGE_TOKEN_FILE"));
+        assert!(is_bridge_secret_env_key("PC_BRIDGE_HA_TOKEN_FILE"));
+        assert!(is_bridge_secret_env_key("PC_BRIDGE_NTFY_TOPIC_FILE"));
+        assert!(is_bridge_secret_env_key("PC_BRIDGE_CUSTOM_SECRET"));
+        assert!(is_bridge_secret_env_key("NTFY_TOPIC"));
+        // Non-secret bridge config and user/DSH env vars must be preserved.
+        assert!(!is_bridge_secret_env_key("PC_BRIDGE_ALLOWED_ROOTS"));
+        assert!(!is_bridge_secret_env_key("PC_BRIDGE_BIND"));
+        assert!(!is_bridge_secret_env_key("PC_BRIDGE_ALLOW_ACTIONS"));
+        assert!(!is_bridge_secret_env_key("DSH_HOME"));
+        assert!(!is_bridge_secret_env_key("SSH_AUTH_SOCK"));
+        assert!(!is_bridge_secret_env_key("PATH"));
+    }
+
+    #[test]
+    fn test_scrub_bridge_env_end_to_end_child_process() {
+        use std::ffi::OsStr;
+
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(
+            r#"printf 'tok=%s|ntfy=%s|roots=%s|dsh=%s|ssh=%s|path_nonempty=%s' "$PC_BRIDGE_TOKEN" "$NTFY_TOPIC" "$PC_BRIDGE_ALLOWED_ROOTS" "$DSH_HOME" "$SSH_AUTH_SOCK" "${PATH:+yes}""#,
+        );
+        cmd.env("PC_BRIDGE_TOKEN", "should-be-scrubbed")
+            .env("NTFY_TOPIC", "secret-topic")
+            .env("PC_BRIDGE_ALLOWED_ROOTS", "/tmp")
+            .env("DSH_HOME", "/tmp/dsh-home")
+            .env("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock");
+        scrub_bridge_env_keys(
+            &mut cmd,
+            [
+                OsStr::new("PC_BRIDGE_TOKEN"),
+                OsStr::new("NTFY_TOPIC"),
+                OsStr::new("PC_BRIDGE_ALLOWED_ROOTS"),
+                OsStr::new("DSH_HOME"),
+                OsStr::new("SSH_AUTH_SOCK"),
+                OsStr::new("PATH"),
+            ],
+        );
+
+        let out = cmd.output().expect("spawn /bin/sh");
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            stdout,
+            "tok=|ntfy=|roots=/tmp|dsh=/tmp/dsh-home|ssh=/tmp/ssh-agent.sock|path_nonempty=yes"
+        );
+    }
+
+    #[test]
+    fn test_redact_known_secrets_preserves_code_examples() {
+        let mut cfg = Config::test_default();
+        cfg.token = "super-secret-bridge-token".to_string();
+        cfg.ntfy_topic = Some("my-ntfy-topic".to_string());
+
+        let sample = "diff: api_key=example_placeholder token=foo bridge=super-secret-bridge-token topic=my-ntfy-topic";
+        let known_only = redact_known_secrets(sample, &cfg);
+        assert!(known_only.contains("api_key=example_placeholder"));
+        assert!(known_only.contains("token=foo"));
+        assert!(!known_only.contains(&cfg.token));
+        assert!(!known_only.contains("my-ntfy-topic"));
+    }
+
+    #[test]
+    fn test_short_ntfy_topic_redacts_url_without_overmasking_bare_words() {
+        let mut cfg = Config::test_default();
+        cfg.ntfy_topic = Some("dev1".to_string());
+        assert!(cfg.has_short_ntfy_topic());
+
+        let sample = "push https://ntfy.sh/dev1 succeeded on device dev1";
+        let masked = redact_known_secrets(sample, &cfg);
+        assert!(masked.contains("https://ntfy.sh/[REDACTED]"));
+        assert!(
+            masked.contains("on device dev1"),
+            "short bare topic should not over-mask ordinary text: {masked}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_token_file_path_expands_tilde() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            resolve_token_file_path(" ~/.config/pc-bridge/token ", home),
+            PathBuf::from("/home/tester/.config/pc-bridge/token")
+        );
+        assert_eq!(
+            resolve_token_file_path("/etc/pc-bridge/token", home),
+            PathBuf::from("/etc/pc-bridge/token")
+        );
+    }
+
+    #[test]
+    fn test_validate_bridge_token_enforces_min_length() {
+        assert!(validate_bridge_token("").is_err());
+        assert!(validate_bridge_token("short77").is_err());
+        assert!(validate_bridge_token("eight888").is_ok());
+    }
+
+    #[test]
+    fn test_startup_banner_omits_secrets() {
+        let mut cfg = Config::test_default();
+        cfg.token = "super-secret-bridge-token-999".to_string();
+        cfg.ntfy_topic = Some("private-ntfy-topic-999".to_string());
+        let banner = cfg.startup_banner();
+        assert!(banner.contains(env!("CARGO_PKG_VERSION")));
+        assert!(banner.contains(&format!("sha={}", env!("PC_BRIDGE_GIT_SHA"))));
+        assert!(banner.contains("allow_actions=false"));
+        assert!(banner.contains("allow_danger_full_access=false"));
+        assert!(banner.contains("ntfy_configured=true"));
+        assert!(!banner.contains(&cfg.token));
+        assert!(!banner.contains("private-ntfy-topic-999"));
     }
 
     #[test]
@@ -540,18 +869,11 @@ mod tests {
     #[test]
     fn test_redact_secrets() {
         let cfg = Config {
-            bind: "127.0.0.1:8088".to_string(),
             token: "bridge-tok-99999999".to_string(),
-            allowed_roots: vec![PathBuf::from("/tmp")],
-            allow_actions: false,
-            allow_danger_full_access: false,
-            max_concurrent_dsh_jobs: DEFAULT_MAX_CONCURRENT_DSH_JOBS,
-            adb_model: "TEST-MODEL".to_string(),
-            ha_url: "http://127.0.0.1:8123".to_string(),
-            ha_token_file: PathBuf::from("/nonexistent"),
             ntfy_topic: Some("private-topic-xyz".to_string()),
             audit_log_path: PathBuf::from("/tmp/audit.jsonl"),
             hub_root: PathBuf::from("/tmp/hub"),
+            ..Config::test_default()
         };
 
         let raw = "failed: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 token=abc123 \
@@ -581,6 +903,24 @@ mod tests {
             PathBuf::from("~other/docs")
         );
         assert_eq!(expand_tilde("/tmp/x", home), PathBuf::from("/tmp/x"));
+    }
+
+    #[test]
+    fn test_audit_log_failure_visibility() {
+        let base = unique_temp_dir("pc-bridge-audit");
+        fs::create_dir_all(&base).unwrap();
+        let good_path = base.join("sub").join("audit.jsonl");
+        try_write_audit_log(&good_path, "pc.system_status", &[], true, 12).unwrap();
+        let content = fs::read_to_string(&good_path).unwrap();
+        assert!(content.contains("\"tool\":\"pc.system_status\""));
+
+        // Passing an existing directory as the audit log file path must fail visibly.
+        let before = audit_log_failure_count();
+        assert!(try_write_audit_log(&base, "pc.system_status", &[], false, 5).is_err());
+        write_audit_log(&base, "pc.system_status", &[], false, 5);
+        assert!(audit_log_failure_count() > before);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -1,5 +1,9 @@
+use crate::dsh_jobs::PermissionMode;
 use crate::proc::run_command_with_timeout;
-use crate::security::{Config, is_sensitive_path, redact_secrets, resolve_allowed_path};
+use crate::security::{
+    Config, DangerFullAccessPolicy, ToolPolicy, is_sensitive_path, redact_secrets,
+    resolve_allowed_path,
+};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -9,7 +13,7 @@ use std::time::Duration;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-pub fn tool_definitions(allow_actions: bool, allow_danger_full_access: bool) -> Vec<Value> {
+pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "pc.system_status",
@@ -167,9 +171,22 @@ pub fn tool_definitions(allow_actions: bool, allow_danger_full_access: bool) -> 
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
         }),
+        json!({
+            "name": "hub.claim_list",
+            "description": "List active cross-harness task/PR/review leases and recent completed idempotency records (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prefix": { "type": "string", "maxLength": 128, "description": "Optional resource_key prefix filter (e.g. 'issue:agents#')" },
+                    "include_completed": { "type": "boolean", "default": true }
+                },
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
+        }),
     ];
 
-    if allow_actions {
+    if policy.allow_actions {
         tools.push(json!({
             "name": "hub.log_event",
             "description": "Append one event to the Tier 1 agent-hub ledger (gated, rejects secrets/PII/absolute paths).",
@@ -185,6 +202,58 @@ pub fn tool_definitions(allow_actions: bool, allow_danger_full_access: bool) -> 
                     "ref": { "type": "string", "maxLength": 500 }
                 },
                 "required": ["harness", "repo", "action", "status", "summary"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+        }));
+        tools.push(json!({
+            "name": "hub.claim_acquire",
+            "description": "Atomically acquire or re-enter a TTL lease for a task, prompt, PR, or review to prevent duplicate work across harnesses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "resource_key": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Unique resource key (e.g. 'issue:agents#42', 'pr-review:pc-bridge-mcp#23', 'prompt:lock-design')" },
+                    "holder": { "type": "string", "minLength": 1, "maxLength": 80, "description": "Harness/session identifier (e.g. 'gemini:s1', 'dsh:job-1', 'opencode', 'muse', 't3-opencode', 'agy')" },
+                    "ttl_secs": { "type": "integer", "minimum": 60, "maximum": 14400, "default": 2700 },
+                    "idempotency_key": { "type": "string", "maxLength": 128, "description": "Optional idempotency key; returns already_completed if previously finished" },
+                    "base_sha": { "type": "string", "minLength": 7, "maxLength": 40 },
+                    "worktree": { "type": "string", "maxLength": 120, "description": "Optional relative worktree label (no absolute home paths)" },
+                    "ref": { "type": "string", "maxLength": 500, "description": "Optional related PR or Issue URL" }
+                },
+                "required": ["resource_key", "holder"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+        }));
+        tools.push(json!({
+            "name": "hub.claim_renew",
+            "description": "Extend the TTL of an active lease held by the same holder.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "resource_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "holder": { "type": "string", "minLength": 1, "maxLength": 80 },
+                    "ttl_secs": { "type": "integer", "minimum": 60, "maximum": 14400, "default": 2700 }
+                },
+                "required": ["resource_key", "holder"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+        }));
+        tools.push(json!({
+            "name": "hub.claim_release",
+            "description": "Release an active lease and optionally record its completion in the idempotency history.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "resource_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "holder": { "type": "string", "minLength": 1, "maxLength": 80 },
+                    "outcome": { "type": "string", "enum": ["completed", "aborted"], "default": "completed" },
+                    "result_ref": { "type": "string", "maxLength": 500 },
+                    "result_sha": { "type": "string", "minLength": 7, "maxLength": 40 },
+                    "force": { "type": "boolean", "default": false }
+                },
+                "required": ["resource_key", "holder"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
@@ -225,11 +294,11 @@ pub fn tool_definitions(allow_actions: bool, allow_danger_full_access: bool) -> 
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "minLength": 1, "maxLength": 8000 },
-                    "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp)" },
+                    "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp only when /tmp is inside PC_BRIDGE_ALLOWED_ROOTS; otherwise required)" },
                     "permission_mode": {
                         "type": "string",
-                        "enum": permission_mode_enum(allow_danger_full_access),
-                        "default": "workspace-write"
+                        "enum": permission_mode_enum(policy.danger_full_access),
+                        "default": PermissionMode::DEFAULT.as_str()
                     },
                     "timeout_secs": { "type": "integer", "minimum": 30, "maximum": 1800, "default": 600 },
                     "add_dirs": {
@@ -275,12 +344,20 @@ pub fn tool_definitions(allow_actions: bool, allow_danger_full_access: bool) -> 
     tools
 }
 
-fn permission_mode_enum(allow_danger_full_access: bool) -> Vec<Value> {
-    let mut modes = vec![json!("read-only"), json!("workspace-write")];
-    if allow_danger_full_access {
-        modes.push(json!("danger-full-access"));
+fn permission_mode_enum(policy: DangerFullAccessPolicy) -> Vec<Value> {
+    PermissionMode::allowed_names(policy)
+        .into_iter()
+        .map(Value::from)
+        .collect()
+}
+
+pub fn removed_tool_migration_message(name: &str) -> Option<&'static str> {
+    match name {
+        "pc.opencode_run_start" | "pc.opencode_run_status" | "pc.opencode_run_cancel" => Some(
+            "tool removed in v0.2.0: use pc.dsh_run_start / pc.dsh_run_status / pc.dsh_run_cancel instead",
+        ),
+        _ => None,
     }
-    modes
 }
 
 pub fn call_tool(name: &str, args: &Value, config: &Config) -> Result<String, String> {
@@ -298,12 +375,22 @@ pub fn call_tool(name: &str, args: &Value, config: &Config) -> Result<String, St
         "hub.memory_search" => crate::hub::memory_search(config, args),
         "hub.log_event" => crate::hub::log_event(config, args),
         "hub.memory_upsert" => crate::hub::memory_upsert(config, args),
+        "hub.claim_list" => crate::claims::claim_list(config, args),
+        "hub.claim_acquire" => crate::claims::claim_acquire(config, args),
+        "hub.claim_renew" => crate::claims::claim_renew(config, args),
+        "hub.claim_release" => crate::claims::claim_release(config, args),
         "pc.notify" => pc_notify(args),
         "phone.status" => phone_status(config),
         "phone.list_files" => phone_list_files(args, config),
         "phone.notify" => phone_notify(args, config),
         "phone.open_url" => phone_open_url(args, config),
-        _ => Err(format!("unknown tool: {name}")),
+        _ => {
+            if let Some(msg) = removed_tool_migration_message(name) {
+                Err(format!("{name}: {msg}"))
+            } else {
+                Err(format!("unknown tool: {name}"))
+            }
+        }
     }
 }
 
@@ -388,6 +475,7 @@ fn pc_system_status() -> Result<String, String> {
         "memory": mem_lines,
         "disk": df_out.lines().collect::<Vec<_>>(),
         "services": svc_lines,
+        "audit_log_failures": crate::security::audit_log_failure_count(),
     });
     serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
 }
@@ -986,6 +1074,14 @@ fn phone_list_files(args: &Value, config: &Config) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
+pub(crate) fn send_phone_notification(
+    config: &Config,
+    title: &str,
+    body: &str,
+) -> Result<String, String> {
+    phone_notify(&json!({ "title": title, "body": body }), config)
+}
+
 fn phone_notify(args: &Value, config: &Config) -> Result<String, String> {
     let title = req_str(args, "title")?.trim();
     let body = req_str(args, "body")?.trim();
@@ -1126,25 +1222,25 @@ mod tests {
 
     fn dummy_config(allow_actions: bool) -> Config {
         Config {
-            bind: "127.0.0.1:8088".to_string(),
             token: "secret".to_string(),
-            allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions,
-            allow_danger_full_access: false,
-            max_concurrent_dsh_jobs: 10,
-            adb_model: "TEST-MODEL".to_string(),
-            ha_url: "http://127.0.0.1:8123".to_string(),
-            ha_token_file: PathBuf::from("/nonexistent"),
-            ntfy_topic: None,
             audit_log_path: PathBuf::from("/tmp/pc-bridge-test-audit.jsonl"),
             hub_root: PathBuf::from("/tmp/pc-bridge-hub-test"),
+            ..Config::test_default()
         }
     }
 
     #[test]
     fn test_phase1_excludes_and_blocks_open_url() {
-        let tools = tool_definitions(false, false);
-        assert_eq!(tools.len(), 12);
+        let tools = tool_definitions(ToolPolicy {
+            allow_actions: false,
+            danger_full_access: DangerFullAccessPolicy::Disabled,
+        });
+        assert_eq!(tools.len(), 13);
+        assert!(tools.iter().any(|t| t["name"] == "hub.claim_list"));
+        assert!(tools.iter().all(|t| t["name"] != "hub.claim_acquire"));
+        assert!(tools.iter().all(|t| t["name"] != "hub.claim_renew"));
+        assert!(tools.iter().all(|t| t["name"] != "hub.claim_release"));
         assert!(tools.iter().all(|t| t["name"] != "phone.open_url"));
         assert!(tools.iter().all(|t| t["name"] != "hub.log_event"));
         assert!(tools.iter().all(|t| t["name"] != "hub.memory_upsert"));
@@ -1152,7 +1248,10 @@ mod tests {
         assert!(tools.iter().all(|t| t["name"] != "pc.dsh_run_status"));
         assert!(tools.iter().all(|t| t["name"] != "pc.dsh_run_cancel"));
 
-        let action_tools = tool_definitions(true, false);
+        let action_tools = tool_definitions(ToolPolicy {
+            allow_actions: true,
+            danger_full_access: DangerFullAccessPolicy::Disabled,
+        });
         assert!(action_tools.iter().any(|t| t["name"] == "pc.dsh_run_start"));
         assert!(
             action_tools
@@ -1203,7 +1302,10 @@ mod tests {
     #[test]
     fn test_dsh_run_start_permission_mode_enum_reflects_danger_flag() {
         fn permission_modes(allow_danger_full_access: bool) -> Vec<String> {
-            let tools = tool_definitions(true, allow_danger_full_access);
+            let tools = tool_definitions(ToolPolicy {
+                allow_actions: true,
+                danger_full_access: DangerFullAccessPolicy::from_allowed(allow_danger_full_access),
+            });
             let tool = tools
                 .iter()
                 .find(|t| t["name"] == "pc.dsh_run_start")

@@ -30,7 +30,12 @@ pub fn serve(config: Arc<Config>) -> Result<(), String> {
         }
     }
 
-    eprintln!("pc-bridge-mcp listening on http://{}", config.bind);
+    eprintln!("{}", config.startup_banner());
+    if config.has_short_ntfy_topic() {
+        eprintln!(
+            "WARN: pc-bridge-mcp NTFY_TOPIC is shorter than 8 chars; URL redaction remains active but bare-string redaction is skipped (use >= 8 chars)"
+        );
+    }
 
     loop {
         if shutdown.load(Ordering::Relaxed) {
@@ -39,9 +44,10 @@ pub fn serve(config: Arc<Config>) -> Result<(), String> {
         match listener.accept() {
             Ok((stream, _)) => {
                 let cfg = Arc::clone(&config);
+                let stop = Arc::clone(&shutdown);
                 thread::spawn(move || {
                     let _ = stream.set_nonblocking(false);
-                    handle_connection(stream, &cfg);
+                    handle_connection(stream, &cfg, &stop);
                 });
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -91,6 +97,7 @@ fn reason_phrase(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -227,7 +234,7 @@ fn send_response(
     let _ = stream.flush();
 }
 
-fn handle_connection(mut stream: TcpStream, config: &Config) {
+fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBool) {
     let req = match read_request(&mut stream) {
         Ok(r) => r,
         Err((code, msg)) => {
@@ -256,7 +263,49 @@ fn handle_connection(mut stream: TcpStream, config: &Config) {
         return;
     }
 
-    if req.path != "/mcp" {
+    if req.path == "/readyz" && req.method == "GET" {
+        let shutting_down = shutdown.load(Ordering::Relaxed) || crate::dsh_jobs::is_shutting_down();
+        let roots_ok = config.allowed_roots.iter().all(|p| p.is_dir());
+        let audit_log_failures = crate::security::audit_log_failure_count();
+        let version = env!("CARGO_PKG_VERSION");
+        let git_sha = env!("PC_BRIDGE_GIT_SHA");
+
+        let (status, body) = if shutting_down {
+            (
+                503,
+                format!(
+                    r#"{{"ready":false,"version":"{version}","git_sha":"{git_sha}","reason":"shutting_down","audit_log_failures":{audit_log_failures}}}"#
+                ),
+            )
+        } else if !roots_ok {
+            (
+                503,
+                format!(
+                    r#"{{"ready":false,"version":"{version}","git_sha":"{git_sha}","reason":"allowed_roots_unavailable","audit_log_failures":{audit_log_failures}}}"#
+                ),
+            )
+        } else {
+            (
+                200,
+                format!(
+                    r#"{{"ready":true,"version":"{version}","git_sha":"{git_sha}","audit_log_failures":{audit_log_failures}}}"#
+                ),
+            )
+        };
+        send_response(
+            &mut stream,
+            status,
+            reason_phrase(status),
+            &[],
+            Some("application/json"),
+            body.as_bytes(),
+        );
+        return;
+    }
+
+    let is_jobs_ui = req.path == "/jobs" || req.path == "/jobs/";
+    let is_jobs_api = req.path == "/jobs/api";
+    if req.path != "/mcp" && !is_jobs_ui && !is_jobs_api {
         send_response(
             &mut stream,
             404,
@@ -281,6 +330,60 @@ fn handle_connection(mut stream: TcpStream, config: &Config) {
             &[],
             Some("application/json"),
             br#"{"error":"unauthorized"}"#,
+        );
+        return;
+    }
+
+    if is_jobs_ui {
+        if req.method != "GET" {
+            send_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "GET")],
+                Some("application/json"),
+                br#"{"error":"method not allowed"}"#,
+            );
+            return;
+        }
+        send_response(
+            &mut stream,
+            200,
+            "OK",
+            &[
+                ("Cache-Control", "no-store"),
+                ("Content-Security-Policy", crate::jobs_ui::JOBS_UI_CSP),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+            Some("text/html; charset=utf-8"),
+            crate::jobs_ui::JOBS_UI_HTML.as_bytes(),
+        );
+        return;
+    }
+
+    if is_jobs_api {
+        if req.method != "GET" {
+            send_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "GET")],
+                Some("application/json"),
+                br#"{"error":"method not allowed"}"#,
+            );
+            return;
+        }
+        let body = crate::jobs_ui::jobs_api_json(config);
+        send_response(
+            &mut stream,
+            200,
+            "OK",
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+            Some("application/json"),
+            body.as_bytes(),
         );
         return;
     }
@@ -352,26 +455,20 @@ mod tests {
         Config {
             bind: "127.0.0.1:0".to_string(),
             token: "test-http-token-12345".to_string(),
-            allowed_roots: vec![PathBuf::from("/tmp")],
-            allow_actions: false,
-            allow_danger_full_access: false,
-            max_concurrent_dsh_jobs: 10,
-            adb_model: "TEST-MODEL".to_string(),
-            ha_url: "http://127.0.0.1:8123".to_string(),
-            ha_token_file: PathBuf::from("/nonexistent"),
-            ntfy_topic: None,
             audit_log_path: PathBuf::from("/tmp/pc-bridge-http-test-audit.jsonl"),
             hub_root: PathBuf::from("/tmp/pc-bridge-http-test-hub"),
+            ..Config::test_default()
         }
     }
 
-    fn send_raw_http(cfg: &Config, raw_req: &str) -> String {
+    fn send_raw_http_with_shutdown(cfg: &Config, raw_req: &str, shutting_down: bool) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let cfg_clone = cfg.clone();
         let handle = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            handle_connection(stream, &cfg_clone);
+            let stop = AtomicBool::new(shutting_down);
+            handle_connection(stream, &cfg_clone, &stop);
         });
 
         let mut client = TcpStream::connect(addr).unwrap();
@@ -380,6 +477,10 @@ mod tests {
         client.read_to_string(&mut resp).unwrap();
         handle.join().unwrap();
         resp
+    }
+
+    fn send_raw_http(cfg: &Config, raw_req: &str) -> String {
+        send_raw_http_with_shutdown(cfg, raw_req, false)
     }
 
     #[test]
@@ -405,6 +506,36 @@ mod tests {
         let health = send_raw_http(&cfg, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(health.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(health.ends_with(r#"{"ok":true}"#));
+
+        let ready = send_raw_http(&cfg, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(ready.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(ready.contains(r#""ready":true"#));
+        assert!(ready.contains(env!("CARGO_PKG_VERSION")));
+        assert!(ready.contains(env!("PC_BRIDGE_GIT_SHA")));
+        assert!(ready.contains(r#""audit_log_failures":"#));
+
+        let draining = send_raw_http_with_shutdown(
+            &cfg,
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            true,
+        );
+        assert!(draining.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(draining.contains(r#""ready":false"#));
+        assert!(draining.contains(env!("CARGO_PKG_VERSION")));
+        assert!(draining.contains(env!("PC_BRIDGE_GIT_SHA")));
+        assert!(draining.contains(r#""reason":"shutting_down""#));
+
+        let mut bad_roots_cfg = test_cfg();
+        bad_roots_cfg.allowed_roots = vec![PathBuf::from("/nonexistent-pc-bridge-readyz-dir")];
+        let not_ready = send_raw_http(
+            &bad_roots_cfg,
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(not_ready.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(not_ready.contains(r#""ready":false"#));
+        assert!(not_ready.contains(env!("CARGO_PKG_VERSION")));
+        assert!(not_ready.contains(env!("PC_BRIDGE_GIT_SHA")));
+        assert!(not_ready.contains(r#""reason":"allowed_roots_unavailable""#));
 
         let not_found = send_raw_http(&cfg, "GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found\r\n"));
@@ -451,5 +582,51 @@ mod tests {
             "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9999999\r\n\r\n",
         );
         assert!(too_large.starts_with("HTTP/1.1 413 Payload Too Large\r\n"));
+    }
+
+    #[test]
+    fn test_jobs_ui_and_api_require_auth_and_serve_headers() {
+        let cfg = test_cfg();
+
+        let unauth_ui = send_raw_http(&cfg, "GET /jobs/ HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(unauth_ui.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+
+        let unauth_api = send_raw_http(&cfg, "GET /jobs/api HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(unauth_api.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+
+        let ui = send_raw_http(
+            &cfg,
+            &format!(
+                "GET /jobs/ HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\n\r\n",
+                cfg.token
+            ),
+        );
+        assert!(ui.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(ui.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(ui.contains("Cache-Control: no-store"));
+        assert!(ui.contains("Content-Security-Policy:"));
+        assert!(ui.contains("DSH Jobs"));
+
+        let api = send_raw_http(
+            &cfg,
+            &format!(
+                "GET /jobs/api HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\n\r\n",
+                cfg.token
+            ),
+        );
+        assert!(api.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(api.contains("Content-Type: application/json"));
+        assert!(api.contains("Cache-Control: no-store"));
+        assert!(api.contains("\"jobs\""));
+        assert!(api.contains("\"claims\""));
+
+        let post_jobs = send_raw_http(
+            &cfg,
+            &format!(
+                "POST /jobs/api HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\n\r\n",
+                cfg.token
+            ),
+        );
+        assert!(post_jobs.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
     }
 }

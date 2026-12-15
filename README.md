@@ -67,16 +67,116 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 
 - 許可ルート（`PC_BRIDGE_ALLOWED_ROOTS`）の外は読まない・書かない。パスは canonicalize 後に検証する。
 - 既定は読み取り専用。書き込み・通知・実行系は `PC_BRIDGE_ALLOW_ACTIONS` を明示したときだけ公開。
+- **移行注記（v0.2.0）**: `pc.opencode_run_start` / `pc.opencode_run_status` / `pc.opencode_run_cancel` および `PC_BRIDGE_ALLOW_OPENCODE_AUTO` は削除しました。リモートからの非同期エージェント実行は `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` を使用してください。
 - トークンは環境変数またはファイルから読み、ログ・応答に出さない。
 - `hub.*` の書き込みは `PC_BRIDGE_ALLOW_ACTIONS` 必須で、秘密値・PII・`/home/` 等の絶対パスを拒否する。
   `hub.memory_search` / `hub.get_state` も Tier 2 相当のパス・行を返さない。
-- `pc.dsh_run_*` は `PC_BRIDGE_ALLOW_ACTIONS` 必須で、`cwd` / `add_dirs` は許可ルート内に制限し、同時実行数（既定10、`PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS` で1〜32）・出力容量（ストリームあたり256KiB）・タイムアウト（最大1800秒）を強制する。`danger-full-access` は既定拒否（Fail-Closed）で、`PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` / `1` の場合のみ許可する。
+- `pc.dsh_run_*`（`start` / `status` / `cancel`）は一体で `PC_BRIDGE_ALLOW_ACTIONS` 必須（`false` 時はいずれも Fail-Closed で拒否）とし、`cwd` / `add_dirs` は許可ルート内に制限する（`cwd` 省略時の既定 `/tmp` も `PC_BRIDGE_ALLOWED_ROOTS` 内に含まれる場合のみ許可）。同時実行数（既定10、`PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS` で1〜32）・出力容量（ストリームあたり256KiB）・タイムアウト（最大1800秒）を強制し、`danger-full-access` は既定拒否（Fail-Closed）で `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` / `1` の場合のみ許可する。
+- 監査ログ（`audit.jsonl`）の書き込み失敗は握り潰さず、`stderr` への `WARN:` 出力と失敗カウンタ（`pc.system_status` の `audit_log_failures`）で可視化する。
+- **子プロセス環境変数契約**: すべての本番サブプロセス起動は `security::scrubbed_command` を経由し、ブリッジ秘密変数（`PC_BRIDGE_TOKEN` / `PC_BRIDGE_TOKEN_FILE` / `PC_BRIDGE_HA_TOKEN_FILE` / `PC_BRIDGE_NTFY_TOPIC_FILE` / `NTFY_TOPIC` および `PC_BRIDGE_*_{TOKEN,SECRET,KEY,PASSWORD}`）のみを `env::vars_os()` ベースで除去する。非秘密設定（`PC_BRIDGE_ALLOWED_ROOTS` / `PC_BRIDGE_BIND` 等）および DSH/ユーザー環境変数（`DSH_*` / プロバイダ鍵 / `SSH_AUTH_SOCK` / `PATH` 等）は温存する。
+- **応答マスク境界**: ツール成功出力（`mcp.rs` の `Ok` 境界および `dsh_run_status` の `stdout` / `stderr`）は既知秘密のみを置換し、コード差分や設定例を破壊しない。`PC_BRIDGE_TOKEN` は起動時に 8 文字以上を強制（Fail-Closed）し常にマスクする。`NTFY_TOPIC` は URL 形式（`https://ntfy.sh/<topic>`）を長さ問わず常にマスクするが、裸文字列置換は一般語句の誤破壊を避けるため 8 文字以上のみ適用する（8 文字未満では裸文字列置換をスキップし起動時 `WARN:` を出すため、運用上は 8 文字以上のランダムなトピック名を使用する）。エラー応答には汎用パターン（`Bearer ` / `api_key=` / `token=` 等）も含む `redact_secrets` を適用する。
 - Unix では `pc.dsh_run_*` のジョブを独立プロセスグループ（`pgid == pid`）で起動し、キャンセル・タイムアウト・シャットダウン時にグループ単位で `TERM` → `KILL` を送出する。ただし `setsid` 等で別セッション/別プロセスグループへ明示的に離脱した子孫プロセスは PGID シグナルによる封じ込め対象外であり、サービス停止時は systemd の cgroup 回収（`KillMode=control-group`）に依存する。
+
+## 運用（デプロイ・ロールバック・ヘルスチェック）
+
+- systemd user unit 雛形: `deploy/pc-bridge-mcp.service.example`（環境変数ファイルは `.env.example` を `~/.config/pc-bridge-mcp/env` にコピーして `chmod 600`）
+- `GET /healthz`: プロセス生存確認（`200 {"ok":true}`）
+- `GET /readyz`: シャットダウン状態・`PC_BRIDGE_ALLOWED_ROOTS` 全ディレクトリ到達性・`version`・`git_sha`・`audit_log_failures` を返却（正常時 `200 {"ready":true,"version":"...","git_sha":"...","audit_log_failures":0}`、不可/終了中 `503 {"ready":false,"version":"...","git_sha":"...","reason":"...","audit_log_failures":...}`）
+- 起動時に非秘密の設定サマリ 1 行（バージョン・`git_sha`・bind・許可ルート数・各種フラグ）を `stderr` へ出力する。
+
+### デプロイ（systemd user service・失敗時自動ロールバック付き）
+
+Linux では稼働中バイナリへの直接上書きで `ETXTBSY`（`Text file busy`）となるため、別ディレクトリでビルドし、実行中の非同期 DSH ジョブが無いこと（`pc.dsh_run_status` で `running_count == 0`）を確認したうえで `stop` → `install` → `start` する。`stop` 後に差し替え・起動・`/readyz`（`git_sha` 照合含む）が失敗した場合は `trap` で自動的に旧バイナリ復旧または再起動を試み、非 0 で終了する。
+
+```bash
+set -euo pipefail
+
+# 1. 稼働中バイナリと衝突しない別ディレクトリでビルド（git_sha を明示注入）
+BRIDGE_BIND="${PC_BRIDGE_BIND:-127.0.0.1:8088}"
+EXPECTED_SHA="$(git rev-parse --short=12 HEAD)"
+PC_BRIDGE_GIT_SHA="$EXPECTED_SHA" CARGO_TARGET_DIR=/tmp/pc-bridge-mcp-build cargo build --release --locked
+
+# 2. 停止 → 既存バイナリ退避 → 差し替え → 起動（stop 以降の失敗時は自動復旧＋異常終了）
+stopped=0
+swapped=0
+rolling_back=0
+
+wait_ready() {
+  local expected_sha="${1:-}"
+  local last_body=""
+  for _ in $(seq 1 15); do
+    if body="$(curl -sS --connect-timeout 2 --max-time 5 "http://${BRIDGE_BIND}/readyz" 2>&1)"; then
+      last_body="$body"
+      if printf '%s' "$body" | grep -qF '"ready":true' &&
+         { [ -z "$expected_sha" ] || printf '%s' "$body" | grep -qF "\"git_sha\":\"${expected_sha}\""; }; then
+        printf '%s\n' "$body"
+        return 0
+      fi
+    else
+      last_body="$body"
+    fi
+    sleep 0.5
+  done
+  echo "ERROR: /readyz check timed out (last response: ${last_body:-<empty>})" >&2
+  return 1
+}
+
+rollback() {
+  [ "$rolling_back" -eq 1 ] && return 0
+  rolling_back=1
+  trap - ERR INT TERM HUP
+  set +e
+  echo "ERROR: deploy interrupted or failed (stopped=$stopped, swapped=$swapped); attempting recovery" >&2
+  if [ "$stopped" -eq 1 ]; then
+    systemctl --user stop pc-bridge-mcp.service || true
+    if [ "$swapped" -eq 1 ]; then
+      if [ -x target/release/pc-bridge-mcp.prev ]; then
+        install -m 755 target/release/pc-bridge-mcp.prev target/release/pc-bridge-mcp
+      else
+        echo "ERROR: previous binary target/release/pc-bridge-mcp.prev is missing; manual recovery required" >&2
+        exit 1
+      fi
+    fi
+    systemctl --user start pc-bridge-mcp.service
+    wait_ready "" >/dev/null || echo "ERROR: service failed to become ready after rollback" >&2
+  fi
+  exit 1
+}
+trap rollback ERR INT TERM HUP
+
+systemctl --user stop pc-bridge-mcp.service
+stopped=1
+if [ -f target/release/pc-bridge-mcp ]; then
+  install -m 755 target/release/pc-bridge-mcp target/release/pc-bridge-mcp.prev
+fi
+mkdir -p target/release
+swapped=1
+install -m 755 /tmp/pc-bridge-mcp-build/release/pc-bridge-mcp target/release/pc-bridge-mcp
+systemctl --user start pc-bridge-mcp.service
+
+# 3. 起動待ちリトライ・git_sha 照合・稼働確認
+wait_ready "$EXPECTED_SHA"
+systemctl --user is-active pc-bridge-mcp.service
+curl -fsS --connect-timeout 2 --max-time 5 "http://${BRIDGE_BIND}/healthz"
+trap - ERR INT TERM HUP
+```
+
+### ロールバック
+
+```bash
+set -euo pipefail
+test -x target/release/pc-bridge-mcp.prev
+systemctl --user stop pc-bridge-mcp.service
+install -m 755 target/release/pc-bridge-mcp.prev target/release/pc-bridge-mcp
+systemctl --user start pc-bridge-mcp.service
+systemctl --user is-active pc-bridge-mcp.service
+curl -fsS --connect-timeout 2 --max-time 5 "http://${PC_BRIDGE_BIND:-127.0.0.1:8088}/readyz"
+```
 
 ## 開発
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```

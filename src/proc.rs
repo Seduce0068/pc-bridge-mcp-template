@@ -1,7 +1,7 @@
-use crate::security::trim_incomplete_utf8_tail;
+use crate::security::{scrubbed_command, trim_incomplete_utf8_tail};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,7 @@ pub fn run_command_with_timeout(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<CmdOutput, String> {
-    let mut cmd = Command::new(prog);
+    let mut cmd = scrubbed_command(prog);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());

@@ -1,0 +1,23 @@
+[Unit]
+Description=pc-bridge-mcp (local PC & Android MCP bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Copy .env.example to ~/.config/pc-bridge-mcp/env (chmod 600) and fill required values.
+# Leading '-' keeps the file optional when environment variables are supplied via a systemd drop-in.
+EnvironmentFile=-%h/.config/pc-bridge-mcp/env
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+# Matches the README deploy target (adjust the repository path under %h to match your checkout).
+ExecStart=%h/pc-bridge-mcp/target/release/pc-bridge-mcp
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+# Matches pc-bridge-mcp graceful shutdown (SIGTERM -> PGID termination) with cgroup fallback.
+KillMode=control-group
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

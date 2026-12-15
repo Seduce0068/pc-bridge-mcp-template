@@ -189,7 +189,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
     if policy.allow_actions {
         tools.push(json!({
             "name": "hub.log_event",
-            "description": "Append one event to the Tier 1 agent-hub ledger (gated, rejects secrets/PII/absolute paths).",
+            "description": "Append one event to the Tier 1 agent-hub ledger (gated, rejects secrets/PII and /home//users/ absolute paths).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -260,7 +260,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "hub.memory_upsert",
-            "description": "Create or replace one Tier 1 agent-hub memory file (gated, rejects secrets/PII/absolute paths).",
+            "description": "Create or replace one Tier 1 agent-hub memory file (gated, rejects secrets/PII and /home//users/ absolute paths).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

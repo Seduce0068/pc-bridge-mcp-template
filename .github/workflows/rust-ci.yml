@@ -1,0 +1,16 @@
+name: rust-ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@9be8bfed02b5ade14b7bb10718da4fd84c06b1de # v1

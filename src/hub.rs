@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const MAX_READ_BYTES: u64 = 64 * 1024;
 const MAX_OUTPUT_CHARS: usize = 64 * 1024;
@@ -258,7 +257,7 @@ pub fn memory_upsert(config: &Config, args: &Value) -> Result<String, String> {
     Ok(json!({ "status": "upserted", "path": format!("memory/{slug}.md") }).to_string())
 }
 
-fn require_actions(config: &Config) -> Result<(), String> {
+pub(crate) fn require_actions(config: &Config) -> Result<(), String> {
     if config.allow_actions {
         Ok(())
     } else {
@@ -266,7 +265,7 @@ fn require_actions(config: &Config) -> Result<(), String> {
     }
 }
 
-fn hub_root(config: &Config) -> Result<PathBuf, String> {
+pub(crate) fn hub_root(config: &Config) -> Result<PathBuf, String> {
     let canonical = fs::canonicalize(&config.hub_root)
         .map_err(|error| format!("hub root not found: {error}"))?;
     let home = home_dir()?;
@@ -280,7 +279,13 @@ fn hub_root(config: &Config) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-fn int_arg(args: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<u64, String> {
+pub(crate) fn int_arg(
+    args: &Value,
+    key: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64, String> {
     match args.get(key) {
         None => Ok(default),
         Some(value) if value.is_null() => Ok(default),
@@ -291,7 +296,7 @@ fn int_arg(args: &Value, key: &str, default: u64, min: u64, max: u64) -> Result<
     }
 }
 
-fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+pub(crate) fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing string parameter: {key}"))
@@ -412,7 +417,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
     }
 }
 
-fn contains_forbidden(text: &str) -> bool {
+pub(crate) fn contains_forbidden(text: &str) -> bool {
     let lower = text.to_lowercase();
     const FORBIDDEN: &[&str] = &[
         "bearer ",
@@ -450,7 +455,7 @@ fn looks_like_email(word: &str) -> bool {
 }
 
 fn now_ts() -> Result<String, String> {
-    let output = Command::new("date")
+    let output = crate::security::scrubbed_command("date")
         .arg("+%Y-%m-%dT%H:%M:%S%:z")
         .output()
         .map_err(|error| format!("clock: {error}"))?;
@@ -488,18 +493,11 @@ mod tests {
 
     fn test_config(root: &Path, allow_actions: bool) -> Config {
         Config {
-            bind: "127.0.0.1:8088".to_string(),
             token: "secret".to_string(),
-            allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions,
-            allow_danger_full_access: false,
-            max_concurrent_dsh_jobs: 10,
-            adb_model: "TEST-MODEL".to_string(),
-            ha_url: "http://127.0.0.1:8123".to_string(),
-            ha_token_file: PathBuf::from("/nonexistent"),
-            ntfy_topic: None,
             audit_log_path: PathBuf::from("/tmp/pc-bridge-test-audit.jsonl"),
             hub_root: root.to_path_buf(),
+            ..Config::test_default()
         }
     }
 

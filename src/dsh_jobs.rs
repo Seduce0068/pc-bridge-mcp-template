@@ -1,4 +1,7 @@
-use crate::security::{Config, resolve_allowed_path, trim_incomplete_utf8_tail};
+use crate::security::{
+    Config, DangerFullAccessPolicy, redact_known_secrets, redact_secrets, resolve_allowed_path,
+    scrubbed_command, trim_incomplete_utf8_tail,
+};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::env;
@@ -6,7 +9,7 @@ use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -112,6 +115,7 @@ struct JobRecord {
     permission_mode: String,
     timeout_secs: u64,
     started_at: Instant,
+    started_at_unix_secs: u64,
     state: Arc<Mutex<JobState>>,
     stdout: Arc<Mutex<StreamBuf>>,
     stderr: Arc<Mutex<StreamBuf>>,
@@ -126,9 +130,18 @@ impl JobRecord {
     }
 }
 
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn is_write_permission_mode(mode: &str) -> bool {
+    mode != PermissionMode::ReadOnly.as_str()
+}
+
 struct JobRegistry {
     jobs: VecDeque<Arc<JobRecord>>,
     reserved_slots: usize,
+    reserved_write_cwds: Vec<PathBuf>,
     shutting_down: bool,
 }
 
@@ -137,7 +150,38 @@ impl JobRegistry {
         Self {
             jobs: VecDeque::new(),
             reserved_slots: 0,
+            reserved_write_cwds: Vec::new(),
             shutting_down: false,
+        }
+    }
+
+    fn find_conflicting_write_job(&self, cwd: &Path) -> Option<String> {
+        for job in &self.jobs {
+            if !is_write_permission_mode(&job.permission_mode) {
+                continue;
+            }
+            let running = job
+                .state
+                .lock()
+                .map(|s| !s.status.is_terminal())
+                .unwrap_or(false);
+            if running && paths_overlap(&job.cwd, cwd) {
+                return Some(job.id.clone());
+            }
+        }
+        if self
+            .reserved_write_cwds
+            .iter()
+            .any(|p| paths_overlap(p, cwd))
+        {
+            return Some("in-flight-spawn".to_string());
+        }
+        None
+    }
+
+    fn remove_reserved_write_cwd(&mut self, cwd: &Path) {
+        if let Some(idx) = self.reserved_write_cwds.iter().position(|p| p == cwd) {
+            self.reserved_write_cwds.swap_remove(idx);
         }
     }
 
@@ -184,38 +228,113 @@ fn global_registry() -> &'static Mutex<JobRegistry> {
     REGISTRY.get_or_init(|| Mutex::new(JobRegistry::new()))
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn next_job_id() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let secs = current_unix_secs();
     format!("dsh-{secs}-{seq}")
+}
+
+// Async DSH job tools (`pc.dsh_run_start`, `pc.dsh_run_status`, `pc.dsh_run_cancel`)
+// are exposed as a single cohesive action surface gated by `PC_BRIDGE_ALLOW_ACTIONS`.
+// When `allow_actions` is false, all three fail closed with the same contract error.
+fn require_actions_enabled(config: &Config) -> Result<(), String> {
+    if !config.allow_actions {
+        return Err("action disabled (Phase 1): set PC_BRIDGE_ALLOW_ACTIONS=true".to_string());
+    }
+    Ok(())
+}
+
+fn resolve_dsh_cwd(args: &Value, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    match args.get("cwd").and_then(|v| v.as_str()) {
+        Some(raw) if !raw.trim().is_empty() => {
+            let resolved = resolve_allowed_path(raw, allowed_roots)?;
+            if !resolved.is_dir() {
+                return Err("cwd must be a directory".to_string());
+            }
+            Ok(resolved)
+        }
+        _ => {
+            let resolved = resolve_allowed_path("/tmp", allowed_roots).map_err(|_| {
+                "default cwd '/tmp' is outside allowed roots; pass an explicit cwd inside PC_BRIDGE_ALLOWED_ROOTS"
+                    .to_string()
+            })?;
+            if !resolved.is_dir() {
+                return Err("cwd must be a directory".to_string());
+            }
+            Ok(resolved)
+        }
+    }
+}
+
+pub const DANGER_FULL_ACCESS_DISABLED_ERROR: &str = "permission_mode 'danger-full-access' is disabled (set PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true to enable)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+impl PermissionMode {
+    pub const DEFAULT: Self = Self::WorkspaceWrite;
+    pub const ALL: &'static [Self] =
+        &[Self::ReadOnly, Self::WorkspaceWrite, Self::DangerFullAccess];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+            Self::DangerFullAccess => "danger-full-access",
+        }
+    }
+
+    pub fn allowed_names(policy: DangerFullAccessPolicy) -> Vec<&'static str> {
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|mode| !matches!(mode, Self::DangerFullAccess) || policy.is_allowed())
+            .map(Self::as_str)
+            .collect()
+    }
+
+    pub fn invalid_mode_error() -> String {
+        let names = Self::ALL
+            .iter()
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("permission_mode must be one of: {names}")
+    }
+
+    pub fn parse(raw: &str, policy: DangerFullAccessPolicy) -> Result<Self, String> {
+        match raw {
+            "read-only" => Ok(Self::ReadOnly),
+            "workspace-write" => Ok(Self::WorkspaceWrite),
+            "danger-full-access" => {
+                if policy.is_allowed() {
+                    Ok(Self::DangerFullAccess)
+                } else {
+                    Err(DANGER_FULL_ACCESS_DISABLED_ERROR.to_string())
+                }
+            }
+            _ => Err(Self::invalid_mode_error()),
+        }
+    }
 }
 
 fn validate_permission_mode(
     raw: &str,
-    allow_danger_full_access: bool,
+    policy: DangerFullAccessPolicy,
 ) -> Result<&'static str, String> {
-    match raw {
-        "read-only" => Ok("read-only"),
-        "workspace-write" => Ok("workspace-write"),
-        "danger-full-access" => {
-            if allow_danger_full_access {
-                Ok("danger-full-access")
-            } else {
-                Err(
-                    "permission_mode 'danger-full-access' is disabled (set PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true to enable)"
-                        .to_string(),
-                )
-            }
-        }
-        _ => Err(
-            "permission_mode must be one of: read-only, workspace-write, danger-full-access"
-                .to_string(),
-        ),
-    }
+    PermissionMode::parse(raw, policy).map(PermissionMode::as_str)
 }
 
 fn parse_timeout_secs(args: &Value) -> Result<u64, String> {
@@ -285,6 +404,7 @@ struct SpawnSpec {
     permission_mode: String,
     timeout_secs: u64,
     set_node_options: bool,
+    notify_config: Option<Config>,
 }
 
 // INVARIANT: jobs are spawned with process_group(0) on Unix, so the child
@@ -300,7 +420,7 @@ fn signal_process_group(pgid: i32, signal: &str) -> bool {
         return false;
     }
     for program in ["/bin/kill", "/usr/bin/kill"] {
-        match Command::new(program)
+        match scrubbed_command(program)
             .arg(format!("-{signal}"))
             .arg("--")
             .arg(format!("-{pgid}"))
@@ -368,12 +488,16 @@ fn terminate_child_group(child: &mut Child) {
 struct SlotReservation<'a> {
     registry: &'a Mutex<JobRegistry>,
     active: bool,
+    write_cwd: Option<PathBuf>,
 }
 
 impl SlotReservation<'_> {
     fn release(&mut self, reg: &mut JobRegistry) {
         if self.active {
             reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
+            if let Some(cwd) = self.write_cwd.take() {
+                reg.remove_reserved_write_cwd(&cwd);
+            }
             self.active = false;
         }
     }
@@ -387,10 +511,16 @@ impl Drop for SlotReservation<'_> {
         match self.registry.lock() {
             Ok(mut reg) => {
                 reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
+                if let Some(cwd) = self.write_cwd.take() {
+                    reg.remove_reserved_write_cwd(&cwd);
+                }
             }
             Err(poisoned) => {
                 let mut reg = poisoned.into_inner();
                 reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
+                if let Some(cwd) = self.write_cwd.take() {
+                    reg.remove_reserved_write_cwd(&cwd);
+                }
             }
         }
     }
@@ -399,6 +529,7 @@ impl Drop for SlotReservation<'_> {
 fn reserve_slot<'a>(
     registry: &'a Mutex<JobRegistry>,
     max_concurrent_jobs: usize,
+    write_cwd: Option<&Path>,
 ) -> Result<SlotReservation<'a>, String> {
     let mut reg = registry
         .lock()
@@ -412,10 +543,22 @@ fn reserve_slot<'a>(
             "too many concurrent dsh jobs (max {limit}); wait or cancel an active job"
         ));
     }
+    if let Some(cwd) = write_cwd
+        && let Some(conflict_id) = reg.find_conflicting_write_job(cwd)
+    {
+        return Err(format!(
+            "workspace write conflict: active dsh job '{conflict_id}' is already running on an overlapping directory; wait, cancel it, or use a dedicated git worktree"
+        ));
+    }
     reg.reserved_slots += 1;
+    let tracked_cwd = write_cwd.map(Path::to_path_buf);
+    if let Some(ref cwd) = tracked_cwd {
+        reg.reserved_write_cwds.push(cwd.clone());
+    }
     Ok(SlotReservation {
         registry,
         active: true,
+        write_cwd: tracked_cwd,
     })
 }
 
@@ -525,6 +668,13 @@ pub(crate) fn shutdown_all_running_jobs(grace: Duration) -> ShutdownReport {
     shutdown_jobs_in_registry(global_registry(), grace)
 }
 
+pub(crate) fn is_shutting_down() -> bool {
+    global_registry()
+        .lock()
+        .map(|reg| reg.shutting_down)
+        .unwrap_or(true)
+}
+
 fn spawn_job_in_registry(
     registry: &Mutex<JobRegistry>,
     spec: SpawnSpec,
@@ -533,11 +683,16 @@ fn spawn_job_in_registry(
     // Phase 1 (short lock): reserve a slot, then release the registry lock
     // before spawning so a slow spawn/stdin write cannot block other jobs.
     // The reservation guard frees the slot on any early return (RAII).
-    let mut reservation = reserve_slot(registry, max_concurrent_jobs)?;
+    let write_cwd = if is_write_permission_mode(&spec.permission_mode) {
+        Some(spec.cwd.as_path())
+    } else {
+        None
+    };
+    let mut reservation = reserve_slot(registry, max_concurrent_jobs, write_cwd)?;
 
     // Phase 2 (no registry lock held): build and spawn the child. On Unix
     // process_group(0) gives the child its own process group (pgid == pid).
-    let mut cmd = Command::new(&spec.program);
+    let mut cmd = scrubbed_command(&spec.program);
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
@@ -552,12 +707,16 @@ fn spawn_job_in_registry(
     }
 
     let started_at = Instant::now();
+    let started_at_unix_secs = current_unix_secs();
+    let job_id = next_job_id();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", spec.program))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&spec.stdin_data);
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(&spec.stdin_data)
+    {
+        eprintln!("WARN: pc-bridge-mcp dsh job {job_id} stdin write error: {e}");
     }
 
     let stdout_pipe = match child.stdout.take() {
@@ -575,7 +734,6 @@ fn spawn_job_in_registry(
         }
     };
 
-    let job_id = next_job_id();
     let state = Arc::new(Mutex::new(JobState {
         status: JobStatus::Running,
         exit_code: None,
@@ -587,11 +745,12 @@ fn spawn_job_in_registry(
     let cancel_requested = Arc::new(AtomicBool::new(false));
 
     let record = Arc::new(JobRecord {
-        id: job_id,
+        id: job_id.clone(),
         cwd: spec.cwd,
         permission_mode: spec.permission_mode,
         timeout_secs: spec.timeout_secs,
         started_at,
+        started_at_unix_secs,
         state: Arc::clone(&state),
         stdout: Arc::clone(&stdout),
         stderr: Arc::clone(&stderr),
@@ -602,10 +761,24 @@ fn spawn_job_in_registry(
     // the same critical section so the slot is never lost or double-counted.
     // If shutdown started during Phase 2, abort and terminate the child group.
     publish_job_in_registry(registry, &record, &mut reservation, &mut child)?;
+    eprintln!(
+        "INFO: pc-bridge-mcp dsh job {} started (cwd={}, mode={}, timeout={}s)",
+        record.id,
+        record.cwd.display(),
+        record.permission_mode,
+        record.timeout_secs
+    );
 
     let t_out = thread::spawn(move || read_stream_into(stdout_pipe, stdout));
     let t_err = thread::spawn(move || read_stream_into(stderr_pipe, stderr));
 
+    let notify_config = spec.notify_config;
+    let notify_job_id = record.id.clone();
+    let notify_cwd_name = record
+        .cwd
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "workspace".to_string());
     let timeout = Duration::from_secs(spec.timeout_secs.max(1));
     thread::spawn(move || {
         let (final_status, exit_code, err_msg) = loop {
@@ -648,12 +821,17 @@ fn spawn_job_in_registry(
         // On normal exit, drain pipes before marking terminal so callers see full output.
         // On cancel/timeout, mark terminal immediately so grandchild-held pipes cannot stall status.
         let update_state = || {
+            let elapsed = started_at.elapsed().as_secs();
             if let Ok(mut st) = state.lock() {
                 st.status = final_status;
                 st.exit_code = exit_code;
-                st.finished_elapsed_secs = Some(started_at.elapsed().as_secs());
+                st.finished_elapsed_secs = Some(elapsed);
                 st.error = err_msg;
             }
+            eprintln!(
+                "INFO: pc-bridge-mcp dsh job {job_id} finished (status={}, exit_code={exit_code:?}, elapsed={elapsed}s)",
+                final_status.as_str()
+            );
         };
 
         if matches!(final_status, JobStatus::Completed | JobStatus::Failed) {
@@ -665,15 +843,25 @@ fn spawn_job_in_registry(
             let _ = t_out.join();
             let _ = t_err.join();
         }
+
+        if let Some(cfg) = notify_config {
+            let elapsed = started_at.elapsed().as_secs();
+            let title = format!("DSH {} ({})", final_status.as_str(), notify_cwd_name);
+            let exit_part = exit_code.map(|c| format!(" exit={c}")).unwrap_or_default();
+            let body = format!("{notify_job_id} | {elapsed}s{exit_part}");
+            thread::spawn(move || {
+                if let Err(e) = crate::tools::send_phone_notification(&cfg, &title, &body) {
+                    eprintln!("WARN: pc-bridge-mcp finish notify failed for {notify_job_id}: {e}");
+                }
+            });
+        }
     });
 
     Ok(record)
 }
 
 pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
-    if !config.allow_actions {
-        return Err("action disabled (Phase 1)".to_string());
-    }
+    require_actions_enabled(config)?;
 
     let prompt = args
         .get("prompt")
@@ -684,22 +872,13 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         return Err(format!("prompt must be 1..={MAX_PROMPT_CHARS} characters"));
     }
 
-    let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
-        Some(raw) if !raw.trim().is_empty() => {
-            let resolved = resolve_allowed_path(raw, &config.allowed_roots)?;
-            if !resolved.is_dir() {
-                return Err("cwd must be a directory".to_string());
-            }
-            resolved
-        }
-        _ => Path::new("/tmp").to_path_buf(),
-    };
+    let cwd = resolve_dsh_cwd(args, &config.allowed_roots)?;
 
     let mode_raw = args
         .get("permission_mode")
         .and_then(|v| v.as_str())
-        .unwrap_or("workspace-write");
-    let permission_mode = validate_permission_mode(mode_raw, config.allow_danger_full_access)?;
+        .unwrap_or(PermissionMode::DEFAULT.as_str());
+    let permission_mode = validate_permission_mode(mode_raw, config.danger_full_access_policy())?;
     let timeout_secs = parse_timeout_secs(args)?;
 
     let mut add_dirs = Vec::new();
@@ -750,6 +929,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
             permission_mode: permission_mode.to_string(),
             timeout_secs,
             set_node_options: true,
+            notify_config: config.notify_on_job_finish.then(|| config.clone()),
         },
         config.max_concurrent_dsh_jobs,
     )?;
@@ -764,21 +944,31 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
     .to_string())
 }
 
-fn format_job_status(job: &JobRecord, tail_bytes: usize) -> Result<Value, String> {
+fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Result<Value, String> {
     let st = job
         .state
         .lock()
         .map_err(|_| "job state lock poisoned".to_string())?;
-    let (stdout, stdout_truncated) = job
+    let (stdout, stdout_truncated, stdout_bytes) = job
         .stdout
         .lock()
-        .map(|b| b.tail_utf8(tail_bytes))
-        .unwrap_or_else(|_| (String::new(), false));
-    let (stderr, stderr_truncated) = job
+        .map(|b| {
+            let (s, trunc) = b.tail_utf8(tail_bytes);
+            (s, trunc, b.bytes.len())
+        })
+        .unwrap_or_else(|_| (String::new(), false, 0));
+    let (stderr, stderr_truncated, stderr_bytes) = job
         .stderr
         .lock()
-        .map(|b| b.tail_utf8(tail_bytes))
-        .unwrap_or_else(|_| (String::new(), false));
+        .map(|b| {
+            let (s, trunc) = b.tail_utf8(tail_bytes);
+            (s, trunc, b.bytes.len())
+        })
+        .unwrap_or_else(|_| (String::new(), false, 0));
+
+    let redacted_stdout = redact_known_secrets(&stdout, config);
+    let redacted_stderr = redact_known_secrets(&stderr, config);
+    let redacted_error = st.error.as_deref().map(|e| redact_secrets(e, config));
 
     Ok(json!({
         "job_id": job.id,
@@ -786,11 +976,15 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize) -> Result<Value, String
         "cwd": job.cwd.display().to_string(),
         "permission_mode": job.permission_mode,
         "timeout_secs": job.timeout_secs,
+        "started_at_unix_secs": job.started_at_unix_secs,
         "elapsed_secs": job.elapsed_secs(&st),
+        "cancel_requested": job.cancel_requested.load(Ordering::Relaxed),
         "exit_code": st.exit_code,
-        "error": st.error,
-        "stdout": stdout,
-        "stderr": stderr,
+        "error": redacted_error,
+        "stdout": redacted_stdout,
+        "stderr": redacted_stderr,
+        "stdout_bytes": stdout_bytes,
+        "stderr_bytes": stderr_bytes,
         "stdout_truncated": stdout_truncated,
         "stderr_truncated": stderr_truncated,
     }))
@@ -799,6 +993,7 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize) -> Result<Value, String
 fn dsh_run_status_in_registry(
     registry: &Mutex<JobRegistry>,
     args: &Value,
+    config: &Config,
 ) -> Result<String, String> {
     let tail_bytes = parse_tail_bytes(args)?;
 
@@ -815,30 +1010,82 @@ fn dsh_run_status_in_registry(
             .find(job_id)
             .ok_or_else(|| format!("unknown job_id: {job_id}"))?;
         drop(reg);
-        return Ok(format_job_status(&job, tail_bytes)?.to_string());
+        return Ok(format_job_status(&job, tail_bytes, config)?.to_string());
     }
+
+    let running_count = reg.running_count();
+    let reserved_slots = reg.reserved_slots;
+    let occupied_slots = reg.occupied_slots();
+    let retained_count = reg.jobs.len();
+    let shutting_down = reg.shutting_down;
 
     let mut items = Vec::new();
     for job in reg.jobs.iter().rev() {
         if let Ok(st) = job.state.lock() {
+            let (stdout_bytes, stdout_truncated) = job
+                .stdout
+                .lock()
+                .map(|b| (b.bytes.len(), b.truncated))
+                .unwrap_or((0, false));
+            let (stderr_bytes, stderr_truncated) = job
+                .stderr
+                .lock()
+                .map(|b| (b.bytes.len(), b.truncated))
+                .unwrap_or((0, false));
+            let redacted_error = st.error.as_deref().map(|e| redact_secrets(e, config));
             items.push(json!({
                 "job_id": job.id,
                 "status": st.status.as_str(),
                 "cwd": job.cwd.display().to_string(),
                 "permission_mode": job.permission_mode,
+                "timeout_secs": job.timeout_secs,
+                "started_at_unix_secs": job.started_at_unix_secs,
                 "elapsed_secs": job.elapsed_secs(&st),
+                "cancel_requested": job.cancel_requested.load(Ordering::Relaxed),
                 "exit_code": st.exit_code,
+                "error": redacted_error,
+                "stdout_bytes": stdout_bytes,
+                "stderr_bytes": stderr_bytes,
+                "stdout_truncated": stdout_truncated,
+                "stderr_truncated": stderr_truncated,
             }));
         }
     }
-    Ok(json!({ "jobs": items }).to_string())
+    Ok(json!({
+        "running_count": running_count,
+        "reserved_slots": reserved_slots,
+        "occupied_slots": occupied_slots,
+        "retained_count": retained_count,
+        "shutting_down": shutting_down,
+        "jobs": items,
+    })
+    .to_string())
+}
+
+pub(crate) fn jobs_snapshot_json(config: &Config, tail_bytes: usize) -> String {
+    let Ok(reg) = global_registry().lock() else {
+        return json!({ "jobs": [], "running_count": 0, "reserved_slots": 0 }).to_string();
+    };
+    let jobs: Vec<Value> = reg
+        .jobs
+        .iter()
+        .rev()
+        .filter_map(|job| format_job_status(job, tail_bytes, config).ok())
+        .collect();
+    json!({
+        "running_count": reg.running_count(),
+        "reserved_slots": reg.reserved_slots,
+        "occupied_slots": reg.occupied_slots(),
+        "retained_count": jobs.len(),
+        "shutting_down": reg.shutting_down,
+        "jobs": jobs,
+    })
+    .to_string()
 }
 
 pub fn dsh_run_status(args: &Value, config: &Config) -> Result<String, String> {
-    if !config.allow_actions {
-        return Err("action disabled (Phase 1)".to_string());
-    }
-    dsh_run_status_in_registry(global_registry(), args)
+    require_actions_enabled(config)?;
+    dsh_run_status_in_registry(global_registry(), args, config)
 }
 
 fn dsh_run_cancel_in_registry(
@@ -887,20 +1134,21 @@ fn dsh_run_cancel_in_registry(
 }
 
 pub fn dsh_run_cancel(args: &Value, config: &Config) -> Result<String, String> {
-    if !config.allow_actions {
-        return Err("action disabled (Phase 1)".to_string());
-    }
+    require_actions_enabled(config)?;
     dsh_run_cancel_in_registry(global_registry(), args)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn wait_until_terminal(registry: &Mutex<JobRegistry>, job_id: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let text = dsh_run_status_in_registry(registry, &json!({ "job_id": job_id })).unwrap();
+            let cfg = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
+            let text =
+                dsh_run_status_in_registry(registry, &json!({ "job_id": job_id }), &cfg).unwrap();
             let v: Value = serde_json::from_str(&text).unwrap();
             if v["status"].as_str() != Some("running") || Instant::now() >= deadline {
                 return v;
@@ -912,64 +1160,60 @@ mod tests {
     #[test]
     fn test_validate_permission_mode() {
         assert_eq!(
-            validate_permission_mode("read-only", false).unwrap(),
+            validate_permission_mode("read-only", DangerFullAccessPolicy::Disabled).unwrap(),
             "read-only"
         );
         assert_eq!(
-            validate_permission_mode("read-only", true).unwrap(),
+            validate_permission_mode("read-only", DangerFullAccessPolicy::Allowed).unwrap(),
             "read-only"
         );
         assert_eq!(
-            validate_permission_mode("workspace-write", false).unwrap(),
+            validate_permission_mode("workspace-write", DangerFullAccessPolicy::Disabled).unwrap(),
             "workspace-write"
         );
         assert_eq!(
-            validate_permission_mode("workspace-write", true).unwrap(),
+            validate_permission_mode("workspace-write", DangerFullAccessPolicy::Allowed).unwrap(),
             "workspace-write"
         );
         assert_eq!(
-            validate_permission_mode("danger-full-access", true).unwrap(),
+            validate_permission_mode("danger-full-access", DangerFullAccessPolicy::Allowed)
+                .unwrap(),
             "danger-full-access"
         );
-        assert!(validate_permission_mode("full-access", true).is_err());
-        assert!(validate_permission_mode("auto", true).is_err());
-        assert!(validate_permission_mode("full-access", false).is_err());
+        let invalid =
+            validate_permission_mode("full-access", DangerFullAccessPolicy::Allowed).unwrap_err();
+        assert_eq!(invalid, PermissionMode::invalid_mode_error());
+        assert!(validate_permission_mode("auto", DangerFullAccessPolicy::Allowed).is_err());
+        assert!(validate_permission_mode("full-access", DangerFullAccessPolicy::Disabled).is_err());
     }
 
-    fn dummy_dsh_config(allow_danger_full_access: bool) -> Config {
+    fn dummy_dsh_config(danger_policy: DangerFullAccessPolicy) -> Config {
         Config {
-            bind: "127.0.0.1:8088".to_string(),
             token: "secret".to_string(),
-            allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions: true,
-            allow_danger_full_access,
-            max_concurrent_dsh_jobs: 10,
-            adb_model: "TEST-MODEL".to_string(),
-            ha_url: "http://127.0.0.1:8123".to_string(),
-            ha_token_file: PathBuf::from("/nonexistent"),
-            ntfy_topic: None,
+            allow_danger_full_access: danger_policy.is_allowed(),
             audit_log_path: PathBuf::from("/tmp/pc-bridge-dsh-test-audit.jsonl"),
             hub_root: PathBuf::from("/tmp/pc-bridge-dsh-test-hub"),
+            ..Config::test_default()
         }
     }
 
     #[test]
     fn test_danger_full_access_rejected_when_not_allowed() {
-        let err = validate_permission_mode("danger-full-access", false).unwrap_err();
-        assert_eq!(
-            err,
-            "permission_mode 'danger-full-access' is disabled (set PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true to enable)"
-        );
+        let err = validate_permission_mode("danger-full-access", DangerFullAccessPolicy::Disabled)
+            .unwrap_err();
+        assert_eq!(err, DANGER_FULL_ACCESS_DISABLED_ERROR);
 
         assert_eq!(
-            validate_permission_mode("danger-full-access", true).unwrap(),
+            validate_permission_mode("danger-full-access", DangerFullAccessPolicy::Allowed)
+                .unwrap(),
             "danger-full-access"
         );
     }
 
     #[test]
     fn test_dsh_run_start_rejects_danger_full_access_when_disabled() {
-        let cfg = dummy_dsh_config(false);
+        let cfg = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
         let err = dsh_run_start(
             &json!({ "prompt": "hello", "permission_mode": "danger-full-access" }),
             &cfg,
@@ -1062,6 +1306,7 @@ mod tests {
                 permission_mode: "workspace-write".to_string(),
                 timeout_secs: 5,
                 set_node_options: false,
+                notify_config: None,
             },
             2,
         )
@@ -1087,6 +1332,7 @@ mod tests {
                 permission_mode: "workspace-write".to_string(),
                 timeout_secs: 30,
                 set_node_options: false,
+                notify_config: None,
             },
             2,
         )
@@ -1115,6 +1361,7 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 1,
                 set_node_options: false,
+                notify_config: None,
             },
             2,
         )
@@ -1138,6 +1385,7 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 10,
                 set_node_options: false,
+                notify_config: None,
             },
             2,
         )
@@ -1152,6 +1400,7 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 10,
                 set_node_options: false,
+                notify_config: None,
             },
             2,
         )
@@ -1167,6 +1416,7 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 10,
                 set_node_options: false,
+                notify_config: None,
             },
             2,
         )
@@ -1256,6 +1506,7 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs,
                 set_node_options: false,
+                notify_config: None,
             },
             10,
         )
@@ -1310,6 +1561,7 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 30,
                 set_node_options: false,
+                notify_config: None,
             },
             10,
         )
@@ -1349,6 +1601,7 @@ mod tests {
                     permission_mode: "read-only".to_string(),
                     timeout_secs: 5,
                     set_node_options: false,
+                    notify_config: None,
                 },
                 1,
             )
@@ -1373,6 +1626,7 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 5,
                 set_node_options: false,
+                notify_config: None,
             },
             1,
         )
@@ -1398,6 +1652,7 @@ mod tests {
                         permission_mode: "read-only".to_string(),
                         timeout_secs: 10,
                         set_node_options: false,
+                        notify_config: None,
                     },
                     2,
                 )
@@ -1447,6 +1702,7 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 5,
                 set_node_options: false,
+                notify_config: None,
             },
             4,
         )
@@ -1466,8 +1722,8 @@ mod tests {
 
         let reg_spawn = Arc::clone(&registry);
         let spawn_thread = thread::spawn(move || {
-            let mut reservation = reserve_slot(&reg_spawn, 2).unwrap();
-            let mut cmd = Command::new("/bin/sh");
+            let mut reservation = reserve_slot(&reg_spawn, 2, None).unwrap();
+            let mut cmd = std::process::Command::new("/bin/sh");
             cmd.args(["-c", "exec sleep 30"])
                 .current_dir("/tmp")
                 .stdin(Stdio::null())
@@ -1485,6 +1741,7 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 30,
                 started_at: Instant::now(),
+                started_at_unix_secs: 0,
                 state: Arc::new(Mutex::new(JobState {
                     status: JobStatus::Running,
                     exit_code: None,
@@ -1547,6 +1804,7 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 30,
                 set_node_options: false,
+                notify_config: None,
             },
             4,
         )
@@ -1559,5 +1817,273 @@ mod tests {
 
         let status = wait_until_terminal(&registry, &job.id);
         assert_eq!(status["status"], "cancelled");
+    }
+
+    #[test]
+    fn test_resolve_dsh_cwd_contract() {
+        let tmp_canon = std::fs::canonicalize("/tmp").unwrap();
+        let allowed_with_tmp = vec![tmp_canon.clone()];
+        assert_eq!(
+            resolve_dsh_cwd(&json!({}), &allowed_with_tmp).unwrap(),
+            tmp_canon
+        );
+        assert_eq!(
+            resolve_dsh_cwd(&json!({ "cwd": "   " }), &allowed_with_tmp).unwrap(),
+            tmp_canon
+        );
+
+        let isolated = env::temp_dir().join(format!("pc-bridge-cwd-test-{}", current_unix_secs()));
+        std::fs::create_dir_all(&isolated).unwrap();
+        let isolated_canon = std::fs::canonicalize(&isolated).unwrap();
+        let allowed_no_tmp = vec![isolated_canon.clone()];
+
+        let err = resolve_dsh_cwd(&json!({}), &allowed_no_tmp).unwrap_err();
+        assert!(err.contains("default cwd '/tmp' is outside allowed roots"));
+        assert_eq!(
+            resolve_dsh_cwd(
+                &json!({ "cwd": isolated_canon.display().to_string() }),
+                &allowed_no_tmp
+            )
+            .unwrap(),
+            isolated_canon
+        );
+        let _ = std::fs::remove_dir_all(&isolated);
+    }
+
+    #[test]
+    fn test_allow_actions_false_blocks_all_dsh_run_tools() {
+        let cfg = Config {
+            bind: "127.0.0.1:8088".to_string(),
+            token: "tok".to_string(),
+            allowed_roots: vec![PathBuf::from("/tmp")],
+            allow_actions: false,
+            allow_danger_full_access: false,
+            max_concurrent_dsh_jobs: 4,
+            notify_on_job_finish: false,
+            adb_model: "TEST".to_string(),
+            ha_url: "http://127.0.0.1:8123".to_string(),
+            ha_token_file: PathBuf::from("/nonexistent"),
+            ntfy_topic: None,
+            audit_log_path: PathBuf::from("/tmp/pc-bridge-test-audit.jsonl"),
+            hub_root: PathBuf::from("/tmp/pc-bridge-test-hub"),
+        };
+        for err in [
+            dsh_run_start(&json!({ "prompt": "hi" }), &cfg).unwrap_err(),
+            dsh_run_status(&json!({}), &cfg).unwrap_err(),
+            dsh_run_cancel(&json!({ "job_id": "dsh-1-1" }), &cfg).unwrap_err(),
+        ] {
+            assert!(err.contains("action disabled (Phase 1)"));
+            assert!(err.contains("PC_BRIDGE_ALLOW_ACTIONS=true"));
+        }
+    }
+
+    #[test]
+    fn test_status_observability_fields() {
+        let registry = Mutex::new(JobRegistry::new());
+        let job = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "printf hello; printf err >&2".to_string()],
+                cwd: PathBuf::from("/tmp"),
+                stdin_data: Vec::new(),
+                permission_mode: "read-only".to_string(),
+                timeout_secs: 30,
+                set_node_options: false,
+                notify_config: None,
+            },
+            4,
+        )
+        .unwrap();
+
+        let single = wait_until_terminal(&registry, &job.id);
+        assert_eq!(single["status"], "completed");
+        assert!(single["started_at_unix_secs"].as_u64().unwrap() > 0);
+        assert_eq!(single["cancel_requested"], false);
+        assert_eq!(single["stdout_bytes"], 5);
+        assert_eq!(single["stderr_bytes"], 3);
+
+        let cfg = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
+        let list_text = dsh_run_status_in_registry(&registry, &json!({}), &cfg).unwrap();
+        let list: Value = serde_json::from_str(&list_text).unwrap();
+        assert_eq!(list["running_count"], 0);
+        assert_eq!(list["reserved_slots"], 0);
+        assert_eq!(list["occupied_slots"], 0);
+        assert_eq!(list["retained_count"], 1);
+        assert_eq!(list["shutting_down"], false);
+        let item = &list["jobs"][0];
+        assert_eq!(item["job_id"], job.id);
+        assert_eq!(item["timeout_secs"], 30);
+        assert_eq!(item["cancel_requested"], false);
+        assert_eq!(item["stdout_bytes"], 5);
+        assert_eq!(item["stderr_bytes"], 3);
+        assert_eq!(item["stdout_truncated"], false);
+        assert_eq!(item["stderr_truncated"], false);
+    }
+
+    #[test]
+    fn test_format_job_status_redacts_known_secrets_without_corrupting_code_examples() {
+        let registry = Mutex::new(JobRegistry::new());
+        let mut cfg = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
+        cfg.token = "bridge-super-secret-token-value".to_string();
+        cfg.ntfy_topic = Some("bridge-ntfy-topic-secret".to_string());
+        let cmd_script = format!(
+            "printf 'tok={} api_key=example_doc_value'; printf 'topic={}' >&2",
+            cfg.token,
+            cfg.ntfy_topic.as_deref().unwrap()
+        );
+        let job = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), cmd_script],
+                cwd: PathBuf::from("/tmp"),
+                stdin_data: Vec::new(),
+                permission_mode: "read-only".to_string(),
+                timeout_secs: 30,
+                set_node_options: false,
+                notify_config: None,
+            },
+            4,
+        )
+        .unwrap();
+
+        let _ = wait_until_terminal(&registry, &job.id);
+        let raw =
+            dsh_run_status_in_registry(&registry, &json!({ "job_id": job.id }), &cfg).unwrap();
+        let status: Value = serde_json::from_str(&raw).unwrap();
+        let stdout = status["stdout"].as_str().unwrap();
+        let stderr = status["stderr"].as_str().unwrap();
+        assert!(!stdout.contains(&cfg.token), "stdout leaked bridge token");
+        assert!(
+            stdout.contains("api_key=example_doc_value"),
+            "stdout code example was unexpectedly corrupted: {stdout}"
+        );
+        assert!(
+            !stderr.contains("bridge-ntfy-topic-secret"),
+            "stderr leaked ntfy topic"
+        );
+        assert!(stdout.contains("[REDACTED]"));
+        assert!(stderr.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_workspace_write_conflict_blocks_overlapping_cwd_and_allows_distinct_worktrees() {
+        let registry = Mutex::new(JobRegistry::new());
+        let base = env::temp_dir().join(format!("pc-bridge-cwd-guard-{}", current_unix_secs()));
+        let sub = base.join("sub");
+        let other = env::temp_dir().join(format!("pc-bridge-cwd-other-{}", current_unix_secs()));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let j1 = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exec sleep 10".to_string()],
+                cwd: base.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+            },
+            4,
+        )
+        .unwrap();
+
+        let err_same = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo same".to_string()],
+                cwd: base.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+            },
+            4,
+        )
+        .err()
+        .expect("same cwd workspace-write must conflict");
+        assert!(err_same.contains("workspace write conflict"));
+        assert!(err_same.contains(&j1.id));
+
+        let err_sub = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo sub".to_string()],
+                cwd: sub.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+            },
+            4,
+        )
+        .err()
+        .expect("nested cwd workspace-write must conflict");
+        assert!(err_sub.contains("workspace write conflict"));
+
+        let ro = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo ro".to_string()],
+                cwd: base.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "read-only".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+            },
+            4,
+        )
+        .expect("read-only on same cwd must be allowed");
+
+        let wt = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo wt".to_string()],
+                cwd: other.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+            },
+            4,
+        )
+        .expect("distinct worktree cwd must be allowed");
+
+        let _ = wait_until_terminal(&registry, &ro.id);
+        let _ = wait_until_terminal(&registry, &wt.id);
+        j1.cancel_requested.store(true, Ordering::Relaxed);
+        let _ = wait_until_terminal(&registry, &j1.id);
+
+        let j_after = spawn_job_in_registry(
+            &registry,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo after".to_string()],
+                cwd: base.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+            },
+            4,
+        )
+        .expect("workspace-write after prior job completes must succeed");
+        let _ = wait_until_terminal(&registry, &j_after.id);
+
+        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(other);
     }
 }

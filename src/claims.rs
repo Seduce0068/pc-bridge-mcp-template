@@ -1,0 +1,810 @@
+//! マルチハーネス横断の軽量 Lease（排他ロック）ストア。
+//!
+//! `<hub_root>/state/claims.json` に現在アクティブな着手 Lease と
+//! 直近の完了済み冪等履歴（最大 100 件）を原子的に永続化する。
+//! プロセス内 `Mutex` と一時ファイル `rename` により、新規外部依存ゼロで
+//! CAS（Compare-And-Swap）排他制御を提供する。
+
+use crate::hub::{contains_forbidden, hub_root, int_arg, req_str, require_actions};
+use crate::security::{Config, is_sensitive_path};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const DEFAULT_TTL_SECS: u64 = 2700;
+const MIN_TTL_SECS: u64 = 60;
+const MAX_TTL_SECS: u64 = 14_400;
+const MAX_ACTIVE_CLAIMS: usize = 256;
+const MAX_COMPLETED_HISTORY: usize = 100;
+const MAX_STORE_BYTES: u64 = 512 * 1024;
+const OUTCOMES: &[&str] = &["completed", "aborted"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaimRecord {
+    resource_key: String,
+    holder: String,
+    acquired_at_unix_secs: u64,
+    expires_at_unix_secs: u64,
+    idempotency_key: Option<String>,
+    base_sha: Option<String>,
+    worktree: Option<String>,
+    reference: Option<String>,
+}
+
+impl ClaimRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "resource_key": self.resource_key,
+            "holder": self.holder,
+            "acquired_at_unix_secs": self.acquired_at_unix_secs,
+            "expires_at_unix_secs": self.expires_at_unix_secs,
+            "idempotency_key": self.idempotency_key,
+            "base_sha": self.base_sha,
+            "worktree": self.worktree,
+            "ref": self.reference,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            resource_key: v.get("resource_key")?.as_str()?.to_string(),
+            holder: v.get("holder")?.as_str()?.to_string(),
+            acquired_at_unix_secs: v.get("acquired_at_unix_secs")?.as_u64()?,
+            expires_at_unix_secs: v.get("expires_at_unix_secs")?.as_u64()?,
+            idempotency_key: v
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            base_sha: v
+                .get("base_sha")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            worktree: v
+                .get("worktree")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            reference: v.get("ref").and_then(Value::as_str).map(str::to_string),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompletedRecord {
+    resource_key: String,
+    idempotency_key: Option<String>,
+    holder: String,
+    completed_at_unix_secs: u64,
+    result_ref: Option<String>,
+    result_sha: Option<String>,
+}
+
+impl CompletedRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "resource_key": self.resource_key,
+            "idempotency_key": self.idempotency_key,
+            "holder": self.holder,
+            "completed_at_unix_secs": self.completed_at_unix_secs,
+            "result_ref": self.result_ref,
+            "result_sha": self.result_sha,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            resource_key: v.get("resource_key")?.as_str()?.to_string(),
+            idempotency_key: v
+                .get("idempotency_key")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            holder: v.get("holder")?.as_str()?.to_string(),
+            completed_at_unix_secs: v.get("completed_at_unix_secs")?.as_u64()?,
+            result_ref: v
+                .get("result_ref")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            result_sha: v
+                .get("result_sha")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct ClaimStore {
+    active: BTreeMap<String, ClaimRecord>,
+    completed: Vec<CompletedRecord>,
+}
+
+impl ClaimStore {
+    fn purge_expired(&mut self, now: u64) {
+        self.active
+            .retain(|_, record| record.expires_at_unix_secs > now);
+    }
+
+    fn to_json(&self) -> Value {
+        let mut active_map = Map::new();
+        for (k, v) in &self.active {
+            active_map.insert(k.clone(), v.to_json());
+        }
+        let completed_arr: Vec<Value> = self
+            .completed
+            .iter()
+            .map(CompletedRecord::to_json)
+            .collect();
+        json!({
+            "version": 1,
+            "active": Value::Object(active_map),
+            "completed": completed_arr,
+        })
+    }
+
+    fn from_json(v: &Value) -> Result<Self, String> {
+        let mut store = Self::default();
+        if let Some(obj) = v.get("active").and_then(Value::as_object) {
+            for (k, val) in obj {
+                if let Some(rec) = ClaimRecord::from_json(val) {
+                    store.active.insert(k.clone(), rec);
+                }
+            }
+        }
+        if let Some(arr) = v.get("completed").and_then(Value::as_array) {
+            for val in arr {
+                if let Some(rec) = CompletedRecord::from_json(val) {
+                    store.completed.push(rec);
+                }
+            }
+        }
+        Ok(store)
+    }
+}
+
+fn claims_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn claims_path(config: &Config) -> Result<PathBuf, String> {
+    let root = hub_root(config)?;
+    let path = root.join("state").join("claims.json");
+    if is_sensitive_path(&path) {
+        return Err("access denied: sensitive claims path".to_string());
+    }
+    Ok(path)
+}
+
+fn load_store(path: &PathBuf) -> Result<ClaimStore, String> {
+    if !path.is_file() {
+        return Ok(ClaimStore::default());
+    }
+    let meta = fs::metadata(path).map_err(|e| format!("stat claims store: {e}"))?;
+    if meta.len() > MAX_STORE_BYTES {
+        return Err(format!("claims store exceeds {MAX_STORE_BYTES} bytes"));
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("read claims store: {e}"))?;
+    let val: Value =
+        serde_json::from_str(&text).map_err(|e| format!("invalid claims store json: {e}"))?;
+    ClaimStore::from_json(&val)
+}
+
+fn save_store(path: &PathBuf, store: &ClaimStore) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create claims state dir: {e}"))?;
+    }
+    let serialized = serde_json::to_string_pretty(&store.to_json())
+        .map_err(|e| format!("serialize claims store: {e}"))?;
+    if contains_forbidden(&serialized) {
+        return Err("claim contains forbidden text (secret / PII / absolute path)".to_string());
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp, serialized).map_err(|e| format!("write claims tmp: {e}"))?;
+    fs::rename(&tmp, path).map_err(|e| format!("replace claims store: {e}"))?;
+    Ok(())
+}
+
+fn validate_resource_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() || key.len() > 128 {
+        return Err("resource_key must be 1..128 characters".to_string());
+    }
+    let bytes = key.as_bytes();
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err("resource_key must start with [a-z0-9]".to_string());
+    }
+    if !bytes.iter().all(|b| {
+        b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || matches!(b, b':' | b'.' | b'_' | b'/' | b'#' | b'-')
+    }) {
+        return Err("resource_key contains invalid characters".to_string());
+    }
+    if key.contains("..") {
+        return Err("resource_key must not contain '..'".to_string());
+    }
+    Ok(key.to_string())
+}
+
+fn validate_holder(raw: &str) -> Result<String, String> {
+    let holder = raw.trim();
+    if holder.is_empty() || holder.chars().count() > 80 || holder.contains('\n') {
+        return Err("holder must be 1..80 characters on one line".to_string());
+    }
+    if contains_forbidden(holder) {
+        return Err("holder contains forbidden text".to_string());
+    }
+    Ok(holder.to_string())
+}
+
+fn opt_str_field(args: &Value, key: &str, max_chars: usize) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| format!("{key} must be a string"))?
+                .trim();
+            if s.is_empty() {
+                return Ok(None);
+            }
+            if s.chars().count() > max_chars || s.contains('\n') {
+                return Err(format!(
+                    "{key} must be 1..{max_chars} characters on one line"
+                ));
+            }
+            if contains_forbidden(s) {
+                return Err(format!(
+                    "{key} contains forbidden text (secret / PII / absolute path)"
+                ));
+            }
+            Ok(Some(s.to_string()))
+        }
+    }
+}
+
+fn opt_sha_field(args: &Value, key: &str) -> Result<Option<String>, String> {
+    let Some(s) = opt_str_field(args, key, 40)? else {
+        return Ok(None);
+    };
+    if s.len() < 7 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{key} must be 7..40 hex characters"));
+    }
+    Ok(Some(s.to_ascii_lowercase()))
+}
+
+fn opt_bool_field(args: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| format!("{key} must be a boolean")),
+    }
+}
+
+pub fn claim_list(config: &Config, args: &Value) -> Result<String, String> {
+    claim_list_at(config, args, current_unix_secs())
+}
+
+fn claim_list_at(config: &Config, args: &Value, now: u64) -> Result<String, String> {
+    let prefix = opt_str_field(args, "prefix", 128)?;
+    let include_completed = opt_bool_field(args, "include_completed", true)?;
+    let path = claims_path(config)?;
+
+    let _guard = claims_mutex()
+        .lock()
+        .map_err(|_| "claims lock poisoned".to_string())?;
+    let mut store = load_store(&path)?;
+    store.purge_expired(now);
+
+    let active: Vec<Value> = store
+        .active
+        .values()
+        .filter(|rec| {
+            prefix
+                .as_deref()
+                .map(|p| rec.resource_key.starts_with(p))
+                .unwrap_or(true)
+        })
+        .map(ClaimRecord::to_json)
+        .collect();
+
+    let completed: Vec<Value> = if include_completed {
+        store
+            .completed
+            .iter()
+            .filter(|rec| {
+                prefix
+                    .as_deref()
+                    .map(|p| rec.resource_key.starts_with(p))
+                    .unwrap_or(true)
+            })
+            .map(CompletedRecord::to_json)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    serde_json::to_string_pretty(&json!({
+        "now_unix_secs": now,
+        "active_count": active.len(),
+        "active": active,
+        "completed": completed,
+    }))
+    .map_err(|e| format!("serialize: {e}"))
+}
+
+pub fn claim_acquire(config: &Config, args: &Value) -> Result<String, String> {
+    claim_acquire_at(config, args, current_unix_secs())
+}
+
+fn claim_acquire_at(config: &Config, args: &Value, now: u64) -> Result<String, String> {
+    require_actions(config)?;
+    let resource_key = validate_resource_key(req_str(args, "resource_key")?)?;
+    let holder = validate_holder(req_str(args, "holder")?)?;
+    let ttl_secs = int_arg(
+        args,
+        "ttl_secs",
+        DEFAULT_TTL_SECS,
+        MIN_TTL_SECS,
+        MAX_TTL_SECS,
+    )?;
+    let idempotency_key = opt_str_field(args, "idempotency_key", 128)?;
+    let base_sha = opt_sha_field(args, "base_sha")?;
+    let worktree = opt_str_field(args, "worktree", 120)?;
+    let reference = opt_str_field(args, "ref", 500)?;
+    let path = claims_path(config)?;
+
+    let _guard = claims_mutex()
+        .lock()
+        .map_err(|_| "claims lock poisoned".to_string())?;
+    let mut store = load_store(&path)?;
+    store.purge_expired(now);
+
+    if let Some(ref idem) = idempotency_key
+        && let Some(done) = store
+            .completed
+            .iter()
+            .rev()
+            .find(|rec| rec.idempotency_key.as_deref() == Some(idem.as_str()))
+    {
+        return serde_json::to_string_pretty(&json!({
+            "status": "already_completed",
+            "completed": done.to_json(),
+        }))
+        .map_err(|e| format!("serialize: {e}"));
+    }
+
+    let mut reentered = false;
+    if let Some(existing) = store.active.get(&resource_key) {
+        if existing.holder != holder {
+            let ref_note = existing
+                .reference
+                .as_deref()
+                .map(|r| format!(" (ref: {r})"))
+                .unwrap_or_default();
+            return Err(format!(
+                "claim conflict: resource '{}' is held by '{}' until {}{}",
+                resource_key, existing.holder, existing.expires_at_unix_secs, ref_note
+            ));
+        }
+        reentered = true;
+    } else if store.active.len() >= MAX_ACTIVE_CLAIMS {
+        return Err(format!(
+            "too many active claims (max {MAX_ACTIVE_CLAIMS}); release finished claims first"
+        ));
+    }
+
+    let record = ClaimRecord {
+        resource_key: resource_key.clone(),
+        holder,
+        acquired_at_unix_secs: now,
+        expires_at_unix_secs: now.saturating_add(ttl_secs),
+        idempotency_key,
+        base_sha,
+        worktree,
+        reference,
+    };
+    store.active.insert(resource_key, record.clone());
+    save_store(&path, &store)?;
+
+    serde_json::to_string_pretty(&json!({
+        "status": "acquired",
+        "reentered": reentered,
+        "claim": record.to_json(),
+    }))
+    .map_err(|e| format!("serialize: {e}"))
+}
+
+pub fn claim_renew(config: &Config, args: &Value) -> Result<String, String> {
+    claim_renew_at(config, args, current_unix_secs())
+}
+
+fn claim_renew_at(config: &Config, args: &Value, now: u64) -> Result<String, String> {
+    require_actions(config)?;
+    let resource_key = validate_resource_key(req_str(args, "resource_key")?)?;
+    let holder = validate_holder(req_str(args, "holder")?)?;
+    let ttl_secs = int_arg(
+        args,
+        "ttl_secs",
+        DEFAULT_TTL_SECS,
+        MIN_TTL_SECS,
+        MAX_TTL_SECS,
+    )?;
+    let path = claims_path(config)?;
+
+    let _guard = claims_mutex()
+        .lock()
+        .map_err(|_| "claims lock poisoned".to_string())?;
+    let mut store = load_store(&path)?;
+    store.purge_expired(now);
+
+    let Some(record) = store.active.get_mut(&resource_key) else {
+        return Err(format!("claim not found or expired: '{resource_key}'"));
+    };
+    if record.holder != holder {
+        return Err(format!(
+            "claim renew denied: resource '{}' is held by '{}'",
+            resource_key, record.holder
+        ));
+    }
+    record.expires_at_unix_secs = now.saturating_add(ttl_secs);
+    let updated = record.clone();
+    save_store(&path, &store)?;
+
+    serde_json::to_string_pretty(&json!({
+        "status": "renewed",
+        "claim": updated.to_json(),
+    }))
+    .map_err(|e| format!("serialize: {e}"))
+}
+
+pub fn claim_release(config: &Config, args: &Value) -> Result<String, String> {
+    claim_release_at(config, args, current_unix_secs())
+}
+
+fn claim_release_at(config: &Config, args: &Value, now: u64) -> Result<String, String> {
+    require_actions(config)?;
+    let resource_key = validate_resource_key(req_str(args, "resource_key")?)?;
+    let holder = validate_holder(req_str(args, "holder")?)?;
+    let outcome = match args.get("outcome") {
+        None | Some(Value::Null) => "completed".to_string(),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "outcome must be a string".to_string())?;
+            if OUTCOMES.contains(&s) {
+                s.to_string()
+            } else {
+                return Err(format!("outcome must be one of: {}", OUTCOMES.join(", ")));
+            }
+        }
+    };
+    let result_ref = opt_str_field(args, "result_ref", 500)?;
+    let result_sha = opt_sha_field(args, "result_sha")?;
+    let force = opt_bool_field(args, "force", false)?;
+    let path = claims_path(config)?;
+
+    let _guard = claims_mutex()
+        .lock()
+        .map_err(|_| "claims lock poisoned".to_string())?;
+    let mut store = load_store(&path)?;
+    store.purge_expired(now);
+
+    let Some(existing) = store.active.get(&resource_key) else {
+        return Ok(json!({
+            "status": "not_found",
+            "resource_key": resource_key,
+        })
+        .to_string());
+    };
+    if existing.holder != holder && !force {
+        return Err(format!(
+            "claim release denied: resource '{}' is held by '{}' (pass force=true to override)",
+            resource_key, existing.holder
+        ));
+    }
+
+    let removed = store
+        .active
+        .remove(&resource_key)
+        .expect("verified present");
+
+    let mut completed_entry = None;
+    if outcome == "completed" {
+        let rec = CompletedRecord {
+            resource_key: removed.resource_key.clone(),
+            idempotency_key: removed.idempotency_key.clone(),
+            holder: removed.holder.clone(),
+            completed_at_unix_secs: now,
+            result_ref: result_ref.or(removed.reference),
+            result_sha,
+        };
+        store.completed.push(rec.clone());
+        if store.completed.len() > MAX_COMPLETED_HISTORY {
+            let excess = store.completed.len() - MAX_COMPLETED_HISTORY;
+            store.completed.drain(0..excess);
+        }
+        completed_entry = Some(rec.to_json());
+    }
+
+    save_store(&path, &store)?;
+
+    serde_json::to_string_pretty(&json!({
+        "status": "released",
+        "resource_key": resource_key,
+        "outcome": outcome,
+        "completed": completed_entry,
+    }))
+    .map_err(|e| format!("serialize: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::home_dir;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_config(allow_actions: bool) -> (Config, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = home_dir()
+            .expect("home")
+            .join(".cache")
+            .join(format!("pc-bridge-claims-test-{nanos}-{unique}"));
+        fs::create_dir_all(root.join("state")).expect("mkdir state");
+        let cfg = Config {
+            allow_actions,
+            hub_root: root.clone(),
+            ..Config::test_default()
+        };
+        (cfg, root)
+    }
+
+    #[test]
+    fn test_acquire_conflict_reenter_and_expiry() {
+        let (cfg, root) = temp_config(true);
+
+        let r1: Value = serde_json::from_str(
+            &claim_acquire_at(
+                &cfg,
+                &json!({
+                    "resource_key": "issue:agents#42",
+                    "holder": "gemini:s1",
+                    "ttl_secs": 300,
+                    "ref": "https://github.com/Seduce0068/agents/pull/42"
+                }),
+                1000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r1["status"], "acquired");
+        assert_eq!(r1["reentered"], false);
+        assert_eq!(r1["claim"]["expires_at_unix_secs"], 1300);
+
+        let err = claim_acquire_at(
+            &cfg,
+            &json!({
+                "resource_key": "issue:agents#42",
+                "holder": "dsh:job-1",
+                "ttl_secs": 300
+            }),
+            1100,
+        )
+        .unwrap_err();
+        assert!(err.contains("claim conflict"));
+        assert!(err.contains("gemini:s1"));
+
+        let r2: Value = serde_json::from_str(
+            &claim_acquire_at(
+                &cfg,
+                &json!({
+                    "resource_key": "issue:agents#42",
+                    "holder": "gemini:s1",
+                    "ttl_secs": 600
+                }),
+                1100,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r2["status"], "acquired");
+        assert_eq!(r2["reentered"], true);
+        assert_eq!(r2["claim"]["expires_at_unix_secs"], 1700);
+
+        let r3: Value = serde_json::from_str(
+            &claim_acquire_at(
+                &cfg,
+                &json!({
+                    "resource_key": "issue:agents#42",
+                    "holder": "dsh:job-1",
+                    "ttl_secs": 300
+                }),
+                1701,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r3["status"], "acquired");
+        assert_eq!(r3["claim"]["holder"], "dsh:job-1");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_release_records_idempotency_and_prevents_rerun() {
+        let (cfg, root) = temp_config(true);
+
+        claim_acquire_at(
+            &cfg,
+            &json!({
+                "resource_key": "prompt:lock-design",
+                "holder": "dsh:job-9",
+                "idempotency_key": "lock-design-v1"
+            }),
+            2000,
+        )
+        .unwrap();
+
+        let rel: Value = serde_json::from_str(
+            &claim_release_at(
+                &cfg,
+                &json!({
+                    "resource_key": "prompt:lock-design",
+                    "holder": "dsh:job-9",
+                    "outcome": "completed",
+                    "result_ref": "https://github.com/Seduce0068/agents/pull/33",
+                    "result_sha": "2025050"
+                }),
+                2100,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rel["status"], "released");
+        assert_eq!(rel["completed"]["idempotency_key"], "lock-design-v1");
+
+        let rerun: Value = serde_json::from_str(
+            &claim_acquire_at(
+                &cfg,
+                &json!({
+                    "resource_key": "prompt:lock-design",
+                    "holder": "opencode",
+                    "idempotency_key": "lock-design-v1"
+                }),
+                2200,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rerun["status"], "already_completed");
+        assert_eq!(rerun["completed"]["result_sha"], "2025050");
+
+        let listed: Value = serde_json::from_str(
+            &claim_list_at(&cfg, &json!({ "prefix": "prompt:" }), 2200).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed["active_count"], 0);
+        assert_eq!(listed["completed"].as_array().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_renew_force_release_and_forbidden_rejection() {
+        let (cfg, root) = temp_config(true);
+
+        claim_acquire_at(
+            &cfg,
+            &json!({
+                "resource_key": "pr-review:pc-bridge-mcp#23",
+                "holder": "dsh:job-1",
+                "ttl_secs": 300
+            }),
+            3000,
+        )
+        .unwrap();
+
+        let err = claim_renew_at(
+            &cfg,
+            &json!({
+                "resource_key": "pr-review:pc-bridge-mcp#23",
+                "holder": "opencode",
+                "ttl_secs": 300
+            }),
+            3100,
+        )
+        .unwrap_err();
+        assert!(err.contains("renew denied"));
+
+        let renewed: Value = serde_json::from_str(
+            &claim_renew_at(
+                &cfg,
+                &json!({
+                    "resource_key": "pr-review:pc-bridge-mcp#23",
+                    "holder": "dsh:job-1",
+                    "ttl_secs": 600
+                }),
+                3100,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(renewed["claim"]["expires_at_unix_secs"], 3700);
+
+        let err = claim_release_at(
+            &cfg,
+            &json!({
+                "resource_key": "pr-review:pc-bridge-mcp#23",
+                "holder": "gemini:s2"
+            }),
+            3200,
+        )
+        .unwrap_err();
+        assert!(err.contains("release denied"));
+
+        let forced: Value = serde_json::from_str(
+            &claim_release_at(
+                &cfg,
+                &json!({
+                    "resource_key": "pr-review:pc-bridge-mcp#23",
+                    "holder": "gemini:s2",
+                    "outcome": "aborted",
+                    "force": true
+                }),
+                3200,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(forced["status"], "released");
+        assert!(forced["completed"].is_null());
+
+        let err = claim_acquire_at(
+            &cfg,
+            &json!({
+                "resource_key": "issue:agents#99",
+                "holder": "dsh",
+                "worktree": "/home/secretuser/work"
+            }),
+            3300,
+        )
+        .unwrap_err();
+        assert!(err.contains("forbidden"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_read_only_mode_allows_list_and_blocks_mutations() {
+        let (cfg, root) = temp_config(false);
+        let listed: Value =
+            serde_json::from_str(&claim_list_at(&cfg, &json!({}), 1000).unwrap()).unwrap();
+        assert_eq!(listed["active_count"], 0);
+
+        let err = claim_acquire_at(
+            &cfg,
+            &json!({ "resource_key": "issue:agents#1", "holder": "dsh" }),
+            1000,
+        )
+        .unwrap_err();
+        assert!(err.contains("action disabled"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+}

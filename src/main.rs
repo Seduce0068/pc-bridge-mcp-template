@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+mod claims;
 mod dsh_jobs;
 mod http;
 mod hub;
+mod jobs_ui;
 mod mcp;
 mod proc;
 mod security;

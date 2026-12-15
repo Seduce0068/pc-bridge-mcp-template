@@ -1,5 +1,5 @@
-use crate::security::{Config, redact_secrets, write_audit_log};
-use crate::tools::{call_tool, tool_definitions};
+use crate::security::{Config, redact_known_secrets, redact_secrets, write_audit_log};
+use crate::tools::{call_tool, removed_tool_migration_message, tool_definitions};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -112,7 +112,7 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
             "result": {}
         }),
         "tools/list" => {
-            let tools = tool_definitions(config.allow_actions, config.allow_danger_full_access);
+            let tools = tool_definitions(config.tool_policy());
             json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -145,19 +145,21 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
                 })
                 .unwrap_or_default();
 
-            let allowed_names: BTreeSet<String> =
-                tool_definitions(config.allow_actions, config.allow_danger_full_access)
-                    .into_iter()
-                    .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string))
-                    .collect();
+            let policy = config.tool_policy();
+            let allowed_names: BTreeSet<String> = tool_definitions(policy)
+                .into_iter()
+                .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(str::to_string))
+                .collect();
 
             let started = Instant::now();
             if !allowed_names.contains(name) {
-                let is_action_tool = !config.allow_actions
-                    && tool_definitions(true, config.allow_danger_full_access)
+                let is_action_tool = !policy.allow_actions
+                    && tool_definitions(policy.with_actions_enabled())
                         .iter()
                         .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name));
-                let err_msg = if is_action_tool {
+                let err_msg = if let Some(msg) = removed_tool_migration_message(name) {
+                    format!("{name}: {msg}")
+                } else if is_action_tool {
                     "action disabled (Phase 1)".to_string()
                 } else {
                     format!("tool not allowed: {name}")
@@ -178,6 +180,7 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
 
             match call_tool(name, &args, config) {
                 Ok(text) => {
+                    let safe_text = redact_known_secrets(&text, config);
                     write_audit_log(
                         &config.audit_log_path,
                         name,
@@ -189,7 +192,7 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "content": [{ "type": "text", "text": text }],
+                            "content": [{ "type": "text", "text": safe_text }],
                             "isError": false
                         }
                     })
@@ -227,22 +230,12 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::dsh_jobs::DANGER_FULL_ACCESS_DISABLED_ERROR;
 
     fn test_cfg() -> Config {
         Config {
-            bind: "127.0.0.1:8088".to_string(),
             token: "tok-super-secret-value".to_string(),
-            allowed_roots: vec![PathBuf::from("/tmp")],
-            allow_actions: false,
-            allow_danger_full_access: false,
-            max_concurrent_dsh_jobs: 10,
-            adb_model: "TEST-MODEL".to_string(),
-            ha_url: "http://127.0.0.1:8123".to_string(),
-            ha_token_file: PathBuf::from("/nonexistent"),
-            ntfy_topic: None,
-            audit_log_path: PathBuf::from("/tmp/pc-bridge-mcp-test-audit.jsonl"),
-            hub_root: PathBuf::from("/tmp/pc-bridge-mcp-test-hub"),
+            ..Config::test_default()
         }
     }
 
@@ -274,7 +267,7 @@ mod tests {
         match handle_payload(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &cfg) {
             McpOutcome::Json(v) => {
                 let tools = v["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 12);
+                assert_eq!(tools.len(), 13);
             }
             McpOutcome::AcceptedEmpty => panic!("expected json"),
         }
@@ -295,7 +288,13 @@ mod tests {
     #[test]
     fn test_disallowed_tool_rejected() {
         let cfg = test_cfg();
-        for tool in ["phone.open_url", "pc.dsh_run_start", "hub.log_event"] {
+        for tool in [
+            "phone.open_url",
+            "pc.dsh_run_start",
+            "pc.dsh_run_status",
+            "pc.dsh_run_cancel",
+            "hub.log_event",
+        ] {
             let payload = json!({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -372,5 +371,193 @@ mod tests {
             }
             McpOutcome::AcceptedEmpty => panic!("expected json"),
         }
+    }
+
+    #[test]
+    fn test_tools_list_wires_actions_and_danger_policy() {
+        let cfg_safe = Config {
+            allow_actions: true,
+            allow_danger_full_access: false,
+            ..test_cfg()
+        };
+        match handle_payload(
+            r#"{"jsonrpc":"2.0","id":20,"method":"tools/list"}"#,
+            &cfg_safe,
+        ) {
+            McpOutcome::Json(v) => {
+                let tools = v["result"]["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 22);
+                let start_tool = tools
+                    .iter()
+                    .find(|t| t["name"] == "pc.dsh_run_start")
+                    .expect("pc.dsh_run_start must be listed when allow_actions=true");
+                let modes = start_tool["inputSchema"]["properties"]["permission_mode"]["enum"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(modes, &vec![json!("read-only"), json!("workspace-write")]);
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected json"),
+        }
+
+        let cfg_danger = Config {
+            allow_actions: true,
+            allow_danger_full_access: true,
+            ..test_cfg()
+        };
+        match handle_payload(
+            r#"{"jsonrpc":"2.0","id":21,"method":"tools/list"}"#,
+            &cfg_danger,
+        ) {
+            McpOutcome::Json(v) => {
+                let tools = v["result"]["tools"].as_array().unwrap();
+                let start_tool = tools
+                    .iter()
+                    .find(|t| t["name"] == "pc.dsh_run_start")
+                    .unwrap();
+                let modes = start_tool["inputSchema"]["properties"]["permission_mode"]["enum"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(
+                    modes,
+                    &vec![
+                        json!("read-only"),
+                        json!("workspace-write"),
+                        json!("danger-full-access")
+                    ]
+                );
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected json"),
+        }
+    }
+
+    #[test]
+    fn test_tools_call_wires_dsh_run_status_and_danger_rejection() {
+        let cfg = Config {
+            allow_actions: true,
+            allow_danger_full_access: false,
+            ..test_cfg()
+        };
+
+        let status_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": { "name": "pc.dsh_run_status", "arguments": {} }
+        })
+        .to_string();
+        match handle_payload(&status_payload, &cfg) {
+            McpOutcome::Json(v) => {
+                assert_eq!(v["result"]["isError"], false);
+                let text = v["result"]["content"][0]["text"].as_str().unwrap();
+                let parsed: Value = serde_json::from_str(text).unwrap();
+                assert!(parsed["jobs"].is_array());
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected json"),
+        }
+
+        let danger_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "pc.dsh_run_start",
+                "arguments": { "prompt": "hello", "permission_mode": "danger-full-access" }
+            }
+        })
+        .to_string();
+        match handle_payload(&danger_payload, &cfg) {
+            McpOutcome::Json(v) => {
+                assert_eq!(v["result"]["isError"], true);
+                let text = v["result"]["content"][0]["text"].as_str().unwrap();
+                assert_eq!(text, DANGER_FULL_ACCESS_DISABLED_ERROR);
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected json"),
+        }
+    }
+
+    #[test]
+    fn test_unknown_tool_returns_not_allowed_error() {
+        let cfg = test_cfg();
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": { "name": "pc.nonexistent_tool", "arguments": {} }
+        })
+        .to_string();
+        match handle_payload(&payload, &cfg) {
+            McpOutcome::Json(v) => {
+                assert_eq!(v["error"]["code"], -32601);
+                assert_eq!(
+                    v["error"]["message"],
+                    "tool not allowed: pc.nonexistent_tool"
+                );
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected error json"),
+        }
+    }
+
+    #[test]
+    fn test_removed_opencode_tool_returns_migration_message() {
+        let cfg = Config {
+            allow_actions: true,
+            ..test_cfg()
+        };
+        match handle_payload(
+            r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"pc.opencode_run_start","arguments":{"prompt":"hi"}}}"#,
+            &cfg,
+        ) {
+            McpOutcome::Json(v) => {
+                assert_eq!(v["error"]["code"], -32601);
+                let msg = v["error"]["message"].as_str().unwrap();
+                assert!(msg.contains("removed in v0.2.0"), "msg={msg}");
+                assert!(msg.contains("pc.dsh_run_start"), "msg={msg}");
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected json"),
+        }
+    }
+
+    #[test]
+    fn test_tool_success_output_redacts_known_bridge_token() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("pc-bridge-mcp-redact-ok-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let file_path = tmp_dir.join("sample.txt");
+        let secret_tok = "mcp-output-boundary-secret-token";
+        std::fs::write(
+            &file_path,
+            format!("bridge={secret_tok} api_key=doc_example"),
+        )
+        .unwrap();
+
+        let cfg = Config {
+            token: secret_tok.to_string(),
+            allowed_roots: vec![std::fs::canonicalize(&tmp_dir).unwrap()],
+            ..test_cfg()
+        };
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "pc.read_file",
+                "arguments": { "path": file_path.display().to_string() }
+            }
+        })
+        .to_string();
+        match handle_payload(&req, &cfg) {
+            McpOutcome::Json(v) => {
+                assert_eq!(v["result"]["isError"], false);
+                let text = v["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(!text.contains(secret_tok), "leaked bridge token: {text}");
+                assert!(text.contains("[REDACTED]"), "missing redaction: {text}");
+                assert!(
+                    text.contains("api_key=doc_example"),
+                    "corrupted non-secret doc example: {text}"
+                );
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected json"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

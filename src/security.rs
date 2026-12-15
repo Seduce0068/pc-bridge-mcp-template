@@ -504,6 +504,15 @@ pub fn is_sensitive_path(path: &Path) -> bool {
                 || name.contains("token")
                 || name.contains("credential")
                 || name == "auth.json"
+                || name == ".npmrc"
+                || name == ".netrc"
+                || name == ".pypirc"
+                || name == ".aws"
+                || name == ".gnupg"
+                || name == ".kube"
+                || name.starts_with("id_ed25519")
+                || name.starts_with("id_ecdsa")
+                || name.starts_with("id_dsa")
                 || name.ends_with(".pem")
                 || name.ends_with(".key")
                 || name.starts_with("id_rsa")

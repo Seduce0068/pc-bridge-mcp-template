@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
 use std::time::Duration;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -878,6 +877,21 @@ fn parse_ha_host_port(url: &str) -> Result<(String, u16), String> {
     if host_port.is_empty() {
         return Err("HA host must not be empty".to_string());
     }
+    {
+        let host_only = if let Some(stripped) = host_port.strip_prefix('[') {
+            match stripped.find(']') {
+                Some(end) => &host_port[..end + 2],
+                None => return Err("invalid HA host".to_string()),
+            }
+        } else {
+            host_port.split(':').next().unwrap_or(host_port)
+        };
+        if !matches!(host_only, "127.0.0.1" | "localhost" | "[::1]") {
+            return Err(
+                "only loopback http:// HA URL is supported (non-loopback requires TLS)".to_string(),
+            );
+        }
+    }
     if let Some((h, p)) = host_port.split_once(':') {
         if h.is_empty() {
             return Err("HA host must not be empty".to_string());
@@ -927,7 +941,10 @@ fn ha_http_request(
         .map_err(|e| format!("HA write failed: {e}"))?;
 
     let mut resp = Vec::new();
-    let _ = stream.read_to_end(&mut resp);
+    let _ = stream.take(1024 * 1024 + 1).read_to_end(&mut resp);
+    if resp.len() > 1024 * 1024 {
+        return Err("HA response too large".to_string());
+    }
     let text = String::from_utf8_lossy(&resp).into_owned();
     let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let status = head

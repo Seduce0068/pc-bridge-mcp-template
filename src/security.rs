@@ -506,7 +506,13 @@ pub fn is_sensitive_path(path: &Path) -> bool {
                 || name == "auth.json"
                 || name.ends_with(".pem")
                 || name.ends_with(".key")
-                || name.starts_with("id_rsa")
+                || name.starts_with("id_")
+                || name == ".npmrc"
+                || name == ".netrc"
+                || name == ".pypirc"
+                || name == ".aws"
+                || name == ".gnupg"
+                || name == ".kube"
                 || name.ends_with(".kdbx")
             {
                 return true;

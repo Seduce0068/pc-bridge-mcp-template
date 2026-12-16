@@ -343,6 +343,40 @@ fn claim_list_at(config: &Config, args: &Value, now: u64) -> Result<String, Stri
     .map_err(|e| format!("serialize: {e}"))
 }
 
+/// Structured denial/conflict error: the human-readable message is kept for
+/// substring matching, while machine-readable fields (existing claim,
+/// remaining TTL, error code) let cross-harness callers act without a
+/// follow-up `claim_list` round-trip.
+fn claim_denied_error(
+    code: &str,
+    message: String,
+    resource_key: &str,
+    existing: &ClaimRecord,
+    now: u64,
+) -> String {
+    json!({
+        "error_code": code,
+        "message": message,
+        "resource_key": resource_key,
+        "now_unix_secs": now,
+        "remaining_secs": existing.expires_at_unix_secs.saturating_sub(now),
+        "claim": existing.to_json(),
+    })
+    .to_string()
+}
+
+fn too_many_active_error(active_count: usize) -> String {
+    json!({
+        "error_code": "too_many_active",
+        "message": format!(
+            "too many active claims (max {MAX_ACTIVE_CLAIMS}); release finished claims first"
+        ),
+        "active_count": active_count,
+        "max_active_claims": MAX_ACTIVE_CLAIMS,
+    })
+    .to_string()
+}
+
 pub fn claim_acquire(config: &Config, args: &Value) -> Result<String, String> {
     claim_acquire_at(config, args, current_unix_secs())
 }
@@ -387,21 +421,20 @@ fn claim_acquire_at(config: &Config, args: &Value, now: u64) -> Result<String, S
     let mut reentered = false;
     if let Some(existing) = store.active.get(&resource_key) {
         if existing.holder != holder {
-            let ref_note = existing
-                .reference
-                .as_deref()
-                .map(|r| format!(" (ref: {r})"))
-                .unwrap_or_default();
-            return Err(format!(
-                "claim conflict: resource '{}' is held by '{}' until {}{}",
-                resource_key, existing.holder, existing.expires_at_unix_secs, ref_note
+            return Err(claim_denied_error(
+                "conflict",
+                format!(
+                    "claim conflict: resource '{}' is held by '{}' until {}",
+                    resource_key, existing.holder, existing.expires_at_unix_secs
+                ),
+                &resource_key,
+                existing,
+                now,
             ));
         }
         reentered = true;
     } else if store.active.len() >= MAX_ACTIVE_CLAIMS {
-        return Err(format!(
-            "too many active claims (max {MAX_ACTIVE_CLAIMS}); release finished claims first"
-        ));
+        return Err(too_many_active_error(store.active.len()));
     }
 
     let record = ClaimRecord {
@@ -449,12 +482,25 @@ fn claim_renew_at(config: &Config, args: &Value, now: u64) -> Result<String, Str
     store.purge_expired(now);
 
     let Some(record) = store.active.get_mut(&resource_key) else {
-        return Err(format!("claim not found or expired: '{resource_key}'"));
+        return Err(json!({
+            "error_code": "not_found_or_expired",
+            "message": format!("claim not found or expired: '{resource_key}'"),
+            "resource_key": resource_key,
+            "now_unix_secs": now,
+            "next_action": "check hub.claim_list; if the lease expired, re-acquire it",
+        })
+        .to_string());
     };
     if record.holder != holder {
-        return Err(format!(
-            "claim renew denied: resource '{}' is held by '{}'",
-            resource_key, record.holder
+        return Err(claim_denied_error(
+            "denied",
+            format!(
+                "claim renew denied: resource '{}' is held by '{}'",
+                resource_key, record.holder
+            ),
+            &resource_key,
+            record,
+            now,
         ));
     }
     record.expires_at_unix_secs = now.saturating_add(ttl_secs);
@@ -508,9 +554,15 @@ fn claim_release_at(config: &Config, args: &Value, now: u64) -> Result<String, S
         .to_string());
     };
     if existing.holder != holder && !force {
-        return Err(format!(
-            "claim release denied: resource '{}' is held by '{}' (pass force=true to override)",
-            resource_key, existing.holder
+        return Err(claim_denied_error(
+            "denied",
+            format!(
+                "claim release denied: resource '{}' is held by '{}' (pass force=true to override)",
+                resource_key, existing.holder
+            ),
+            &resource_key,
+            existing,
+            now,
         ));
     }
 
@@ -608,20 +660,19 @@ pub(crate) fn acquire_auto_lease(
     if let Some(existing) = store.active.get(&key)
         && existing.holder != holder
     {
-        let ref_note = existing
-            .reference
-            .as_deref()
-            .map(|r| format!(" (ref: {r})"))
-            .unwrap_or_default();
-        return Err(format!(
-            "workspace lease conflict: resource '{}' is held by '{}' until {}{}",
-            key, existing.holder, existing.expires_at_unix_secs, ref_note
+        return Err(claim_denied_error(
+            "conflict",
+            format!(
+                "workspace lease conflict: resource '{}' is held by '{}' until {}",
+                key, existing.holder, existing.expires_at_unix_secs
+            ),
+            &key,
+            existing,
+            now,
         ));
     }
     if !store.active.contains_key(&key) && store.active.len() >= MAX_ACTIVE_CLAIMS {
-        return Err(format!(
-            "too many active claims (max {MAX_ACTIVE_CLAIMS}); release finished claims first"
-        ));
+        return Err(too_many_active_error(store.active.len()));
     }
 
     let record = ClaimRecord {
@@ -723,6 +774,10 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("claim conflict"));
         assert!(err.contains("gemini:s1"));
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error_code"], "conflict");
+        assert_eq!(v["claim"]["holder"], "gemini:s1");
+        assert_eq!(v["remaining_secs"], 200);
 
         let r2: Value = serde_json::from_str(
             &claim_acquire_at(
@@ -845,6 +900,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("renew denied"));
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error_code"], "denied");
+        assert!(v["claim"]["holder"].is_string());
+        assert!(v["remaining_secs"].is_number());
 
         let renewed: Value = serde_json::from_str(
             &claim_renew_at(
@@ -871,6 +930,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("release denied"));
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error_code"], "denied");
+        assert!(v["claim"]["holder"].is_string());
 
         let forced: Value = serde_json::from_str(
             &claim_release_at(

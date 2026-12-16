@@ -52,7 +52,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | ツール | 内容 |
 | --- | --- |
 | `hub.get_state` / `hub.memory_search` | Tier 1 agent-hub の状態・共有メモリ検索 |
-| `hub.claim_list` | 予約中タスクの一覧 |
+| `hub.claim_list` | クロスハーネスのタスク/PR/レビュー lease と完了済み冪等レコードの一覧（読み取り専用） |
 | `pc.notify` / `phone.notify` | スマホ通知 |
 | `pc.dsh_ask` | DSH への同期読み取り専用問い合わせ（90秒上限） |
 
@@ -60,15 +60,15 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 
 | ツール | 内容 |
 | --- | --- |
-| `hub.log_event` / `hub.memory_upsert` | agent-hub への追記・メモリ更新（秘密/PII/絶対パス拒否） |
-| `hub.claim_acquire` / `hub.claim_renew` / `hub.claim_release` | タスク予約の取得・更新・解放 |
+| `hub.log_event` / `hub.memory_upsert` | agent-hub への追記・メモリ更新（秘密/PII 拒否。絶対パスは `/home/`・`/users/` 配下を拒否） |
+| `hub.claim_acquire` / `hub.claim_renew` / `hub.claim_release` | タスク/PR/レビューの lease 取得・TTL 更新・解放（ハーネス間の重複作業防止） |
 | `phone.open_url` | スマホで URL を開く（https のみ・1024 文字以内） |
 | `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` | DSH ヘッドレスの非同期実行・ポーリング・キャンセル（`read-only` / `workspace-write`、および `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` の場合のみ `danger-full-access`、同時実行上限は既定10件・環境変数で1〜32件、30〜1800秒） |
 
 ## 安全方針
 
 - 許可ルート（`PC_BRIDGE_ALLOWED_ROOTS`）の外は読まない・書かない。パスは canonicalize 後に検証する。
-- 既定は読み取り専用です。書き込み・実行系は `PC_BRIDGE_ALLOW_ACTIONS` を明示したときだけ公開します（通知系と `pc.dsh_ask` は常時公開）。
+- 既定は読み取り専用。書き込み・実行系は `PC_BRIDGE_ALLOW_ACTIONS` を明示したときだけ公開し、通知ツールと `pc.dsh_ask` は常時公開。
 - **移行注記（v0.2.0）**: `pc.opencode_run_start` / `pc.opencode_run_status` / `pc.opencode_run_cancel` および `PC_BRIDGE_ALLOW_OPENCODE_AUTO` は削除しました。リモートからの非同期エージェント実行は `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` を使用してください。
 - トークンは環境変数またはファイルから読み、ログ・応答に出さない。
 - `hub.*` の書き込みは `PC_BRIDGE_ALLOW_ACTIONS` 必須で、秘密値・PII・`/home/` 等の絶対パスを拒否する。
@@ -163,7 +163,18 @@ curl -fsS --connect-timeout 2 --max-time 5 "http://${BRIDGE_BIND}/healthz"
 trap - ERR INT TERM HUP
 ```
 
-### ロールバック
+#### エンドポイントと認証
+
+| パス | 認証 | 用途 |
+| --- | --- | --- |
+| `/healthz` / `/readyz` | なし | 死活・起動完了の確認 |
+| `/mcp` | `X-Bridge-Token` 必須 | MCP プロトコルエンドポイント |
+| `/jobs` / `/jobs/` | `X-Bridge-Token` 必須 | 実行中ジョブのビューア |
+| `/jobs/api` | `X-Bridge-Token` 必須 | ジョブ一覧 API |
+
+MCP クライアント設定時は `X-Bridge-Token` ヘッダ（共有トークン）を設定すること。不一致の場合は 401 が返る。
+
+## ロールバック
 
 ```bash
 set -euo pipefail
@@ -187,3 +198,6 @@ cargo test --locked
 
 - `X-Bridge-Token` ヘッダ（`/mcp`・`/jobs` で必須。不一致は 401）
 
+## ライセンス
+
+`AGPL-3.0-or-later`（[LICENSE](LICENSE) を参照）。

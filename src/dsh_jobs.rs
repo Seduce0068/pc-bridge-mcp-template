@@ -720,10 +720,10 @@ fn add_dirs_from_args(args: &[String]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == "--add-dir" {
-            if let Some(dir) = iter.next() {
-                out.push(PathBuf::from(dir));
-            }
+        if arg == "--add-dir"
+            && let Some(dir) = iter.next()
+        {
+            out.push(PathBuf::from(dir));
         }
     }
     out

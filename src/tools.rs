@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
 use std::time::Duration;
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -616,7 +615,15 @@ fn pc_git_status(args: &Value, config: &Config) -> Result<String, String> {
 
     let st = run_command_with_timeout(
         "git",
-        &["-C", &repo_s, "status", "--short", "--branch"],
+        &[
+            "-C",
+            &repo_s,
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--short",
+            "--branch",
+        ],
         None,
         None,
         Duration::from_secs(10),
@@ -632,7 +639,16 @@ fn pc_git_status(args: &Value, config: &Config) -> Result<String, String> {
 
     let log = run_command_with_timeout(
         "git",
-        &["-C", &repo_s, "log", "-n", "5", "--oneline"],
+        &[
+            "-C",
+            &repo_s,
+            "-c",
+            "core.fsmonitor=false",
+            "log",
+            "-n",
+            "5",
+            "--oneline",
+        ],
         None,
         None,
         Duration::from_secs(10),
@@ -655,8 +671,25 @@ fn pc_git_diff(args: &Value, config: &Config) -> Result<String, String> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let mut stat_args = vec!["-C", &repo_s, "diff", "--stat"];
-    let mut diff_args = vec!["-C", &repo_s, "diff"];
+    let mut stat_args = vec![
+        "-C",
+        &repo_s,
+        "-c",
+        "core.fsmonitor=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--stat",
+    ];
+    let mut diff_args = vec![
+        "-C",
+        &repo_s,
+        "-c",
+        "core.fsmonitor=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
     if staged {
         stat_args.push("--cached");
         diff_args.push("--cached");
@@ -700,10 +733,13 @@ fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String> {
     if prompt.is_empty() || prompt.chars().count() > 4000 {
         return Err("prompt must be 1..=4000 characters".to_string());
     }
+    if prompt.starts_with('-') {
+        return Err("prompt must not start with '-'".to_string());
+    }
 
     let cwd_buf = match args.get("cwd").and_then(|v| v.as_str()) {
         Some(raw) if !raw.trim().is_empty() => resolve_allowed_path(raw, &config.allowed_roots)?,
-        _ => Path::new("/tmp").to_path_buf(),
+        _ => resolve_allowed_path("/tmp", &config.allowed_roots)?,
     };
 
     let out = run_command_with_timeout(
@@ -841,6 +877,21 @@ fn parse_ha_host_port(url: &str) -> Result<(String, u16), String> {
     if host_port.is_empty() {
         return Err("HA host must not be empty".to_string());
     }
+    {
+        let host_only = if let Some(stripped) = host_port.strip_prefix('[') {
+            match stripped.find(']') {
+                Some(end) => &host_port[..end + 2],
+                None => return Err("invalid HA host".to_string()),
+            }
+        } else {
+            host_port.split(':').next().unwrap_or(host_port)
+        };
+        if !matches!(host_only, "127.0.0.1" | "localhost" | "[::1]") {
+            return Err(
+                "only loopback http:// HA URL is supported (non-loopback requires TLS)".to_string(),
+            );
+        }
+    }
     if let Some((h, p)) = host_port.split_once(':') {
         if h.is_empty() {
             return Err("HA host must not be empty".to_string());
@@ -890,7 +941,10 @@ fn ha_http_request(
         .map_err(|e| format!("HA write failed: {e}"))?;
 
     let mut resp = Vec::new();
-    let _ = stream.read_to_end(&mut resp);
+    let _ = stream.take(1024 * 1024 + 1).read_to_end(&mut resp);
+    if resp.len() > 1024 * 1024 {
+        return Err("HA response too large".to_string());
+    }
     let text = String::from_utf8_lossy(&resp).into_owned();
     let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let status = head
@@ -1168,6 +1222,14 @@ fn phone_open_url(args: &Value, config: &Config) -> Result<String, String> {
     }
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("url must not contain whitespace or control characters".to_string());
+    }
+    if url.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '|' | '&' | '$' | '`' | '<' | '>' | '"' | '\'' | '\\'
+        )
+    }) {
+        return Err("url must not contain shell metacharacters".to_string());
     }
 
     let dev = find_target_adb_device(&config.adb_model)?

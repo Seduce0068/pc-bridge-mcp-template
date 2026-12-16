@@ -72,7 +72,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - **移行注記（v0.2.0）**: `pc.opencode_run_start` / `pc.opencode_run_status` / `pc.opencode_run_cancel` および `PC_BRIDGE_ALLOW_OPENCODE_AUTO` は削除しました。リモートからの非同期エージェント実行は `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` を使用してください。
 - トークンは環境変数またはファイルから読み、ログ・応答に出さない。
 - `hub.*` の書き込みは `PC_BRIDGE_ALLOW_ACTIONS` 必須で、秘密値・PII・`/home/` 等の絶対パスを拒否する。
-  `hub.memory_search` / `hub.get_state` も Tier 2 相当のパス・行を返さない。
+  `hub.memory_search` / `hub.get_state` のフィルタはベストエフォートです（Tier 2 相当のパス・行を完全に除去する保証はありません）。
 - `pc.dsh_run_*`（`start` / `status` / `cancel`）は一体で `PC_BRIDGE_ALLOW_ACTIONS` 必須（`false` 時はいずれも Fail-Closed で拒否）とし、`cwd` / `add_dirs` は許可ルート内に制限する（`cwd` 省略時の既定 `/tmp` も `PC_BRIDGE_ALLOWED_ROOTS` 内に含まれる場合のみ許可）。同時実行数（既定10、`PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS` で1〜32）・出力容量（ストリームあたり256KiB）・タイムアウト（最大1800秒）を強制し、`danger-full-access` は既定拒否（Fail-Closed）で `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` / `1` の場合のみ許可する。
 - 監査ログ（`audit.jsonl`）の書き込み失敗は握り潰さず、`stderr` への `WARN:` 出力と失敗カウンタ（`pc.system_status` の `audit_log_failures`）で可視化する。
 - **子プロセス環境変数契約**: すべての本番サブプロセス起動は `security::scrubbed_command` を経由し、ブリッジ秘密変数（`PC_BRIDGE_TOKEN` / `PC_BRIDGE_TOKEN_FILE` / `PC_BRIDGE_HA_TOKEN_FILE` / `PC_BRIDGE_NTFY_TOPIC_FILE` / `NTFY_TOPIC` および `PC_BRIDGE_*_{TOKEN,SECRET,KEY,PASSWORD}`）のみを `env::vars_os()` ベースで除去する。非秘密設定（`PC_BRIDGE_ALLOWED_ROOTS` / `PC_BRIDGE_BIND` 等）および DSH/ユーザー環境変数（`DSH_*` / プロバイダ鍵 / `SSH_AUTH_SOCK` / `PATH` 等）は温存する。
@@ -193,6 +193,10 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
+
+## 認証
+
+- `X-Bridge-Token` ヘッダ（`/mcp`・`/jobs` で必須。不一致は 401）
 
 ## ライセンス
 

@@ -114,6 +114,7 @@ struct JobRecord {
     cwd: PathBuf,
     permission_mode: String,
     timeout_secs: u64,
+    lease_resource_key: Option<String>,
     started_at: Instant,
     started_at_unix_secs: u64,
     state: Arc<Mutex<JobState>>,
@@ -405,6 +406,29 @@ struct SpawnSpec {
     timeout_secs: u64,
     set_node_options: bool,
     notify_config: Option<Config>,
+    lease_config: Option<Config>,
+}
+
+struct AutoLeaseGuard {
+    config: Config,
+    resource_key: String,
+    holder: String,
+    active: bool,
+}
+
+impl AutoLeaseGuard {
+    fn release(&mut self) {
+        if self.active {
+            crate::claims::release_auto_lease(&self.config, &self.resource_key, &self.holder);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for AutoLeaseGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 // INVARIANT: jobs are spawned with process_group(0) on Unix, so the child
@@ -689,6 +713,32 @@ fn spawn_job_in_registry(
         None
     };
     let mut reservation = reserve_slot(registry, max_concurrent_jobs, write_cwd)?;
+    let job_id = next_job_id();
+    let mut auto_lease: Option<AutoLeaseGuard> = None;
+    let mut lease_resource_key: Option<String> = None;
+    if write_cwd.is_some()
+        && let Some(ref cfg) = spec.lease_config
+    {
+        let key = crate::claims::workspace_resource_key(&spec.cwd);
+        let holder = format!("dsh:{job_id}");
+        let reference = format!("dsh_run_start ({})", spec.permission_mode);
+        let acquired = crate::claims::acquire_auto_lease(
+            cfg,
+            &key,
+            &holder,
+            spec.timeout_secs.saturating_add(60),
+            &reference,
+        )?;
+        if acquired {
+            lease_resource_key = Some(key.clone());
+            auto_lease = Some(AutoLeaseGuard {
+                config: cfg.clone(),
+                resource_key: key,
+                holder,
+                active: true,
+            });
+        }
+    }
 
     // Phase 2 (no registry lock held): build and spawn the child. On Unix
     // process_group(0) gives the child its own process group (pgid == pid).
@@ -708,7 +758,6 @@ fn spawn_job_in_registry(
 
     let started_at = Instant::now();
     let started_at_unix_secs = current_unix_secs();
-    let job_id = next_job_id();
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn {}: {e}", spec.program))?;
@@ -749,6 +798,7 @@ fn spawn_job_in_registry(
         cwd: spec.cwd,
         permission_mode: spec.permission_mode,
         timeout_secs: spec.timeout_secs,
+        lease_resource_key,
         started_at,
         started_at_unix_secs,
         state: Arc::clone(&state),
@@ -844,6 +894,10 @@ fn spawn_job_in_registry(
             let _ = t_err.join();
         }
 
+        if let Some(mut lease) = auto_lease {
+            lease.release();
+        }
+
         if let Some(cfg) = notify_config {
             let elapsed = started_at.elapsed().as_secs();
             let title = format!("DSH {} ({})", final_status.as_str(), notify_cwd_name);
@@ -930,6 +984,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
             timeout_secs,
             set_node_options: true,
             notify_config: config.notify_on_job_finish.then(|| config.clone()),
+            lease_config: is_write_permission_mode(permission_mode).then(|| config.clone()),
         },
         config.max_concurrent_dsh_jobs,
     )?;
@@ -940,6 +995,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         "cwd": cwd.display().to_string(),
         "permission_mode": permission_mode,
         "timeout_secs": timeout_secs,
+        "lease_resource_key": record.lease_resource_key,
     })
     .to_string())
 }
@@ -1307,6 +1363,7 @@ mod tests {
                 timeout_secs: 5,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             2,
         )
@@ -1333,6 +1390,7 @@ mod tests {
                 timeout_secs: 30,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             2,
         )
@@ -1362,6 +1420,7 @@ mod tests {
                 timeout_secs: 1,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             2,
         )
@@ -1386,6 +1445,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             2,
         )
@@ -1401,6 +1461,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             2,
         )
@@ -1417,6 +1478,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             2,
         )
@@ -1507,6 +1569,7 @@ mod tests {
                 timeout_secs,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             10,
         )
@@ -1562,6 +1625,7 @@ mod tests {
                 timeout_secs: 30,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             10,
         )
@@ -1602,6 +1666,7 @@ mod tests {
                     timeout_secs: 5,
                     set_node_options: false,
                     notify_config: None,
+                    lease_config: None,
                 },
                 1,
             )
@@ -1627,6 +1692,7 @@ mod tests {
                 timeout_secs: 5,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             1,
         )
@@ -1653,6 +1719,7 @@ mod tests {
                         timeout_secs: 10,
                         set_node_options: false,
                         notify_config: None,
+                        lease_config: None,
                     },
                     2,
                 )
@@ -1703,6 +1770,7 @@ mod tests {
                 timeout_secs: 5,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             4,
         )
@@ -1740,6 +1808,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp"),
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 30,
+                lease_resource_key: None,
                 started_at: Instant::now(),
                 started_at_unix_secs: 0,
                 state: Arc::new(Mutex::new(JobState {
@@ -1805,6 +1874,7 @@ mod tests {
                 timeout_secs: 30,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             4,
         )
@@ -1891,6 +1961,7 @@ mod tests {
                 timeout_secs: 30,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             4,
         )
@@ -1943,6 +2014,7 @@ mod tests {
                 timeout_secs: 30,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             4,
         )
@@ -1987,6 +2059,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             4,
         )
@@ -2003,6 +2076,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             4,
         )
@@ -2022,6 +2096,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             4,
         )
@@ -2040,6 +2115,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             4,
         )
@@ -2056,6 +2132,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             4,
         )
@@ -2077,6 +2154,7 @@ mod tests {
                 timeout_secs: 10,
                 set_node_options: false,
                 notify_config: None,
+                lease_config: None,
             },
             4,
         )
@@ -2085,5 +2163,181 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(base);
         let _ = std::fs::remove_dir_all(other);
+    }
+
+    fn temp_hub_config() -> (Config, PathBuf) {
+        static LEASE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = LEASE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = crate::security::home_dir()
+            .unwrap()
+            .join(".cache")
+            .join(format!(
+                "pc-bridge-dsh-lease-test-{}-{}-{}",
+                std::process::id(),
+                current_unix_secs(),
+                seq
+            ));
+        let hub = dir.join("hub");
+        let work = dir.join("my-repo");
+        std::fs::create_dir_all(&hub).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let mut cfg = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
+        cfg.allow_actions = true;
+        cfg.allowed_roots = vec![dir.clone(), PathBuf::from("/tmp")];
+        cfg.hub_root = hub;
+        (cfg, work)
+    }
+
+    #[test]
+    fn write_job_auto_acquires_and_releases_workspace_lease() {
+        let (cfg, work) = temp_hub_config();
+        let reg = Mutex::new(JobRegistry::new());
+        let expected_key = crate::claims::workspace_resource_key(&work);
+
+        let rec = spawn_job_in_registry(
+            &reg,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "exec sleep 10".to_string()],
+                cwd: work.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: Some(cfg.clone()),
+            },
+            2,
+        )
+        .expect("write job should acquire auto-lease");
+
+        assert_eq!(
+            rec.lease_resource_key.as_deref(),
+            Some(expected_key.as_str())
+        );
+        let list_raw = crate::claims::claim_list(&cfg, &json!({})).unwrap();
+        let list: Value = serde_json::from_str(&list_raw).unwrap();
+        assert_eq!(list["active_count"], 1);
+        assert_eq!(list["active"][0]["resource_key"], expected_key);
+        assert_eq!(list["active"][0]["holder"], format!("dsh:{}", rec.id));
+
+        rec.cancel_requested.store(true, Ordering::Relaxed);
+        wait_until_terminal(&reg, &rec.id);
+        // Watcher thread releases the lease right after update_state().
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let after_raw = crate::claims::claim_list(&cfg, &json!({})).unwrap();
+            let after: Value = serde_json::from_str(&after_raw).unwrap();
+            if after["active_count"] == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "auto-lease was not released on finish"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let _ = std::fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn write_job_rejects_when_another_harness_holds_workspace_lease() {
+        let (cfg, work) = temp_hub_config();
+        let reg = Mutex::new(JobRegistry::new());
+        let key = crate::claims::workspace_resource_key(&work);
+
+        crate::claims::claim_acquire(
+            &cfg,
+            &json!({
+                "resource_key": key,
+                "holder": "opencode:session-1",
+                "ttl_secs": 300,
+                "ref": "manual-edit"
+            }),
+        )
+        .unwrap();
+
+        let err = spawn_job_in_registry(
+            &reg,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo blocked".to_string()],
+                cwd: work.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: Some(cfg.clone()),
+            },
+            2,
+        )
+        .err()
+        .expect("write job must be rejected when another harness holds lease");
+        assert!(
+            err.contains("workspace lease conflict"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains("opencode:session-1"),
+            "unexpected error: {err}"
+        );
+
+        // Read-only job on the same directory must still succeed.
+        let ro = spawn_job_in_registry(
+            &reg,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo ro-ok".to_string()],
+                cwd: work.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "read-only".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: Some(cfg.clone()),
+            },
+            2,
+        )
+        .expect("read-only job should not be blocked by write lease");
+        assert!(ro.lease_resource_key.is_none());
+        wait_until_terminal(&reg, &ro.id);
+
+        let _ = std::fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn spawn_failure_releases_auto_lease() {
+        let (cfg, work) = temp_hub_config();
+        let reg = Mutex::new(JobRegistry::new());
+
+        let err = spawn_job_in_registry(
+            &reg,
+            SpawnSpec {
+                program: "/nonexistent/pc-bridge-no-such-program".to_string(),
+                args: Vec::new(),
+                cwd: work.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: Some(cfg.clone()),
+            },
+            2,
+        )
+        .err()
+        .expect("spawn must fail");
+        assert!(err.contains("failed to spawn"), "unexpected error: {err}");
+
+        let list_raw = crate::claims::claim_list(&cfg, &json!({})).unwrap();
+        let list: Value = serde_json::from_str(&list_raw).unwrap();
+        assert_eq!(
+            list["active_count"], 0,
+            "auto-lease must be released on spawn failure"
+        );
+
+        let _ = std::fs::remove_dir_all(work.parent().unwrap());
     }
 }

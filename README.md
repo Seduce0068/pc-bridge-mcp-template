@@ -52,6 +52,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | ツール | 内容 |
 | --- | --- |
 | `hub.get_state` / `hub.memory_search` | Tier 1 agent-hub の状態・共有メモリ検索 |
+| `hub.claim_list` | 予約中タスクの一覧 |
 | `pc.notify` / `phone.notify` | スマホ通知 |
 | `pc.dsh_ask` | DSH への同期読み取り専用問い合わせ（90秒上限） |
 
@@ -60,17 +61,18 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | ツール | 内容 |
 | --- | --- |
 | `hub.log_event` / `hub.memory_upsert` | agent-hub への追記・メモリ更新（秘密/PII/絶対パス拒否） |
+| `hub.claim_acquire` / `hub.claim_renew` / `hub.claim_release` | タスク予約の取得・更新・解放 |
 | `phone.open_url` | スマホで URL を開く（https のみ・1024 文字以内） |
 | `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` | DSH ヘッドレスの非同期実行・ポーリング・キャンセル（`read-only` / `workspace-write`、および `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` の場合のみ `danger-full-access`、同時実行上限は既定10件・環境変数で1〜32件、30〜1800秒） |
 
 ## 安全方針
 
 - 許可ルート（`PC_BRIDGE_ALLOWED_ROOTS`）の外は読まない・書かない。パスは canonicalize 後に検証する。
-- 既定は読み取り専用。書き込み・通知・実行系は `PC_BRIDGE_ALLOW_ACTIONS` を明示したときだけ公開。
+- 既定は読み取り専用です。書き込み・実行系は `PC_BRIDGE_ALLOW_ACTIONS` を明示したときだけ公開します（通知系と `pc.dsh_ask` は常時公開）。
 - **移行注記（v0.2.0）**: `pc.opencode_run_start` / `pc.opencode_run_status` / `pc.opencode_run_cancel` および `PC_BRIDGE_ALLOW_OPENCODE_AUTO` は削除しました。リモートからの非同期エージェント実行は `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` を使用してください。
 - トークンは環境変数またはファイルから読み、ログ・応答に出さない。
 - `hub.*` の書き込みは `PC_BRIDGE_ALLOW_ACTIONS` 必須で、秘密値・PII・`/home/` 等の絶対パスを拒否する。
-  `hub.memory_search` / `hub.get_state` も Tier 2 相当のパス・行を返さない。
+  `hub.memory_search` / `hub.get_state` のフィルタはベストエフォートです（Tier 2 相当のパス・行を完全に除去する保証はありません）。
 - `pc.dsh_run_*`（`start` / `status` / `cancel`）は一体で `PC_BRIDGE_ALLOW_ACTIONS` 必須（`false` 時はいずれも Fail-Closed で拒否）とし、`cwd` / `add_dirs` は許可ルート内に制限する（`cwd` 省略時の既定 `/tmp` も `PC_BRIDGE_ALLOWED_ROOTS` 内に含まれる場合のみ許可）。同時実行数（既定10、`PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS` で1〜32）・出力容量（ストリームあたり256KiB）・タイムアウト（最大1800秒）を強制し、`danger-full-access` は既定拒否（Fail-Closed）で `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` / `1` の場合のみ許可する。
 - 監査ログ（`audit.jsonl`）の書き込み失敗は握り潰さず、`stderr` への `WARN:` 出力と失敗カウンタ（`pc.system_status` の `audit_log_failures`）で可視化する。
 - **子プロセス環境変数契約**: すべての本番サブプロセス起動は `security::scrubbed_command` を経由し、ブリッジ秘密変数（`PC_BRIDGE_TOKEN` / `PC_BRIDGE_TOKEN_FILE` / `PC_BRIDGE_HA_TOKEN_FILE` / `PC_BRIDGE_NTFY_TOPIC_FILE` / `NTFY_TOPIC` および `PC_BRIDGE_*_{TOKEN,SECRET,KEY,PASSWORD}`）のみを `env::vars_os()` ベースで除去する。非秘密設定（`PC_BRIDGE_ALLOWED_ROOTS` / `PC_BRIDGE_BIND` 等）および DSH/ユーザー環境変数（`DSH_*` / プロバイダ鍵 / `SSH_AUTH_SOCK` / `PATH` 等）は温存する。
@@ -180,3 +182,8 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
+
+## 認証
+
+- `X-Bridge-Token` ヘッダ（`/mcp`・`/jobs` で必須。不一致は 401）
+

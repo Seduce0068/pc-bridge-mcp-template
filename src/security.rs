@@ -86,7 +86,13 @@ pub fn parse_max_concurrent_dsh_jobs(raw: Option<&str>) -> Result<usize, String>
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let home = home_dir()?;
-        let bind = env::var("PC_BRIDGE_BIND").unwrap_or_else(|_| "127.0.0.1:8088".to_string());
+        let bind = env::var("PC_BRIDGE_BIND")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "127.0.0.1:8088".to_string());
+        let allow_non_loopback_bind = parse_bool_env("PC_BRIDGE_ALLOW_NON_LOOPBACK_BIND");
+        validate_bind_addr(&bind, allow_non_loopback_bind)?;
 
         let token = if let Ok(path) = env::var("PC_BRIDGE_TOKEN_FILE")
             && !path.trim().is_empty()
@@ -231,6 +237,10 @@ impl Config {
             self.max_concurrent_dsh_jobs,
             self.ntfy_topic.is_some(),
         )
+    }
+
+    pub fn is_non_loopback_bind(&self) -> bool {
+        matches!(validate_bind_addr(&self.bind, true), Ok(false))
     }
 
     pub fn has_short_ntfy_topic(&self) -> bool {
@@ -379,6 +389,59 @@ const MIN_BARE_NTFY_TOPIC_REDACT_LEN: usize = 8;
 
 fn resolve_token_file_path(raw: &str, home: &Path) -> PathBuf {
     expand_tilde(raw.trim(), home)
+}
+
+/// Validates `PC_BRIDGE_BIND` and returns whether it targets a loopback address.
+///
+/// Because `pc-bridge-mcp` serves plain HTTP without TLS, non-loopback bind
+/// addresses (such as `0.0.0.0:8088`, `[::]:8088`, or LAN IPs) are rejected by
+/// default unless `allow_non_loopback` (`PC_BRIDGE_ALLOW_NON_LOOPBACK_BIND`) is
+/// explicitly enabled.
+pub fn validate_bind_addr(bind: &str, allow_non_loopback: bool) -> Result<bool, String> {
+    let trimmed = bind.trim();
+    if trimmed.is_empty() {
+        return Err("PC_BRIDGE_BIND must not be empty".to_string());
+    }
+
+    let is_loopback = if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        addr.ip().is_loopback()
+    } else if let Some((host, port)) = split_host_port(trimmed) {
+        if host.is_empty() || host.chars().any(char::is_whitespace) || port.parse::<u16>().is_err()
+        {
+            return Err(format!(
+                "PC_BRIDGE_BIND ({trimmed}) must be a valid host:port address (e.g. 127.0.0.1:8088 or [::1]:8088)"
+            ));
+        }
+        host.eq_ignore_ascii_case("localhost")
+    } else {
+        return Err(format!(
+            "PC_BRIDGE_BIND ({trimmed}) must be a valid host:port address (e.g. 127.0.0.1:8088 or [::1]:8088)"
+        ));
+    };
+
+    if !is_loopback && !allow_non_loopback {
+        return Err(format!(
+            "PC_BRIDGE_BIND ({trimmed}) must be a loopback address (e.g. 127.0.0.1:8088 or [::1]:8088) because pc-bridge-mcp serves plain HTTP without TLS; set PC_BRIDGE_ALLOW_NON_LOOPBACK_BIND=true only behind a TLS-terminating proxy with access controls"
+        ));
+    }
+
+    Ok(is_loopback)
+}
+
+fn split_host_port(raw: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let (host, port_part) = rest.split_once("]:")?;
+        if host.is_empty() || port_part.is_empty() {
+            return None;
+        }
+        Some((host, port_part))
+    } else {
+        let (host, port) = raw.rsplit_once(':')?;
+        if host.is_empty() || port.is_empty() || host.contains(':') {
+            return None;
+        }
+        Some((host, port))
+    }
 }
 
 fn validate_bridge_token(token: &str) -> Result<(), String> {
@@ -683,6 +746,9 @@ mod tests {
         // Non-secret bridge config and user/DSH env vars must be preserved.
         assert!(!is_bridge_secret_env_key("PC_BRIDGE_ALLOWED_ROOTS"));
         assert!(!is_bridge_secret_env_key("PC_BRIDGE_BIND"));
+        assert!(!is_bridge_secret_env_key(
+            "PC_BRIDGE_ALLOW_NON_LOOPBACK_BIND"
+        ));
         assert!(!is_bridge_secret_env_key("PC_BRIDGE_ALLOW_ACTIONS"));
         assert!(!is_bridge_secret_env_key("DSH_HOME"));
         assert!(!is_bridge_secret_env_key("SSH_AUTH_SOCK"));
@@ -770,6 +836,42 @@ mod tests {
         assert!(validate_bridge_token("").is_err());
         assert!(validate_bridge_token("short77").is_err());
         assert!(validate_bridge_token("eight888").is_ok());
+    }
+
+    #[test]
+    fn test_validate_bind_addr_enforces_loopback_by_default() {
+        assert!(validate_bind_addr("127.0.0.1:8088", false).unwrap());
+        assert!(validate_bind_addr("127.0.0.2:8088", false).unwrap());
+        assert!(validate_bind_addr("[::1]:8088", false).unwrap());
+        assert!(validate_bind_addr("localhost:8088", false).unwrap());
+        assert!(validate_bind_addr("LOCALHOST:8088", false).unwrap());
+
+        // Non-loopback addresses are rejected by default (fail-closed).
+        assert!(validate_bind_addr("0.0.0.0:8088", false).is_err());
+        assert!(validate_bind_addr("[::]:8088", false).is_err());
+        assert!(validate_bind_addr("192.168.1.10:8088", false).is_err());
+        assert!(validate_bind_addr("10.0.0.5:8088", false).is_err());
+        assert!(validate_bind_addr("example.com:8088", false).is_err());
+        assert!(validate_bind_addr("[::ffff:127.0.0.1]:8088", false).is_err());
+
+        // Explicit opt-in permits non-loopback addresses and reports is_loopback == false.
+        assert!(!validate_bind_addr("0.0.0.0:8088", true).unwrap());
+        assert!(!validate_bind_addr("[::]:8088", true).unwrap());
+        assert!(!validate_bind_addr("192.168.1.10:8088", true).unwrap());
+        assert!(!validate_bind_addr("example.com:8088", true).unwrap());
+
+        // Malformed inputs are rejected even when non-loopback is allowed.
+        assert!(validate_bind_addr("", false).is_err());
+        assert!(validate_bind_addr("   ", true).is_err());
+        assert!(validate_bind_addr("127.0.0.1", false).is_err());
+        assert!(validate_bind_addr("127.0.0.1:notaport", true).is_err());
+        assert!(validate_bind_addr("bad host:8088", true).is_err());
+        assert!(validate_bind_addr(":8088", true).is_err());
+
+        let mut cfg = Config::test_default();
+        assert!(!cfg.is_non_loopback_bind());
+        cfg.bind = "0.0.0.0:8088".to_string();
+        assert!(cfg.is_non_loopback_bind());
     }
 
     #[test]

@@ -31,6 +31,12 @@ pub fn serve(config: Arc<Config>) -> Result<(), String> {
     }
 
     eprintln!("{}", config.startup_banner());
+    if config.is_non_loopback_bind() {
+        eprintln!(
+            "WARN: pc-bridge-mcp is bound to non-loopback address ({}) over plain HTTP without TLS (PC_BRIDGE_ALLOW_NON_LOOPBACK_BIND=true); ensure TLS termination and network access controls are enforced",
+            config.bind
+        );
+    }
     if config.has_short_ntfy_topic() {
         eprintln!(
             "WARN: pc-bridge-mcp NTFY_TOPIC is shorter than 8 chars; URL redaction remains active but bare-string redaction is skipped (use >= 8 chars)"

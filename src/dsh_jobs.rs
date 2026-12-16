@@ -56,8 +56,6 @@ impl JobStatus {
 struct StreamBuf {
     bytes: Vec<u8>,
     truncated: bool,
-    total_bytes: u64,
-    dropped_bytes: u64,
 }
 
 impl StreamBuf {
@@ -65,23 +63,18 @@ impl StreamBuf {
         Self {
             bytes: Vec::new(),
             truncated: false,
-            total_bytes: 0,
-            dropped_bytes: 0,
         }
     }
 
     fn append_capped(&mut self, chunk: &[u8], cap: usize) {
-        self.total_bytes += chunk.len() as u64;
         if self.bytes.len() < cap {
             let take = (cap - self.bytes.len()).min(chunk.len());
             self.bytes.extend_from_slice(&chunk[..take]);
             if take < chunk.len() {
                 self.truncated = true;
-                self.dropped_bytes += (chunk.len() - take) as u64;
             }
         } else if !chunk.is_empty() {
             self.truncated = true;
-            self.dropped_bytes += chunk.len() as u64;
         }
     }
 
@@ -1012,22 +1005,22 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Res
         .state
         .lock()
         .map_err(|_| "job state lock poisoned".to_string())?;
-    let (stdout, stdout_truncated, stdout_bytes, stdout_total, stdout_dropped) = job
+    let (stdout, stdout_truncated, stdout_bytes) = job
         .stdout
         .lock()
         .map(|b| {
             let (s, trunc) = b.tail_utf8(tail_bytes);
-            (s, trunc, b.bytes.len(), b.total_bytes, b.dropped_bytes)
+            (s, trunc, b.bytes.len())
         })
-        .unwrap_or_else(|_| (String::new(), false, 0, 0, 0));
-    let (stderr, stderr_truncated, stderr_bytes, stderr_total, stderr_dropped) = job
+        .unwrap_or_else(|_| (String::new(), false, 0));
+    let (stderr, stderr_truncated, stderr_bytes) = job
         .stderr
         .lock()
         .map(|b| {
             let (s, trunc) = b.tail_utf8(tail_bytes);
-            (s, trunc, b.bytes.len(), b.total_bytes, b.dropped_bytes)
+            (s, trunc, b.bytes.len())
         })
-        .unwrap_or_else(|_| (String::new(), false, 0, 0, 0));
+        .unwrap_or_else(|_| (String::new(), false, 0));
 
     let redacted_stdout = redact_known_secrets(&stdout, config);
     let redacted_stderr = redact_known_secrets(&stderr, config);
@@ -1048,14 +1041,8 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Res
         "stderr": redacted_stderr,
         "stdout_bytes": stdout_bytes,
         "stderr_bytes": stderr_bytes,
-        "stdout_total_bytes": stdout_total,
-        "stderr_total_bytes": stderr_total,
-        "stdout_dropped_bytes": stdout_dropped,
-        "stderr_dropped_bytes": stderr_dropped,
         "stdout_truncated": stdout_truncated,
         "stderr_truncated": stderr_truncated,
-        "tail_bytes_applied": tail_bytes,
-        "lease_resource_key": job.lease_resource_key,
     }))
 }
 
@@ -1091,16 +1078,16 @@ fn dsh_run_status_in_registry(
     let mut items = Vec::new();
     for job in reg.jobs.iter().rev() {
         if let Ok(st) = job.state.lock() {
-            let (stdout_bytes, stdout_truncated, stdout_total, stdout_dropped) = job
+            let (stdout_bytes, stdout_truncated) = job
                 .stdout
                 .lock()
-                .map(|b| (b.bytes.len(), b.truncated, b.total_bytes, b.dropped_bytes))
-                .unwrap_or((0, false, 0, 0));
-            let (stderr_bytes, stderr_truncated, stderr_total, stderr_dropped) = job
+                .map(|b| (b.bytes.len(), b.truncated))
+                .unwrap_or((0, false));
+            let (stderr_bytes, stderr_truncated) = job
                 .stderr
                 .lock()
-                .map(|b| (b.bytes.len(), b.truncated, b.total_bytes, b.dropped_bytes))
-                .unwrap_or((0, false, 0, 0));
+                .map(|b| (b.bytes.len(), b.truncated))
+                .unwrap_or((0, false));
             let redacted_error = st.error.as_deref().map(|e| redact_secrets(e, config));
             items.push(json!({
                 "job_id": job.id,
@@ -1115,13 +1102,8 @@ fn dsh_run_status_in_registry(
                 "error": redacted_error,
                 "stdout_bytes": stdout_bytes,
                 "stderr_bytes": stderr_bytes,
-                "stdout_total_bytes": stdout_total,
-                "stderr_total_bytes": stderr_total,
-                "stdout_dropped_bytes": stdout_dropped,
-                "stderr_dropped_bytes": stderr_dropped,
                 "stdout_truncated": stdout_truncated,
                 "stderr_truncated": stderr_truncated,
-                "lease_resource_key": job.lease_resource_key,
             }));
         }
     }
@@ -1365,57 +1347,6 @@ mod tests {
         assert!(truncated);
         assert_eq!(out, "あいう");
         assert!(!out.contains('\u{FFFD}'));
-    }
-
-    #[test]
-    fn test_stream_buf_counts_total_and_dropped_bytes() {
-        let mut buf = StreamBuf::new();
-        buf.append_capped(b"0123456789", 4);
-        assert_eq!(buf.bytes.len(), 4);
-        assert_eq!(buf.total_bytes, 10);
-        assert_eq!(buf.dropped_bytes, 6);
-        assert!(buf.truncated);
-        buf.append_capped(b"abcde", 4);
-        assert_eq!(buf.total_bytes, 15);
-        assert_eq!(buf.dropped_bytes, 11);
-        let mut whole = StreamBuf::new();
-        whole.append_capped(b"short", 1024);
-        assert_eq!(whole.total_bytes, 5);
-        assert_eq!(whole.dropped_bytes, 0);
-        assert!(!whole.truncated);
-    }
-
-    #[test]
-    fn test_format_job_status_reports_total_dropped_and_lease() {
-        let record = JobRecord {
-            id: next_job_id(),
-            cwd: PathBuf::from("/tmp"),
-            permission_mode: "read-only".to_string(),
-            timeout_secs: 30,
-            lease_resource_key: Some("cwd:pc-bridge-mcp".to_string()),
-            started_at: Instant::now(),
-            started_at_unix_secs: 0,
-            state: Arc::new(Mutex::new(JobState {
-                status: JobStatus::Running,
-                exit_code: None,
-                finished_elapsed_secs: None,
-                error: None,
-            })),
-            stdout: Arc::new(Mutex::new({
-                let mut b = StreamBuf::new();
-                b.append_capped(b"0123456789", 4);
-                b
-            })),
-            stderr: Arc::new(Mutex::new(StreamBuf::new())),
-            cancel_requested: Arc::new(AtomicBool::new(false)),
-        };
-        let status = format_job_status(&record, 1024, &Config::test_default()).unwrap();
-        assert_eq!(status["stdout_bytes"], 4);
-        assert_eq!(status["stdout_total_bytes"], 10);
-        assert_eq!(status["stdout_dropped_bytes"], 6);
-        assert_eq!(status["stderr_total_bytes"], 0);
-        assert_eq!(status["tail_bytes_applied"], 1024);
-        assert_eq!(status["lease_resource_key"], "cwd:pc-bridge-mcp");
     }
 
     #[test]

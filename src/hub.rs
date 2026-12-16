@@ -57,7 +57,6 @@ pub fn get_state(config: &Config, args: &Value) -> Result<String, String> {
         .or_else(|| month_of(&now_ts().unwrap_or_default()).map(str::to_string))
         .unwrap_or_default();
     let mut ledger = Vec::new();
-    let mut ledger_total_lines = 0usize;
     if !month.is_empty() {
         let ledger_path = root.join("ledger").join(format!("{month}.jsonl"));
         if ledger_path.is_file() {
@@ -66,7 +65,6 @@ pub fn get_state(config: &Config, args: &Value) -> Result<String, String> {
                 .lines()
                 .filter(|line| !line.trim().is_empty())
                 .collect();
-            ledger_total_lines = lines.len();
             for line in lines.iter().rev().take(limit).rev() {
                 if let Ok(entry) = serde_json::from_str::<Value>(line) {
                     ledger.push(entry);
@@ -74,15 +72,7 @@ pub fn get_state(config: &Config, args: &Value) -> Result<String, String> {
             }
         }
     }
-    let ledger_entries_returned = ledger.len();
-    let output = json!({
-        "state": state,
-        "context": context_text,
-        "ledger_month": month,
-        "ledger_total_lines": ledger_total_lines,
-        "ledger_entries_returned": ledger_entries_returned,
-        "ledger": ledger,
-    });
+    let output = json!({ "state": state, "context": context_text, "ledger": ledger });
     let text =
         serde_json::to_string_pretty(&output).map_err(|error| format!("serialize: {error}"))?;
     if text.chars().count() > MAX_OUTPUT_CHARS {
@@ -103,7 +93,6 @@ pub fn memory_search(config: &Config, args: &Value) -> Result<String, String> {
     files.sort();
     let needle = query.to_lowercase();
     let mut hits = Vec::new();
-    let mut scanned_files = 0usize;
     for file in files {
         if hits.len() >= limit {
             break;
@@ -114,12 +103,6 @@ pub fn memory_search(config: &Config, args: &Value) -> Result<String, String> {
         let Ok(text) = read_text_limited(&file, MAX_READ_BYTES) else {
             continue;
         };
-        scanned_files += 1;
-        let mtime_unix_secs = fs::metadata(&file)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
         let relative = file
             .strip_prefix(&root)
             .unwrap_or(&file)
@@ -138,18 +121,12 @@ pub fn memory_search(config: &Config, args: &Value) -> Result<String, String> {
                     "file": relative,
                     "line": index + 1,
                     "snippet": truncate_chars(trimmed, 200),
-                    "mtime_unix_secs": mtime_unix_secs,
                 }));
             }
         }
     }
-    serde_json::to_string_pretty(&json!({
-        "query": query,
-        "hits": hits,
-        "scanned_files": scanned_files,
-        "checked_at_unix_secs": unix_now(),
-    }))
-    .map_err(|error| format!("serialize: {error}"))
+    serde_json::to_string_pretty(&json!({ "query": query, "hits": hits }))
+        .map_err(|error| format!("serialize: {error}"))
 }
 
 pub fn log_event(config: &Config, args: &Value) -> Result<String, String> {
@@ -274,14 +251,10 @@ pub fn memory_upsert(config: &Config, args: &Value) -> Result<String, String> {
     if is_sensitive_path(&path) {
         return Err("access denied: sensitive memory path".to_string());
     }
-    let created = !path.exists();
     let tmp = dir.join(format!(".{slug}.md.tmp"));
     fs::write(&tmp, text).map_err(|error| format!("write memory tmp: {error}"))?;
     fs::rename(&tmp, &path).map_err(|error| format!("replace memory file: {error}"))?;
-    Ok(
-        json!({ "status": "upserted", "path": format!("memory/{slug}.md"), "created": created })
-            .to_string(),
-    )
+    Ok(json!({ "status": "upserted", "path": format!("memory/{slug}.md") }).to_string())
 }
 
 pub(crate) fn require_actions(config: &Config) -> Result<(), String> {
@@ -481,13 +454,6 @@ fn looks_like_email(word: &str) -> bool {
     }
 }
 
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn now_ts() -> Result<String, String> {
     let output = crate::security::scrubbed_command("date")
         .arg("+%Y-%m-%dT%H:%M:%S%:z")
@@ -620,18 +586,6 @@ mod tests {
         )
         .expect("upsert");
         assert!(result.contains("upserted"));
-        assert!(result.contains("\"created\":true"), "{result}");
-        let result2 = memory_upsert(
-            &config,
-            &json!({
-                "slug": "pc-bridge",
-                "title": "PC bridge",
-                "content": "hub tools v2",
-                "tags": ["hub", "mcp"]
-            }),
-        )
-        .expect("upsert2");
-        assert!(result2.contains("\"created\":false"), "{result2}");
         let text = fs::read_to_string(root.join("memory/pc-bridge.md")).expect("memory");
         assert!(text.contains("Tier: 1"));
         assert!(text.contains("tags: hub, mcp"));
@@ -652,9 +606,6 @@ mod tests {
         let value: Value = serde_json::from_str(&result).expect("json");
         let hits = value["hits"].as_array().expect("hits");
         assert!(hits.iter().any(|hit| hit["file"] == "memory/note.md"));
-        assert!(hits.iter().any(|hit| hit["mtime_unix_secs"].is_number()));
-        assert!(value["scanned_files"].as_u64().unwrap_or(0) >= 1);
-        assert!(value["checked_at_unix_secs"].as_u64().unwrap_or(0) > 0);
         assert!(!result.contains("Bearer"));
         let _ = fs::remove_dir_all(root);
     }

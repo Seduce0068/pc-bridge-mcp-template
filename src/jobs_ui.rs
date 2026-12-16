@@ -7,7 +7,7 @@
 use crate::security::Config;
 use serde_json::{Value, json};
 
-pub const JOBS_UI_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub const JOBS_UI_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const DEFAULT_UI_TAIL_BYTES: usize = 8 * 1024;
 
@@ -33,11 +33,56 @@ pub fn jobs_api_json(config: &Config) -> String {
     serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 
-pub const JOBS_UI_HTML: &str = r#"<!doctype html>
+pub const JOBS_ICON_192_PNG: &[u8] = include_bytes!("jobs_icon_192.png");
+pub const JOBS_ICON_512_PNG: &[u8] = include_bytes!("jobs_icon_512.png");
+
+pub const JOBS_MANIFEST_JSON: &str = r##"{
+  "name": "DSH Jobs & Leases",
+  "short_name": "DSH Jobs",
+  "start_url": "/jobs/",
+  "scope": "/jobs/",
+  "display": "standalone",
+  "background_color": "#0d1117",
+  "theme_color": "#0d1117",
+  "icons": [
+    {
+      "src": "/jobs/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/jobs/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}"##;
+
+pub const JOBS_SW_JS: &str = r#"self.addEventListener("install", function() {
+  self.skipWaiting();
+});
+self.addEventListener("activate", function(e) {
+  e.waitUntil(self.clients.claim());
+});
+self.addEventListener("fetch", function(e) {
+  if (e.request.method !== "GET") return;
+  e.respondWith(fetch(e.request));
+});
+"#;
+
+pub const JOBS_UI_HTML: &str = r##"<!doctype html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0d1117">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/jobs/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="icon" type="image/png" sizes="192x192" href="/jobs/icon-192.png">
+<link rel="apple-touch-icon" href="/jobs/icon-192.png">
 <title>DSH Jobs &amp; Leases</title>
 <style>
 :root{color-scheme:dark;--bg:#0d1117;--card:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--run:#2f81f7;--ok:#3fb950;--err:#f85149;--warn:#d29922;}
@@ -208,10 +253,13 @@ pre{margin:6px 0 0;padding:8px;background:#090c10;border:1px solid var(--border)
     schedule();
   });
   refreshBtn.addEventListener("click", poll);
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/jobs/sw.js", { scope: "/jobs/" }).catch(function(){});
+  }
   poll();
   schedule();
 })();
 </script>
 </body>
 </html>
-"#;
+"##;

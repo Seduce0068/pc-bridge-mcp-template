@@ -122,6 +122,8 @@ struct JobRecord {
     permission_mode: String,
     timeout_secs: u64,
     lease_resource_key: Option<String>,
+    add_dirs: Vec<PathBuf>,
+    prompt_summary: String,
     started_at: Instant,
     started_at_unix_secs: u64,
     state: Arc<Mutex<JobState>>,
@@ -706,6 +708,27 @@ pub(crate) fn is_shutting_down() -> bool {
         .unwrap_or(true)
 }
 
+fn prompt_summary_from_stdin(data: &[u8]) -> String {
+    String::from_utf8_lossy(data)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().chars().take(120).collect())
+        .unwrap_or_default()
+}
+
+fn add_dirs_from_args(args: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--add-dir" {
+            if let Some(dir) = iter.next() {
+                out.push(PathBuf::from(dir));
+            }
+        }
+    }
+    out
+}
+
 fn spawn_job_in_registry(
     registry: &Mutex<JobRegistry>,
     spec: SpawnSpec,
@@ -800,12 +823,16 @@ fn spawn_job_in_registry(
     let stderr = Arc::new(Mutex::new(StreamBuf::new()));
     let cancel_requested = Arc::new(AtomicBool::new(false));
 
+    let record_add_dirs = add_dirs_from_args(&spec.args);
+    let record_prompt_summary = prompt_summary_from_stdin(&spec.stdin_data);
     let record = Arc::new(JobRecord {
         id: job_id.clone(),
         cwd: spec.cwd,
         permission_mode: spec.permission_mode,
         timeout_secs: spec.timeout_secs,
         lease_resource_key,
+        add_dirs: record_add_dirs,
+        prompt_summary: record_prompt_summary,
         started_at,
         started_at_unix_secs,
         state: Arc::clone(&state),
@@ -1056,6 +1083,12 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Res
         "stderr_truncated": stderr_truncated,
         "tail_bytes_applied": tail_bytes,
         "lease_resource_key": job.lease_resource_key,
+        "add_dirs": job
+            .add_dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>(),
+        "prompt_summary": redact_secrets(&job.prompt_summary, config),
     }))
 }
 
@@ -1122,6 +1155,12 @@ fn dsh_run_status_in_registry(
                 "stdout_truncated": stdout_truncated,
                 "stderr_truncated": stderr_truncated,
                 "lease_resource_key": job.lease_resource_key,
+                "add_dirs": job
+                    .add_dirs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>(),
+                "prompt_summary": redact_secrets(&job.prompt_summary, config),
             }));
         }
     }
@@ -1393,6 +1432,8 @@ mod tests {
             permission_mode: "read-only".to_string(),
             timeout_secs: 30,
             lease_resource_key: Some("cwd:pc-bridge-mcp".to_string()),
+            add_dirs: vec![PathBuf::from("/tmp")],
+            prompt_summary: "hello prompt".to_string(),
             started_at: Instant::now(),
             started_at_unix_secs: 0,
             state: Arc::new(Mutex::new(JobState {
@@ -1416,6 +1457,35 @@ mod tests {
         assert_eq!(status["stderr_total_bytes"], 0);
         assert_eq!(status["tail_bytes_applied"], 1024);
         assert_eq!(status["lease_resource_key"], "cwd:pc-bridge-mcp");
+        assert_eq!(status["add_dirs"][0], "/tmp");
+        assert_eq!(status["prompt_summary"], "hello prompt");
+    }
+
+    #[test]
+    fn test_prompt_summary_and_add_dirs_derivation() {
+        assert_eq!(
+            prompt_summary_from_stdin(b"\n\n  hello world  \nsecond"),
+            "hello world"
+        );
+        assert_eq!(prompt_summary_from_stdin(b""), "");
+        assert_eq!(
+            prompt_summary_from_stdin(&vec![b'x'; 300]).chars().count(),
+            120
+        );
+        let args = vec![
+            "--profile".to_string(),
+            "headless".into(),
+            "--add-dir".into(),
+            "/tmp/a".into(),
+            "--add-dir".into(),
+            "/tmp/b".into(),
+            "-".into(),
+        ];
+        assert_eq!(
+            add_dirs_from_args(&args),
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
+        assert!(add_dirs_from_args(&[]).is_empty());
     }
 
     #[test]
@@ -1878,6 +1948,8 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 30,
                 lease_resource_key: None,
+                add_dirs: Vec::new(),
+                prompt_summary: String::new(),
                 started_at: Instant::now(),
                 started_at_unix_secs: 0,
                 state: Arc::new(Mutex::new(JobState {

@@ -259,10 +259,14 @@ impl Config {
     }
 }
 
-pub fn home_dir() -> Result<PathBuf, String> {
-    env::var_os("HOME")
+fn home_dir_from(raw: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    raw.filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| "HOME environment variable is not set".to_string())
+        .ok_or_else(|| "HOME environment variable is not set or empty".to_string())
+}
+
+pub fn home_dir() -> Result<PathBuf, String> {
+    home_dir_from(env::var_os("HOME"))
 }
 
 pub fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
@@ -656,6 +660,16 @@ mod tests {
             .as_nanos();
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         env::temp_dir().join(format!("{prefix}-{uniq}-{seq}"))
+    }
+
+    #[test]
+    fn home_dir_from_rejects_empty_and_missing() {
+        assert!(super::home_dir_from(None).is_err());
+        assert!(super::home_dir_from(Some(std::ffi::OsString::new())).is_err());
+        assert_eq!(
+            super::home_dir_from(Some(std::ffi::OsString::from("/home/tester"))).unwrap(),
+            std::path::PathBuf::from("/home/tester")
+        );
     }
 
     #[test]

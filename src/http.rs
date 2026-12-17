@@ -311,7 +311,18 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
 
     let is_jobs_ui = req.path == "/jobs" || req.path == "/jobs/";
     let is_jobs_api = req.path == "/jobs/api";
-    if req.path != "/mcp" && !is_jobs_ui && !is_jobs_api {
+    let is_jobs_manifest = req.path == "/jobs/manifest.webmanifest";
+    let is_jobs_sw = req.path == "/jobs/sw.js";
+    let is_jobs_icon_192 = req.path == "/jobs/icon-192.png";
+    let is_jobs_icon_512 = req.path == "/jobs/icon-512.png";
+    if req.path != "/mcp"
+        && !is_jobs_ui
+        && !is_jobs_api
+        && !is_jobs_manifest
+        && !is_jobs_sw
+        && !is_jobs_icon_192
+        && !is_jobs_icon_512
+    {
         send_response(
             &mut stream,
             404,
@@ -391,6 +402,64 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
             Some("application/json"),
             body.as_bytes(),
         );
+        return;
+    }
+
+    if is_jobs_manifest || is_jobs_sw || is_jobs_icon_192 || is_jobs_icon_512 {
+        if req.method != "GET" {
+            send_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "GET")],
+                Some("application/json"),
+                br#"{"error":"method not allowed"}"#,
+            );
+            return;
+        }
+        if is_jobs_manifest {
+            send_response(
+                &mut stream,
+                200,
+                "OK",
+                &[
+                    ("Cache-Control", "no-cache"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("application/manifest+json; charset=utf-8"),
+                crate::jobs_ui::JOBS_MANIFEST_JSON.as_bytes(),
+            );
+        } else if is_jobs_sw {
+            send_response(
+                &mut stream,
+                200,
+                "OK",
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("Service-Worker-Allowed", "/jobs/"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("application/javascript; charset=utf-8"),
+                crate::jobs_ui::JOBS_SW_JS.as_bytes(),
+            );
+        } else {
+            let bytes = if is_jobs_icon_192 {
+                crate::jobs_ui::JOBS_ICON_192_PNG
+            } else {
+                crate::jobs_ui::JOBS_ICON_512_PNG
+            };
+            send_response(
+                &mut stream,
+                200,
+                "OK",
+                &[
+                    ("Cache-Control", "public, max-age=86400"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("image/png"),
+                bytes,
+            );
+        }
         return;
     }
 
@@ -634,5 +703,78 @@ mod tests {
             ),
         );
         assert!(post_jobs.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+    }
+
+    #[test]
+    fn test_jobs_pwa_assets_require_auth_and_serve_headers() {
+        let cfg = test_cfg();
+
+        for path in [
+            "/jobs/manifest.webmanifest",
+            "/jobs/sw.js",
+            "/jobs/icon-192.png",
+            "/jobs/icon-512.png",
+        ] {
+            let unauth = send_raw_http(
+                &cfg,
+                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            );
+            assert!(
+                unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                "{path} unauth"
+            );
+        }
+
+        let manifest = send_raw_http(
+            &cfg,
+            &format!(
+                "GET /jobs/manifest.webmanifest HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\n\r\n",
+                cfg.token
+            ),
+        );
+        assert!(manifest.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(manifest.contains("Content-Type: application/manifest+json; charset=utf-8"));
+        assert!(manifest.contains("\"start_url\": \"/jobs/\""));
+
+        let sw = send_raw_http(
+            &cfg,
+            &format!(
+                "GET /jobs/sw.js HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\n\r\n",
+                cfg.token
+            ),
+        );
+        assert!(sw.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(sw.contains("Content-Type: application/javascript; charset=utf-8"));
+        assert!(sw.contains("Service-Worker-Allowed: /jobs/"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg_icon = Arc::new(cfg);
+        let cfg_srv = Arc::clone(&cfg_icon);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_connection(stream, &cfg_srv, &stop_srv);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        write!(
+            client,
+            "GET /jobs/icon-192.png HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\n\r\n",
+            cfg_icon.token
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        handle.join().unwrap();
+        let split_pos = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let headers = String::from_utf8_lossy(&raw[..split_pos]);
+        let body = &raw[split_pos + 4..];
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(headers.contains("Content-Type: image/png"));
+        assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 }

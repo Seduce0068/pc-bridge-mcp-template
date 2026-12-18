@@ -6,6 +6,7 @@ use std::time::Instant;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+const MAX_BATCH_SIZE: usize = 32;
 
 pub enum McpOutcome {
     Json(Value),
@@ -30,6 +31,16 @@ pub fn handle_payload(body: &str, config: &Config) -> McpOutcome {
                 "jsonrpc": "2.0",
                 "id": Value::Null,
                 "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+            }));
+        }
+        if items.len() > MAX_BATCH_SIZE {
+            return McpOutcome::Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": format!("Invalid Request: batch size exceeds limit ({MAX_BATCH_SIZE})")
+                }
             }));
         }
         let mut replies = Vec::new();
@@ -559,5 +570,26 @@ mod tests {
             McpOutcome::AcceptedEmpty => panic!("expected json"),
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_oversized_batch_rejected() {
+        let cfg = test_cfg();
+        let items: Vec<Value> = (0..=MAX_BATCH_SIZE)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let payload = Value::Array(items).to_string();
+        match handle_payload(&payload, &cfg) {
+            McpOutcome::Json(v) => {
+                assert_eq!(v["error"]["code"], -32600);
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("batch size")
+                );
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected invalid request error"),
+        }
     }
 }

@@ -1,17 +1,68 @@
 use crate::mcp::{McpOutcome, handle_payload};
 use crate::security::{Config, constant_time_eq};
+use serde_json::json;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static AUTH_FAILURE_COUNT: AtomicU64 = AtomicU64::new(0);
+static SERVER_STARTED_AT: OnceLock<Instant> = OnceLock::new();
+
+pub fn active_connection_count() -> usize {
+    ACTIVE_CONNECTIONS.load(Ordering::Relaxed)
+}
+
+pub fn auth_failure_count() -> u64 {
+    AUTH_FAILURE_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn server_uptime_secs() -> u64 {
+    SERVER_STARTED_AT
+        .get()
+        .map(|started| started.elapsed().as_secs())
+        .unwrap_or(0)
+}
+
+struct ConnectionGuard;
+
+impl ConnectionGuard {
+    fn try_acquire(limit: usize) -> Option<Self> {
+        let mut current = ACTIVE_CONNECTIONS.load(Ordering::Relaxed);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match ACTIVE_CONNECTIONS.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub fn serve(config: Arc<Config>) -> Result<(), String> {
+    let _ = SERVER_STARTED_AT.set(Instant::now());
     let listener = TcpListener::bind(&config.bind)
         .map_err(|e| format!("failed to bind {}: {e}", config.bind))?;
     listener
@@ -48,13 +99,37 @@ pub fn serve(config: Arc<Config>) -> Result<(), String> {
             break;
         }
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, _)) => {
+                let Some(guard) = ConnectionGuard::try_acquire(MAX_CONCURRENT_CONNECTIONS) else {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    send_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &[
+                            ("Retry-After", "1"),
+                            ("Cache-Control", "no-store"),
+                            ("X-Content-Type-Options", "nosniff"),
+                        ],
+                        Some("application/json"),
+                        br#"{"error":"too many concurrent connections"}"#,
+                    );
+                    continue;
+                };
                 let cfg = Arc::clone(&config);
                 let stop = Arc::clone(&shutdown);
-                thread::spawn(move || {
-                    let _ = stream.set_nonblocking(false);
-                    handle_connection(stream, &cfg, &stop);
-                });
+                if let Err(e) =
+                    thread::Builder::new()
+                        .name("http-conn".to_string())
+                        .spawn(move || {
+                            let _guard = guard;
+                            let _ = stream.set_nonblocking(false);
+                            handle_connection(stream, &cfg, &stop);
+                        })
+                {
+                    eprintln!("WARN: pc-bridge-mcp failed to spawn connection thread: {e}");
+                }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -108,18 +183,60 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    too_large_err: (u16, &'static str),
+    io_err: (u16, &'static str),
+) -> Result<Option<String>, (u16, &'static str)> {
+    let mut buf = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(io_err),
+        };
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(too_large_err);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = available.len();
+        if buf.len().saturating_add(take) > max_bytes {
+            return Err(too_large_err);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(take);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| (400, "invalid utf-8 in headers"))
+}
+
 fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static str)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|_| (400, "bad request"))?;
-    if n == 0 {
+    let Some(request_line) = read_line_limited(
+        &mut reader,
+        MAX_HEADER_BYTES,
+        (431, "headers too large"),
+        (400, "bad request"),
+    )?
+    else {
         return Err((400, "empty request"));
-    }
+    };
 
     let mut parts = request_line
         .trim_end_matches(['\r', '\n'])
@@ -135,24 +252,41 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
     let mut headers = HashMap::new();
     let mut total_header_bytes = request_line.len();
     loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|_| (400, "header read error"))?;
-        if read == 0 {
-            break;
-        }
-        total_header_bytes += read;
-        if total_header_bytes > MAX_HEADER_BYTES {
+        let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
+        if remaining == 0 {
             return Err((431, "headers too large"));
         }
+        let Some(line) = read_line_limited(
+            &mut reader,
+            remaining,
+            (431, "headers too large"),
+            (400, "header read error"),
+        )?
+        else {
+            break;
+        };
+        total_header_bytes += line.len();
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length"
+                && let Some(prev) = headers.get(&key)
+                && prev != &val
+            {
+                return Err((400, "conflicting content-length headers"));
+            }
+            headers.insert(key, val);
         }
+    }
+
+    let has_te = headers.contains_key("transfer-encoding");
+    let has_cl = headers.contains_key("content-length");
+    if has_te && has_cl {
+        return Err((400, "conflicting transfer-encoding and content-length"));
     }
 
     let body_bytes = if headers
@@ -160,6 +294,8 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
         read_chunked(&mut reader)?
+    } else if has_te {
+        return Err((400, "unsupported transfer-encoding"));
     } else if let Some(len_str) = headers.get("content-length") {
         let len = len_str
             .parse::<usize>()
@@ -188,19 +324,39 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
 fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static str)> {
     let mut out = Vec::new();
     loop {
-        let mut size_line = String::new();
-        let n = reader
-            .read_line(&mut size_line)
-            .map_err(|_| (400, "invalid chunk"))?;
-        if n == 0 {
+        let Some(size_line) = read_line_limited(
+            reader,
+            MAX_CHUNK_LINE_BYTES,
+            (400, "chunk header too large"),
+            (400, "invalid chunk"),
+        )?
+        else {
             return Err((400, "unexpected eof in chunked body"));
-        }
+        };
         let hex = size_line.trim().split(';').next().unwrap_or("").trim();
         let size = usize::from_str_radix(hex, 16).map_err(|_| (400, "invalid chunk size"))?;
         if size == 0 {
-            // Drain trailing headers/CRLF
-            let mut tail = String::new();
-            let _ = reader.read_line(&mut tail);
+            // Drain optional trailing headers up to MAX_HEADER_BYTES until blank line.
+            let mut trailer_bytes = 0usize;
+            loop {
+                let remaining = MAX_HEADER_BYTES.saturating_sub(trailer_bytes);
+                if remaining == 0 {
+                    return Err((431, "headers too large"));
+                }
+                let Some(tail) = read_line_limited(
+                    reader,
+                    remaining,
+                    (431, "headers too large"),
+                    (400, "invalid chunk trailer"),
+                )?
+                else {
+                    break;
+                };
+                trailer_bytes += tail.len();
+                if tail.trim_end_matches(['\r', '\n']).is_empty() {
+                    break;
+                }
+            }
             break;
         }
         if out.len().saturating_add(size) > MAX_BODY_BYTES {
@@ -211,8 +367,18 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static st
             .read_exact(&mut buf)
             .map_err(|_| (400, "incomplete chunk"))?;
         out.extend_from_slice(&buf);
-        let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf);
+        let Some(crlf) = read_line_limited(
+            reader,
+            16,
+            (400, "invalid chunk terminator"),
+            (400, "invalid chunk terminator"),
+        )?
+        else {
+            return Err((400, "unexpected eof after chunk"));
+        };
+        if crlf != "\r\n" && crlf != "\n" {
+            return Err((400, "invalid chunk terminator"));
+        }
     }
     Ok(out)
 }
@@ -244,12 +410,15 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
     let req = match read_request(&mut stream) {
         Ok(r) => r,
         Err((code, msg)) => {
-            let body = format!("{{\"error\":\"{msg}\"}}");
+            let body = json!({ "error": msg }).to_string();
             send_response(
                 &mut stream,
                 code,
                 reason_phrase(code),
-                &[],
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
                 Some("application/json"),
                 body.as_bytes(),
             );
@@ -262,7 +431,10 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
             &mut stream,
             200,
             "OK",
-            &[],
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
             Some("application/json"),
             br#"{"ok":true}"#,
         );
@@ -273,36 +445,63 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
         let shutting_down = shutdown.load(Ordering::Relaxed) || crate::dsh_jobs::is_shutting_down();
         let roots_ok = config.allowed_roots.iter().all(|p| p.is_dir());
         let audit_log_failures = crate::security::audit_log_failure_count();
+        let running_jobs = crate::dsh_jobs::running_jobs_count();
+        let active_connections = active_connection_count();
+        let uptime_secs = server_uptime_secs();
         let version = env!("CARGO_PKG_VERSION");
         let git_sha = env!("PC_BRIDGE_GIT_SHA");
 
-        let (status, body) = if shutting_down {
+        let (status, payload) = if shutting_down {
             (
                 503,
-                format!(
-                    r#"{{"ready":false,"version":"{version}","git_sha":"{git_sha}","reason":"shutting_down","audit_log_failures":{audit_log_failures}}}"#
-                ),
+                json!({
+                    "ready": false,
+                    "version": version,
+                    "git_sha": git_sha,
+                    "reason": "shutting_down",
+                    "audit_log_failures": audit_log_failures,
+                    "running_jobs": running_jobs,
+                    "active_connections": active_connections,
+                    "uptime_secs": uptime_secs,
+                }),
             )
         } else if !roots_ok {
             (
                 503,
-                format!(
-                    r#"{{"ready":false,"version":"{version}","git_sha":"{git_sha}","reason":"allowed_roots_unavailable","audit_log_failures":{audit_log_failures}}}"#
-                ),
+                json!({
+                    "ready": false,
+                    "version": version,
+                    "git_sha": git_sha,
+                    "reason": "allowed_roots_unavailable",
+                    "audit_log_failures": audit_log_failures,
+                    "running_jobs": running_jobs,
+                    "active_connections": active_connections,
+                    "uptime_secs": uptime_secs,
+                }),
             )
         } else {
             (
                 200,
-                format!(
-                    r#"{{"ready":true,"version":"{version}","git_sha":"{git_sha}","audit_log_failures":{audit_log_failures}}}"#
-                ),
+                json!({
+                    "ready": true,
+                    "version": version,
+                    "git_sha": git_sha,
+                    "audit_log_failures": audit_log_failures,
+                    "running_jobs": running_jobs,
+                    "active_connections": active_connections,
+                    "uptime_secs": uptime_secs,
+                }),
             )
         };
+        let body = payload.to_string();
         send_response(
             &mut stream,
             status,
             reason_phrase(status),
-            &[],
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
             Some("application/json"),
             body.as_bytes(),
         );
@@ -327,7 +526,10 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
             &mut stream,
             404,
             "Not Found",
-            &[],
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
             Some("application/json"),
             br#"{"error":"not found"}"#,
         );
@@ -340,11 +542,19 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
         .map(String::as_str)
         .unwrap_or("");
     if !constant_time_eq(provided.as_bytes(), config.token.as_bytes()) {
+        AUTH_FAILURE_COUNT.fetch_add(1, Ordering::Relaxed);
+        eprintln!(
+            "WARN: pc-bridge-mcp unauthorized request ({} {})",
+            req.method, req.path
+        );
         send_response(
             &mut stream,
             401,
             "Unauthorized",
-            &[],
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
             Some("application/json"),
             br#"{"error":"unauthorized"}"#,
         );
@@ -370,7 +580,9 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
             &[
                 ("Cache-Control", "no-store"),
                 ("Content-Security-Policy", crate::jobs_ui::JOBS_UI_CSP),
+                ("Referrer-Policy", "no-referrer"),
                 ("X-Content-Type-Options", "nosniff"),
+                ("X-Frame-Options", "DENY"),
             ],
             Some("text/html; charset=utf-8"),
             crate::jobs_ui::JOBS_UI_HTML.as_bytes(),
@@ -478,7 +690,11 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
                     &mut stream,
                     200,
                     "OK",
-                    &[("Mcp-Session-Id", session_id)],
+                    &[
+                        ("Mcp-Session-Id", session_id),
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ],
                     Some("application/json"),
                     text.as_bytes(),
                 );
@@ -488,14 +704,28 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
                     &mut stream,
                     202,
                     "Accepted",
-                    &[("Mcp-Session-Id", session_id)],
+                    &[
+                        ("Mcp-Session-Id", session_id),
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ],
                     None,
                     &[],
                 );
             }
         },
         "DELETE" => {
-            send_response(&mut stream, 204, "No Content", &[], None, &[]);
+            send_response(
+                &mut stream,
+                204,
+                "No Content",
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                None,
+                &[],
+            );
         }
         "GET" => {
             send_response(
@@ -572,6 +802,54 @@ mod tests {
         // Huge hex chunk size must return 413 without overflowing out.len() + size.
         let mut overflow = Cursor::new(b"ffffffffffffffff\r\n".as_slice());
         assert_eq!(read_chunked(&mut overflow).unwrap_err().0, 413);
+
+        // Oversized chunk-size line without newline must be rejected before unbounded allocation.
+        let oversized_line = vec![b'a'; MAX_CHUNK_LINE_BYTES + 128];
+        let mut oversized_cur = Cursor::new(oversized_line.as_slice());
+        assert_eq!(read_chunked(&mut oversized_cur).unwrap_err().0, 400);
+
+        // Non-empty chunk terminator must be rejected.
+        let mut bad_term = Cursor::new(b"5\r\nhelloEXTRA\r\n0\r\n\r\n".as_slice());
+        assert_eq!(read_chunked(&mut bad_term).unwrap_err().0, 400);
+
+        // Multi-line trailers after 0-chunk are drained cleanly.
+        let mut with_trailers = Cursor::new(b"2\r\nhi\r\n0\r\nX-Trailer: one\r\n\r\n".as_slice());
+        assert_eq!(read_chunked(&mut with_trailers).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn test_read_request_bounds_unterminated_lines() {
+        let cfg = test_cfg();
+        let oversized = format!("GET /{} HTTP/1.1\r\n", "a".repeat(MAX_HEADER_BYTES + 64));
+        let resp = send_raw_http(&cfg, &oversized);
+        assert!(
+            resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+            "resp={resp}"
+        );
+    }
+
+    #[test]
+    fn test_request_smuggling_headers_rejected() {
+        let cfg = test_cfg();
+        let te_and_cl = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n",
+            cfg.token
+        );
+        let resp = send_raw_http(&cfg, &te_and_cl);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "resp={resp}"
+        );
+
+        let dup_cl = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{{}}",
+            cfg.token
+        );
+        let resp2 = send_raw_http(&cfg, &dup_cl);
+        assert!(
+            resp2.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "resp={resp2}"
+        );
     }
 
     #[test]
@@ -580,14 +858,19 @@ mod tests {
 
         let health = send_raw_http(&cfg, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(health.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(health.contains("Cache-Control: no-store"));
         assert!(health.ends_with(r#"{"ok":true}"#));
 
         let ready = send_raw_http(&cfg, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(ready.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(ready.contains("Cache-Control: no-store"));
         assert!(ready.contains(r#""ready":true"#));
         assert!(ready.contains(env!("CARGO_PKG_VERSION")));
         assert!(ready.contains(env!("PC_BRIDGE_GIT_SHA")));
         assert!(ready.contains(r#""audit_log_failures":"#));
+        assert!(ready.contains(r#""running_jobs":"#));
+        assert!(ready.contains(r#""active_connections":"#));
+        assert!(ready.contains(r#""uptime_secs":"#));
 
         let draining = send_raw_http_with_shutdown(
             &cfg,
@@ -615,11 +898,13 @@ mod tests {
         let not_found = send_raw_http(&cfg, "GET /other HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found\r\n"));
 
+        let auth_before = auth_failure_count();
         let unauth = send_raw_http(
             &cfg,
             "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: wrong\r\nContent-Length: 2\r\n\r\n{}",
         );
         assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(auth_failure_count() > auth_before);
 
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
         let ok = send_raw_http(
@@ -632,6 +917,7 @@ mod tests {
             ),
         );
         assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(ok.contains("Cache-Control: no-store"));
         assert!(ok.contains("\"result\":{}"));
 
         let del = send_raw_http(
@@ -680,7 +966,10 @@ mod tests {
         assert!(ui.contains("Content-Type: text/html; charset=utf-8"));
         assert!(ui.contains("Cache-Control: no-store"));
         assert!(ui.contains("Content-Security-Policy:"));
+        assert!(ui.contains("Referrer-Policy: no-referrer"));
+        assert!(ui.contains("X-Frame-Options: DENY"));
         assert!(ui.contains("DSH Jobs"));
+        assert!(ui.contains(r#"fetch("/jobs/api""#));
 
         let api = send_raw_http(
             &cfg,
@@ -734,6 +1023,7 @@ mod tests {
         );
         assert!(manifest.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(manifest.contains("Content-Type: application/manifest+json; charset=utf-8"));
+        assert!(manifest.contains("\"id\": \"/jobs/\""));
         assert!(manifest.contains("\"start_url\": \"/jobs/\""));
 
         let sw = send_raw_http(

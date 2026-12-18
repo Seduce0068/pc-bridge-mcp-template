@@ -37,6 +37,7 @@ pub const JOBS_ICON_192_PNG: &[u8] = include_bytes!("jobs_icon_192.png");
 pub const JOBS_ICON_512_PNG: &[u8] = include_bytes!("jobs_icon_512.png");
 
 pub const JOBS_MANIFEST_JSON: &str = r##"{
+  "id": "/jobs/",
   "name": "DSH Jobs & Leases",
   "short_name": "DSH Jobs",
   "start_url": "/jobs/",
@@ -67,7 +68,7 @@ self.addEventListener("activate", function(e) {
   e.waitUntil(self.clients.claim());
 });
 self.addEventListener("fetch", function(e) {
-  if (e.request.method !== "GET") return;
+  if (e.request.method !== "GET" || e.request.mode === "navigate") return;
   e.respondWith(fetch(e.request));
 });
 "#;
@@ -80,7 +81,7 @@ pub const JOBS_UI_HTML: &str = r##"<!doctype html>
 <meta name="theme-color" content="#0d1117">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="manifest" href="/jobs/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="manifest" href="/jobs/manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="192x192" href="/jobs/icon-192.png">
 <link rel="apple-touch-icon" href="/jobs/icon-192.png">
 <title>DSH Jobs &amp; Leases</title>
@@ -106,6 +107,7 @@ h2{margin:0 0 8px;font-size:14px;color:var(--muted);text-transform:uppercase;let
 .b-failed,.b-cancelled{background:rgba(248,81,73,.2);color:var(--err);border:1px solid rgba(248,81,73,.4);}
 .b-timed_out{background:rgba(210,153,34,.2);color:var(--warn);border:1px solid rgba(210,153,34,.4);}
 .meta{margin-top:6px;font-size:12px;color:var(--muted);word-break:break-all;}
+.prompt{margin-top:6px;font-size:13px;color:var(--fg);word-break:break-word;}
 details{margin-top:8px;}
 summary{cursor:pointer;font-size:12px;color:var(--run);user-select:none;}
 pre{margin:6px 0 0;padding:8px;background:#090c10;border:1px solid var(--border);border-radius:6px;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word;max-height:360px;overflow:auto;}
@@ -135,6 +137,7 @@ pre{margin:6px 0 0;padding:8px;background:#090c10;border:1px solid var(--border)
 (function(){
   var auto = true;
   var timer = null;
+  var inFlight = false;
   var openIds = {};
   var errBox = document.getElementById("errBox");
   var summaryEl = document.getElementById("summary");
@@ -167,17 +170,28 @@ pre{margin:6px 0 0;padding:8px;background:#090c10;border:1px solid var(--border)
     return "badge b-failed";
   }
 
+  function fmtBytes(n) {
+    if (!n) return "0B";
+    if (n < 1024) return n + "B";
+    return (n / 1024).toFixed(1) + "KB";
+  }
+
   function render(data) {
     errBox.style.display = "none";
     clear(summaryEl);
     var jobs = (data.jobs && data.jobs.jobs) || [];
     var running = (data.jobs && data.jobs.running_count) || 0;
+    var reserved = (data.jobs && data.jobs.reserved_slots) || 0;
     var activeClaims = (data.claims && data.claims.active) || [];
     var nowStr = new Date().toLocaleTimeString("ja-JP", { hour12: false });
     addPill("Running", running);
+    if (reserved > 0) addPill("Starting", reserved);
     addPill("Retained", jobs.length);
     addPill("Leases", activeClaims.length);
     addPill("Updated", nowStr);
+    if (data.version || data.git_sha) {
+      addPill("Build", "v" + (data.version || "?") + (data.git_sha ? " (" + data.git_sha + ")" : ""));
+    }
 
     clear(jobsEl);
     if (!jobs.length) {
@@ -190,18 +204,34 @@ pre{margin:6px 0 0;padding:8px;background:#090c10;border:1px solid var(--border)
         top.appendChild(el("span", badgeClass(j.status), j.status || "unknown"));
         card.appendChild(top);
 
+        if (j.prompt_summary) {
+          card.appendChild(el("div", "prompt", j.prompt_summary));
+        }
+
         var info = "elapsed: " + (j.elapsed_secs || 0) + "s / " + (j.timeout_secs || 0) + "s"
           + " | mode: " + (j.permission_mode || "-")
           + (j.exit_code !== null && j.exit_code !== undefined ? " | exit: " + j.exit_code : "");
         card.appendChild(el("div", "meta", info));
         if (j.cwd) card.appendChild(el("div", "meta", "cwd: " + j.cwd));
+        if (Array.isArray(j.add_dirs) && j.add_dirs.length) {
+          card.appendChild(el("div", "meta", "add_dirs: " + j.add_dirs.join(", ")));
+        }
+        if (j.lease_resource_key) {
+          card.appendChild(el("div", "meta", "lease: " + j.lease_resource_key));
+        }
         if (j.error) card.appendChild(el("div", "meta", "error: " + j.error));
+
+        var outTotal = j.stdout_total_bytes || 0;
+        var errTotal = j.stderr_total_bytes || 0;
+        var dropped = (j.stdout_dropped_bytes || 0) + (j.stderr_dropped_bytes || 0);
+        var summaryLabel = "ログ表示 (stdout " + fmtBytes(outTotal) + " / stderr " + fmtBytes(errTotal)
+          + (dropped > 0 ? " | dropped " + fmtBytes(dropped) : "") + ")";
 
         var det = el("details");
         var isOpen = openIds[j.job_id] !== undefined ? openIds[j.job_id] : (j.status === "running");
         if (isOpen) det.open = true;
         det.addEventListener("toggle", function() { openIds[j.job_id] = det.open; });
-        det.appendChild(el("summary", "", "ログ表示 (stderr / stdout)"));
+        det.appendChild(el("summary", "", summaryLabel));
 
         var logParts = [];
         if (j.stderr) logParts.push("=== stderr ===\n" + j.stderr);
@@ -230,7 +260,9 @@ pre{margin:6px 0 0;padding:8px;background:#090c10;border:1px solid var(--border)
   }
 
   function poll() {
-    fetch("./api", { credentials: "same-origin", cache: "no-store" })
+    if (inFlight) return;
+    inFlight = true;
+    fetch("/jobs/api", { credentials: "same-origin", cache: "no-store" })
       .then(function(r) {
         if (!r.ok) throw new Error("HTTP " + r.status);
         return r.json();
@@ -239,12 +271,15 @@ pre{margin:6px 0 0;padding:8px;background:#090c10;border:1px solid var(--border)
       .catch(function(e) {
         errBox.textContent = "取得エラー: " + e.message;
         errBox.style.display = "block";
+      })
+      .finally(function() {
+        inFlight = false;
       });
   }
 
   function schedule() {
     if (timer) clearInterval(timer);
-    timer = auto ? setInterval(poll, 3000) : null;
+    timer = (auto && !document.hidden) ? setInterval(poll, 3000) : null;
   }
 
   toggleBtn.addEventListener("click", function() {
@@ -253,6 +288,10 @@ pre{margin:6px 0 0;padding:8px;background:#090c10;border:1px solid var(--border)
     schedule();
   });
   refreshBtn.addEventListener("click", poll);
+  document.addEventListener("visibilitychange", function() {
+    schedule();
+    if (auto && !document.hidden) poll();
+  });
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/jobs/sw.js", { scope: "/jobs/" }).catch(function(){});
   }

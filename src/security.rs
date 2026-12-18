@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -168,8 +168,11 @@ impl Config {
             .unwrap_or_default()
             .trim()
             .to_string();
-        let ha_url =
-            env::var("PC_BRIDGE_HA_URL").unwrap_or_else(|_| "http://127.0.0.1:8123".to_string());
+        let ha_url = env::var("PC_BRIDGE_HA_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:8123".to_string());
         let ha_token_file = match env::var("PC_BRIDGE_HA_TOKEN_FILE") {
             Ok(p) if !p.trim().is_empty() => expand_tilde(p.trim(), &home),
             _ => home.join(".config/homeassistant/muse-token"),
@@ -269,10 +272,14 @@ impl Config {
     }
 }
 
-pub fn home_dir() -> Result<PathBuf, String> {
-    env::var_os("HOME")
+fn home_dir_from(raw: Option<std::ffi::OsString>) -> Result<PathBuf, String> {
+    raw.filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| "HOME environment variable is not set".to_string())
+        .ok_or_else(|| "HOME environment variable is not set or empty".to_string())
+}
+
+pub fn home_dir() -> Result<PathBuf, String> {
+    home_dir_from(env::var_os("HOME"))
 }
 
 pub fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
@@ -333,18 +340,20 @@ pub fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
 
 /// Masks known runtime secrets and common credential patterns in error messages.
 fn is_bridge_secret_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
     matches!(
-        key,
+        upper.as_str(),
         "PC_BRIDGE_TOKEN"
             | "PC_BRIDGE_TOKEN_FILE"
             | "PC_BRIDGE_HA_TOKEN_FILE"
             | "PC_BRIDGE_NTFY_TOPIC_FILE"
             | "NTFY_TOPIC"
-    ) || (key.starts_with("PC_BRIDGE_")
-        && (key.contains("TOKEN")
-            || key.contains("SECRET")
-            || key.contains("KEY")
-            || key.contains("PASSWORD")))
+            | "PC_CLI_TOKEN"
+    ) || (upper.starts_with("PC_BRIDGE_")
+        && (upper.contains("TOKEN")
+            || upper.contains("SECRET")
+            || upper.contains("KEY")
+            || upper.contains("PASSWORD")))
 }
 
 fn scrub_bridge_env_keys<'a>(
@@ -361,10 +370,10 @@ fn scrub_bridge_env_keys<'a>(
 }
 
 /// Remove pc-bridge-mcp's own secret/credential environment variables (such as
-/// `PC_BRIDGE_TOKEN`, `PC_BRIDGE_*_TOKEN_FILE`, and `NTFY_TOPIC`) from spawned
-/// child processes while preserving non-secret bridge config (`PC_BRIDGE_BIND`,
-/// `PC_BRIDGE_ALLOWED_ROOTS`, etc.) and user/DSH environment variables (`DSH_*`,
-/// provider keys, `SSH_AUTH_SOCK`, `PATH`, etc.).
+/// `PC_BRIDGE_TOKEN`, `PC_BRIDGE_*_TOKEN_FILE`, `PC_CLI_TOKEN`, and `NTFY_TOPIC`)
+/// from spawned child processes while preserving non-secret bridge config
+/// (`PC_BRIDGE_BIND`, `PC_BRIDGE_ALLOWED_ROOTS`, etc.) and user/DSH environment
+/// variables (`DSH_*`, provider keys, `SSH_AUTH_SOCK`, `PATH`, etc.).
 /// Uses `env::vars_os()` to avoid panicking on non-UTF-8 environment values.
 pub fn scrub_bridge_env(cmd: &mut std::process::Command) {
     let keys: Vec<std::ffi::OsString> = env::vars_os().map(|(k, _)| k).collect();
@@ -519,19 +528,37 @@ fn redact_ascii_prefix_values(input: &str, ascii_prefix: &str) -> String {
                 val_start += 1;
             }
             let rest = &input[val_start..];
-            let val_len = rest
-                .char_indices()
-                .find(|&(_, ch)| {
-                    ch.is_whitespace()
-                        || matches!(ch, '"' | '\'' | '&' | ',' | ';' | '}' | ')' | ']')
-                })
-                .map(|(idx, _)| idx)
-                .unwrap_or(rest.len());
-            if val_len > 0 {
-                out.push_str("[REDACTED]");
-                i = val_start + val_len;
+            if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+                out.push(quote);
+                let qlen = quote.len_utf8();
+                let inner = &rest[qlen..];
+                if let Some(end_idx) = inner.find(quote) {
+                    if end_idx > 0 {
+                        out.push_str("[REDACTED]");
+                    }
+                    out.push(quote);
+                    i = val_start + qlen + end_idx + qlen;
+                } else {
+                    if !inner.is_empty() {
+                        out.push_str("[REDACTED]");
+                    }
+                    i = bytes.len();
+                }
             } else {
-                i = val_start;
+                let val_len = rest
+                    .char_indices()
+                    .find(|&(_, ch)| {
+                        ch.is_whitespace()
+                            || matches!(ch, '"' | '\'' | '&' | ',' | ';' | '}' | ')' | ']')
+                    })
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(rest.len());
+                if val_len > 0 {
+                    out.push_str("[REDACTED]");
+                    i = val_start + val_len;
+                } else {
+                    i = val_start;
+                }
             }
         } else {
             let ch = input[i..].chars().next().unwrap();
@@ -569,7 +596,14 @@ pub fn is_sensitive_path(path: &Path) -> bool {
                 || name == "auth.json"
                 || name.ends_with(".pem")
                 || name.ends_with(".key")
+                || name.ends_with(".p12")
+                || name.ends_with(".pfx")
                 || name.starts_with("id_rsa")
+                || name.starts_with("id_ed25519")
+                || name.starts_with("id_ecdsa")
+                || name.starts_with("id_dsa")
+                || name == ".netrc"
+                || name == ".pgpass"
                 || name.ends_with(".kdbx")
             {
                 return true;
@@ -627,19 +661,24 @@ pub fn try_write_audit_log(
     if let Some(parent) = audit_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let existed = parent.exists();
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create audit log directory ({}): {e}",
-                parent.display()
-            )
-        })?;
-        if !existed && let Err(e) = fs::set_permissions(parent, fs::Permissions::from_mode(0o700)) {
-            eprintln!(
-                "WARN: pc-bridge-mcp failed to chmod 0700 audit log directory ({}): {e}",
-                parent.display()
-            );
-        }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| {
+                format!(
+                    "failed to create audit log directory ({}): {e}",
+                    parent.display()
+                )
+            })?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(audit_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to write audit log through symlink ({})",
+            audit_path.display()
+        ));
     }
     let ts = format_utc_now();
     let entry = serde_json::json!({
@@ -699,6 +738,16 @@ fn format_utc_now() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn home_dir_from_rejects_empty_and_missing() {
+        assert!(super::home_dir_from(None).is_err());
+        assert!(super::home_dir_from(Some(std::ffi::OsString::new())).is_err());
+        assert_eq!(
+            super::home_dir_from(Some(std::ffi::OsString::from("/home/tester"))).unwrap(),
+            std::path::PathBuf::from("/home/tester")
+        );
+    }
+
     use super::*;
     use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -718,11 +767,16 @@ mod tests {
     #[test]
     fn test_is_bridge_secret_env_key() {
         assert!(is_bridge_secret_env_key("PC_BRIDGE_TOKEN"));
+        assert!(is_bridge_secret_env_key("pc_bridge_token"));
         assert!(is_bridge_secret_env_key("PC_BRIDGE_TOKEN_FILE"));
         assert!(is_bridge_secret_env_key("PC_BRIDGE_HA_TOKEN_FILE"));
         assert!(is_bridge_secret_env_key("PC_BRIDGE_NTFY_TOPIC_FILE"));
         assert!(is_bridge_secret_env_key("PC_BRIDGE_CUSTOM_SECRET"));
+        assert!(is_bridge_secret_env_key("pc_bridge_custom_secret"));
         assert!(is_bridge_secret_env_key("NTFY_TOPIC"));
+        assert!(is_bridge_secret_env_key("ntfy_topic"));
+        assert!(is_bridge_secret_env_key("PC_CLI_TOKEN"));
+        assert!(is_bridge_secret_env_key("pc_cli_token"));
         // Non-secret bridge config and user/DSH env vars must be preserved.
         assert!(!is_bridge_secret_env_key("PC_BRIDGE_ALLOWED_ROOTS"));
         assert!(!is_bridge_secret_env_key("PC_BRIDGE_BIND"));
@@ -1042,5 +1096,42 @@ mod tests {
         assert!(parse_max_concurrent_dsh_jobs(Some("0")).is_err());
         assert!(parse_max_concurrent_dsh_jobs(Some("33")).is_err());
         assert!(parse_max_concurrent_dsh_jobs(Some("abc")).is_err());
+    }
+
+    #[test]
+    fn test_redact_secrets_handles_quoted_values() {
+        let cfg = Config::test_default();
+        let raw = r#"err: token="super-secret-1" api_key='live-key-2' password="pw 3" ok=1"#;
+        let masked = redact_secrets(raw, &cfg);
+        assert!(!masked.contains("super-secret-1"), "masked={masked}");
+        assert!(!masked.contains("live-key-2"), "masked={masked}");
+        assert!(!masked.contains("pw 3"), "masked={masked}");
+        assert!(masked.contains(r#"token="[REDACTED]""#), "masked={masked}");
+        assert!(masked.contains("api_key='[REDACTED]'"), "masked={masked}");
+        assert!(masked.contains("ok=1"), "masked={masked}");
+    }
+
+    #[test]
+    fn test_sensitive_path_blocks_ed25519_netrc_and_pgpass() {
+        assert!(is_sensitive_path(Path::new("/home/tester/id_ed25519")));
+        assert!(is_sensitive_path(Path::new("/home/tester/.netrc")));
+        assert!(is_sensitive_path(Path::new("/home/tester/.pgpass")));
+        assert!(is_sensitive_path(Path::new("/home/tester/client.p12")));
+    }
+
+    #[test]
+    fn test_try_write_audit_log_rejects_symlink() {
+        let base = unique_temp_dir("pc-bridge-audit-symlink");
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("target.txt");
+        let link = base.join("audit.jsonl");
+        fs::write(&target, "keep").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let err = try_write_audit_log(&link, "pc.system_status", &[], true, 1).unwrap_err();
+        assert!(err.contains("symlink"), "err={err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

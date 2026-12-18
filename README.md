@@ -1,8 +1,7 @@
-# pc-bridge-mcp-template
+# pc-bridge-mcp
 
 Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
-（Rust, std + serde_json + Unix 限定 signal-hook, `#![forbid(unsafe_code)]`）の公開テンプレートです。
-コントリビュータ・AI エージェント向け規約は [AGENTS.md](AGENTS.md) を参照してください。
+（Rust, std + serde_json + Unix 限定 signal-hook, `#![forbid(unsafe_code)]`）。
 
 ## 構成
 
@@ -18,6 +17,7 @@ Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
 | `src/jobs_ui.rs` | 非同期ジョブ監視 Web UI / PWA アセット |
 | `src/dsh_jobs.rs` | 非同期 DSH ヘッドレスジョブ管理（開始・状態確認・キャンセル） |
 | `src/proc.rs` | 外部コマンド実行（タイムアウト・出力上限つき） |
+| `src/bin/dsh-task-queue.rs` | 読み取り専用 `gwscli tasks list_tasks` → ローカル `pc.dsh_run_start` ポーラー |
 
 ## 起動
 
@@ -37,6 +37,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - `PC_BRIDGE_ALLOW_ACTIONS`（書き込み・実行系ツールを有効にする場合のみ `true` / `1`）
 - `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS`（既定 `false`。`pc.dsh_run_start` の `permission_mode: "danger-full-access"` を明示許可する場合のみ `true` / `1`）
 - `PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS`（非同期 DSH ジョブの同時実行上限。既定 `10`、許容範囲 `1`〜`32`）
+- `PC_BRIDGE_NOTIFY_ON_JOB_FINISH`（既定 `true`。非同期 DSH ジョブ終了時のスマホ通知を無効化する場合は `false` / `0`）
 - `PC_BRIDGE_ADB_MODEL`（任意・優先する Android 端末モデル名。未指定時は最初に見つかった実機を選択）
 - `PC_BRIDGE_HA_URL`・`PC_BRIDGE_HA_TOKEN_FILE`・`PC_BRIDGE_NTFY_TOPIC_FILE`
 - `PC_BRIDGE_HUB_ROOT`（agent-hub のローカルパス。既定 `~/agent-hub`）
@@ -81,7 +82,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
   `hub.memory_search` / `hub.get_state` も Tier 2 相当のパス・行を返さない。
 - `pc.dsh_run_*`（`start` / `status` / `cancel`）は一体で `PC_BRIDGE_ALLOW_ACTIONS` 必須（`false` 時はいずれも Fail-Closed で拒否）とし、`cwd` / `add_dirs` は許可ルート内に制限する（`cwd` 省略時の既定 `/tmp` も `PC_BRIDGE_ALLOWED_ROOTS` 内に含まれる場合のみ許可）。同時実行数（既定10、`PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS` で1〜32）・出力容量（ストリームあたり256KiB）・タイムアウト（最大1800秒）を強制し、`danger-full-access` は既定拒否（Fail-Closed）で `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` / `1` の場合のみ許可する。
 - 監査ログ（`audit.jsonl`）の書き込み失敗は握り潰さず、`stderr` への `WARN:` 出力と失敗カウンタ（`pc.system_status` の `audit_log_failures`）で可視化する。
-- **子プロセス環境変数契約**: すべての本番サブプロセス起動は `security::scrubbed_command` を経由し、ブリッジ秘密変数（`PC_BRIDGE_TOKEN` / `PC_BRIDGE_TOKEN_FILE` / `PC_BRIDGE_HA_TOKEN_FILE` / `PC_BRIDGE_NTFY_TOPIC_FILE` / `NTFY_TOPIC` および `PC_BRIDGE_*_{TOKEN,SECRET,KEY,PASSWORD}`）のみを `env::vars_os()` ベースで除去する。非秘密設定（`PC_BRIDGE_ALLOWED_ROOTS` / `PC_BRIDGE_BIND` 等）および DSH/ユーザー環境変数（`DSH_*` / プロバイダ鍵 / `SSH_AUTH_SOCK` / `PATH` 等）は温存する。
+- **子プロセス環境変数契約**: すべての本番サブプロセス起動は `security::scrubbed_command` を経由し、ブリッジ秘密変数（`PC_BRIDGE_TOKEN` / `PC_BRIDGE_TOKEN_FILE` / `PC_BRIDGE_HA_TOKEN_FILE` / `PC_BRIDGE_NTFY_TOPIC_FILE` / `NTFY_TOPIC` / `PC_CLI_TOKEN` および `PC_BRIDGE_*_{TOKEN,SECRET,KEY,PASSWORD}`、大文字小文字不問）のみを `env::vars_os()` ベースで除去する。非秘密設定（`PC_BRIDGE_ALLOWED_ROOTS` / `PC_BRIDGE_BIND` 等）および DSH/ユーザー環境変数（`DSH_*` / プロバイダ鍵 / `SSH_AUTH_SOCK` / `PATH` 等）は温存する。
 - **応答マスク境界**: ツール成功出力（`mcp.rs` の `Ok` 境界および `dsh_run_status` の `stdout` / `stderr`）は既知秘密のみを置換し、コード差分や設定例を破壊しない。`PC_BRIDGE_TOKEN` は起動時に 8 文字以上を強制（Fail-Closed）し常にマスクする。`NTFY_TOPIC` は URL 形式（`https://ntfy.sh/<topic>`）を長さ問わず常にマスクするが、裸文字列置換は一般語句の誤破壊を避けるため 8 文字以上のみ適用する（8 文字未満では裸文字列置換をスキップし起動時 `WARN:` を出すため、運用上は 8 文字以上のランダムなトピック名を使用する）。エラー応答には汎用パターン（`Bearer ` / `api_key=` / `token=` 等）も含む `redact_secrets` を適用する。
 - Unix では `pc.dsh_run_*` のジョブを独立プロセスグループ（`pgid == pid`）で起動し、キャンセル・タイムアウト・シャットダウン時にグループ単位で `TERM` → `KILL` を送出する。ただし `setsid` 等で別セッション/別プロセスグループへ明示的に離脱した子孫プロセスは PGID シグナルによる封じ込め対象外であり、サービス停止時は systemd の cgroup 回収（`KillMode=control-group`）に依存する。
 
@@ -89,12 +90,12 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 
 - systemd user unit 雛形: `deploy/pc-bridge-mcp.service.example`（環境変数ファイルは `.env.example` を `~/.config/pc-bridge-mcp/env` にコピーして `chmod 600`）
 - `GET /healthz`: プロセス生存確認（`200 {"ok":true}`）
-- `GET /readyz`: シャットダウン状態・`PC_BRIDGE_ALLOWED_ROOTS` 全ディレクトリ到達性・`version`・`git_sha`・`audit_log_failures` を返却（正常時 `200 {"ready":true,"version":"...","git_sha":"...","audit_log_failures":0}`、不可/終了中 `503 {"ready":false,"version":"...","git_sha":"...","reason":"...","audit_log_failures":...}`）
+- `GET /readyz`: シャットダウン状態・`PC_BRIDGE_ALLOWED_ROOTS` 全ディレクトリ到達性・`version`・`git_sha`・`audit_log_failures`・`running_jobs`・`active_connections`・`uptime_secs` を返却（正常時 `200 {"ready":true,...}`、不可/終了中 `503 {"ready":false,"reason":"...",...}`）
 - 起動時に非秘密の設定サマリ 1 行（バージョン・`git_sha`・bind・許可ルート数・各種フラグ）を `stderr` へ出力する。
 
 ### デプロイ（systemd user service・失敗時自動ロールバック付き）
 
-Linux では稼働中バイナリへの直接上書きで `ETXTBSY`（`Text file busy`）となるため、別ディレクトリでビルドし、実行中の非同期 DSH ジョブが無いこと（`pc.dsh_run_status` で `running_count == 0`）を確認したうえで `stop` → `install` → `start` する。`stop` 後に差し替え・起動・`/readyz`（`git_sha` 照合含む）が失敗した場合は `trap` で自動的に旧バイナリ復旧または再起動を試み、非 0 で終了する。
+Linux では稼働中バイナリへの直接上書きで `ETXTBSY`（`Text file busy`）となるため、別ディレクトリでビルドし、実行中の非同期 DSH ジョブが無いこと（`/readyz` の `running_jobs == 0` または `pc.dsh_run_status` の `running_count == 0`）を確認したうえで `stop` → `install` → `start` する。`stop` 後に差し替え・起動・`/readyz`（`git_sha` 照合含む）が失敗した場合は `trap` で自動的に旧バイナリ復旧または再起動を試み、非 0 で終了する。
 
 ```bash
 set -euo pipefail
@@ -165,7 +166,7 @@ systemctl --user start pc-bridge-mcp.service
 # 3. 起動待ちリトライ・git_sha 照合・稼働確認
 wait_ready "$EXPECTED_SHA"
 systemctl --user is-active pc-bridge-mcp.service
-curl -fsS --connect-timeout 2 --max-time 5 "http://${BRIDGE_BIND}/healthz"
+curl -fsS --connect-timeout 2 --max-time 5 "http://${PC_BRIDGE_BIND:-127.0.0.1:8088}/healthz"
 trap - ERR INT TERM HUP
 ```
 
@@ -180,6 +181,26 @@ systemctl --user start pc-bridge-mcp.service
 systemctl --user is-active pc-bridge-mcp.service
 curl -fsS --connect-timeout 2 --max-time 5 "http://${PC_BRIDGE_BIND:-127.0.0.1:8088}/readyz"
 ```
+
+### dsh-task-queue（Google Tasks ポーラー）
+
+専用の Google Tasks リスト上の `[DSH-QUEUE]` タスクを読み取り専用 `gwscli tasks list_tasks` でポーリングし、ローカル `pc-bridge-mcp` の `pc.dsh_run_start` へ自動投入する補助バイナリです（`gwscli` の書き込み操作を行わないため無人タイマーで HITL 確認に詰まりません）。
+
+- **前提**: `pc-bridge-mcp` 側で `PC_BRIDGE_ALLOW_ACTIONS=true` が有効であり、`gwscli` が読み取り専用認証済みであること。
+- **必須設定（Fail-Closed）**: `~/.config/pc-bridge-mcp/env` に専用リスト ID `DSH_TASK_QUEUE_TASK_LIST_ID=<list-id>` を設定する（未設定時はエラー終了）。共有・割り当て済みタスク（`assignmentInfo` 付き）は自動でスキップする。
+- **導入**:
+
+```bash
+CARGO_TARGET_DIR=/tmp/pc-bridge-mcp-build cargo build --release --locked --bin dsh-task-queue
+install -Dm 755 /tmp/pc-bridge-mcp-build/release/dsh-task-queue target/release/dsh-task-queue
+cp deploy/dsh-task-queue.service.example ~/.config/systemd/user/dsh-task-queue.service
+cp deploy/dsh-task-queue.timer.example ~/.config/systemd/user/dsh-task-queue.timer
+systemctl --user daemon-reload
+systemctl --user enable --now dsh-task-queue.timer
+```
+
+- **停止・ロールバック**: `systemctl --user disable --now dsh-task-queue.timer`
+- **状態保持とリカバリ**: 処理済み ID は `~/.local/state/dsh-task-queue/seen.json`（`0600`、上限 500 件・`job_id` と `dispatched_at` のみ保存）に記録される。自動削除（prune）の対象は Google Tasks 側で完了・削除された ID のみとし、未完了タスクが 500 件を超える場合は誤再実行を防ぐため Fail-Closed でエラー停止する（Google Tasks 上で処理済みタスクを完了・削除すれば再開できる）。破損や再投入が必要な場合はタイマー停止後に該当エントリまたは同ファイルを削除して再開する。
 
 ## 開発
 

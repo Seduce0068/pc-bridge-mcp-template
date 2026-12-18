@@ -122,6 +122,8 @@ struct JobRecord {
     permission_mode: String,
     timeout_secs: u64,
     lease_resource_key: Option<String>,
+    add_dirs: Vec<PathBuf>,
+    prompt_summary: String,
     started_at: Instant,
     started_at_unix_secs: u64,
     state: Arc<Mutex<JobState>>,
@@ -149,7 +151,7 @@ fn is_write_permission_mode(mode: &str) -> bool {
 struct JobRegistry {
     jobs: VecDeque<Arc<JobRecord>>,
     reserved_slots: usize,
-    reserved_write_cwds: Vec<PathBuf>,
+    reserved_write_paths: Vec<PathBuf>,
     shutting_down: bool,
 }
 
@@ -158,12 +160,12 @@ impl JobRegistry {
         Self {
             jobs: VecDeque::new(),
             reserved_slots: 0,
-            reserved_write_cwds: Vec::new(),
+            reserved_write_paths: Vec::new(),
             shutting_down: false,
         }
     }
 
-    fn find_conflicting_write_job(&self, cwd: &Path) -> Option<String> {
+    fn find_conflicting_write_job(&self, write_paths: &[PathBuf]) -> Option<String> {
         for job in &self.jobs {
             if !is_write_permission_mode(&job.permission_mode) {
                 continue;
@@ -173,23 +175,30 @@ impl JobRegistry {
                 .lock()
                 .map(|s| !s.status.is_terminal())
                 .unwrap_or(false);
-            if running && paths_overlap(&job.cwd, cwd) {
+            if running
+                && write_paths.iter().any(|candidate| {
+                    paths_overlap(&job.cwd, candidate)
+                        || job.add_dirs.iter().any(|dir| paths_overlap(dir, candidate))
+                })
+            {
                 return Some(job.id.clone());
             }
         }
-        if self
-            .reserved_write_cwds
-            .iter()
-            .any(|p| paths_overlap(p, cwd))
-        {
+        if self.reserved_write_paths.iter().any(|reserved| {
+            write_paths
+                .iter()
+                .any(|candidate| paths_overlap(reserved, candidate))
+        }) {
             return Some("in-flight-spawn".to_string());
         }
         None
     }
 
-    fn remove_reserved_write_cwd(&mut self, cwd: &Path) {
-        if let Some(idx) = self.reserved_write_cwds.iter().position(|p| p == cwd) {
-            self.reserved_write_cwds.swap_remove(idx);
+    fn remove_reserved_write_paths(&mut self, paths: &[PathBuf]) {
+        for path in paths {
+            if let Some(idx) = self.reserved_write_paths.iter().position(|p| p == path) {
+                self.reserved_write_paths.swap_remove(idx);
+            }
         }
     }
 
@@ -260,7 +269,7 @@ fn require_actions_enabled(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_dsh_cwd(args: &Value, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+pub(crate) fn resolve_dsh_cwd(args: &Value, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
     match args.get("cwd").and_then(|v| v.as_str()) {
         Some(raw) if !raw.trim().is_empty() => {
             let resolved = resolve_allowed_path(raw, allowed_roots)?;
@@ -519,15 +528,16 @@ fn terminate_child_group(child: &mut Child) {
 struct SlotReservation<'a> {
     registry: &'a Mutex<JobRegistry>,
     active: bool,
-    write_cwd: Option<PathBuf>,
+    write_paths: Vec<PathBuf>,
 }
 
 impl SlotReservation<'_> {
     fn release(&mut self, reg: &mut JobRegistry) {
         if self.active {
             reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
-            if let Some(cwd) = self.write_cwd.take() {
-                reg.remove_reserved_write_cwd(&cwd);
+            if !self.write_paths.is_empty() {
+                let paths = std::mem::take(&mut self.write_paths);
+                reg.remove_reserved_write_paths(&paths);
             }
             self.active = false;
         }
@@ -542,15 +552,17 @@ impl Drop for SlotReservation<'_> {
         match self.registry.lock() {
             Ok(mut reg) => {
                 reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
-                if let Some(cwd) = self.write_cwd.take() {
-                    reg.remove_reserved_write_cwd(&cwd);
+                if !self.write_paths.is_empty() {
+                    let paths = std::mem::take(&mut self.write_paths);
+                    reg.remove_reserved_write_paths(&paths);
                 }
             }
             Err(poisoned) => {
                 let mut reg = poisoned.into_inner();
                 reg.reserved_slots = reg.reserved_slots.saturating_sub(1);
-                if let Some(cwd) = self.write_cwd.take() {
-                    reg.remove_reserved_write_cwd(&cwd);
+                if !self.write_paths.is_empty() {
+                    let paths = std::mem::take(&mut self.write_paths);
+                    reg.remove_reserved_write_paths(&paths);
                 }
             }
         }
@@ -560,7 +572,7 @@ impl Drop for SlotReservation<'_> {
 fn reserve_slot<'a>(
     registry: &'a Mutex<JobRegistry>,
     max_concurrent_jobs: usize,
-    write_cwd: Option<&Path>,
+    write_paths: &[PathBuf],
 ) -> Result<SlotReservation<'a>, String> {
     let mut reg = registry
         .lock()
@@ -574,22 +586,21 @@ fn reserve_slot<'a>(
             "too many concurrent dsh jobs (max {limit}); wait or cancel an active job"
         ));
     }
-    if let Some(cwd) = write_cwd
-        && let Some(conflict_id) = reg.find_conflicting_write_job(cwd)
+    if !write_paths.is_empty()
+        && let Some(conflict_id) = reg.find_conflicting_write_job(write_paths)
     {
         return Err(format!(
             "workspace write conflict: active dsh job '{conflict_id}' is already running on an overlapping directory; wait, cancel it, or use a dedicated git worktree"
         ));
     }
     reg.reserved_slots += 1;
-    let tracked_cwd = write_cwd.map(Path::to_path_buf);
-    if let Some(ref cwd) = tracked_cwd {
-        reg.reserved_write_cwds.push(cwd.clone());
-    }
+    let tracked_paths = write_paths.to_vec();
+    reg.reserved_write_paths
+        .extend(tracked_paths.iter().cloned());
     Ok(SlotReservation {
         registry,
         active: true,
-        write_cwd: tracked_cwd,
+        write_paths: tracked_paths,
     })
 }
 
@@ -706,6 +717,34 @@ pub(crate) fn is_shutting_down() -> bool {
         .unwrap_or(true)
 }
 
+pub(crate) fn running_jobs_count() -> usize {
+    global_registry()
+        .lock()
+        .map(|reg| reg.running_count())
+        .unwrap_or(0)
+}
+
+fn prompt_summary_from_stdin(data: &[u8]) -> String {
+    String::from_utf8_lossy(data)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().chars().take(120).collect())
+        .unwrap_or_default()
+}
+
+fn add_dirs_from_args(args: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--add-dir"
+            && let Some(dir) = iter.next()
+        {
+            out.push(PathBuf::from(dir));
+        }
+    }
+    out
+}
+
 fn spawn_job_in_registry(
     registry: &Mutex<JobRegistry>,
     spec: SpawnSpec,
@@ -714,36 +753,45 @@ fn spawn_job_in_registry(
     // Phase 1 (short lock): reserve a slot, then release the registry lock
     // before spawning so a slow spawn/stdin write cannot block other jobs.
     // The reservation guard frees the slot on any early return (RAII).
-    let write_cwd = if is_write_permission_mode(&spec.permission_mode) {
-        Some(spec.cwd.as_path())
-    } else {
-        None
-    };
-    let mut reservation = reserve_slot(registry, max_concurrent_jobs, write_cwd)?;
+    let record_add_dirs = add_dirs_from_args(&spec.args);
+    let mut write_paths = Vec::new();
+    if is_write_permission_mode(&spec.permission_mode) {
+        write_paths.push(spec.cwd.clone());
+        for dir in &record_add_dirs {
+            if !write_paths.iter().any(|existing| existing == dir) {
+                write_paths.push(dir.clone());
+            }
+        }
+    }
+    let mut reservation = reserve_slot(registry, max_concurrent_jobs, &write_paths)?;
     let job_id = next_job_id();
-    let mut auto_lease: Option<AutoLeaseGuard> = None;
+    let mut auto_leases: Vec<AutoLeaseGuard> = Vec::new();
     let mut lease_resource_key: Option<String> = None;
-    if write_cwd.is_some()
+    if !write_paths.is_empty()
         && let Some(ref cfg) = spec.lease_config
     {
-        let key = crate::claims::workspace_resource_key(&spec.cwd);
         let holder = format!("dsh:{job_id}");
         let reference = format!("dsh_run_start ({})", spec.permission_mode);
-        let acquired = crate::claims::acquire_auto_lease(
-            cfg,
-            &key,
-            &holder,
-            spec.timeout_secs.saturating_add(60),
-            &reference,
-        )?;
-        if acquired {
-            lease_resource_key = Some(key.clone());
-            auto_lease = Some(AutoLeaseGuard {
-                config: cfg.clone(),
-                resource_key: key,
-                holder,
-                active: true,
-            });
+        let ttl = spec.timeout_secs.saturating_add(60);
+        let mut seen_keys = Vec::new();
+        for dir in &write_paths {
+            let key = crate::claims::workspace_resource_key(dir);
+            if seen_keys.iter().any(|existing| existing == &key) {
+                continue;
+            }
+            seen_keys.push(key.clone());
+            let acquired = crate::claims::acquire_auto_lease(cfg, &key, &holder, ttl, &reference)?;
+            if acquired {
+                if lease_resource_key.is_none() {
+                    lease_resource_key = Some(key.clone());
+                }
+                auto_leases.push(AutoLeaseGuard {
+                    config: cfg.clone(),
+                    resource_key: key,
+                    holder: holder.clone(),
+                    active: true,
+                });
+            }
         }
     }
 
@@ -800,12 +848,15 @@ fn spawn_job_in_registry(
     let stderr = Arc::new(Mutex::new(StreamBuf::new()));
     let cancel_requested = Arc::new(AtomicBool::new(false));
 
+    let record_prompt_summary = prompt_summary_from_stdin(&spec.stdin_data);
     let record = Arc::new(JobRecord {
         id: job_id.clone(),
         cwd: spec.cwd,
         permission_mode: spec.permission_mode,
         timeout_secs: spec.timeout_secs,
         lease_resource_key,
+        add_dirs: record_add_dirs,
+        prompt_summary: record_prompt_summary,
         started_at,
         started_at_unix_secs,
         state: Arc::clone(&state),
@@ -875,6 +926,16 @@ fn spawn_job_in_registry(
             }
         };
 
+        // Release workspace auto-leases immediately after the child process group
+        // has been reaped and BEFORE transitioning the job to a terminal state.
+        // This establishes a strict happens-before guarantee: once any caller
+        // observes a terminal status (or shutdown finishes), all workspace leases
+        // are already released, and a grandchild holding a pipe cannot keep a
+        // lease pinned.
+        for mut lease in auto_leases {
+            lease.release();
+        }
+
         // On normal exit, drain pipes before marking terminal so callers see full output.
         // On cancel/timeout, mark terminal immediately so grandchild-held pipes cannot stall status.
         let update_state = || {
@@ -899,10 +960,6 @@ fn spawn_job_in_registry(
             update_state();
             let _ = t_out.join();
             let _ = t_err.join();
-        }
-
-        if let Some(mut lease) = auto_lease {
-            lease.release();
         }
 
         if let Some(cfg) = notify_config {
@@ -1056,6 +1113,12 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Res
         "stderr_truncated": stderr_truncated,
         "tail_bytes_applied": tail_bytes,
         "lease_resource_key": job.lease_resource_key,
+        "add_dirs": job
+            .add_dirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>(),
+        "prompt_summary": redact_secrets(&job.prompt_summary, config),
     }))
 }
 
@@ -1087,9 +1150,11 @@ fn dsh_run_status_in_registry(
     let occupied_slots = reg.occupied_slots();
     let retained_count = reg.jobs.len();
     let shutting_down = reg.shutting_down;
+    let job_refs: Vec<Arc<JobRecord>> = reg.jobs.iter().rev().cloned().collect();
+    drop(reg);
 
-    let mut items = Vec::new();
-    for job in reg.jobs.iter().rev() {
+    let mut items = Vec::with_capacity(job_refs.len());
+    for job in &job_refs {
         if let Ok(st) = job.state.lock() {
             let (stdout_bytes, stdout_truncated, stdout_total, stdout_dropped) = job
                 .stdout
@@ -1122,6 +1187,12 @@ fn dsh_run_status_in_registry(
                 "stdout_truncated": stdout_truncated,
                 "stderr_truncated": stderr_truncated,
                 "lease_resource_key": job.lease_resource_key,
+                "add_dirs": job
+                    .add_dirs
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>(),
+                "prompt_summary": redact_secrets(&job.prompt_summary, config),
             }));
         }
     }
@@ -1137,21 +1208,28 @@ fn dsh_run_status_in_registry(
 }
 
 pub(crate) fn jobs_snapshot_json(config: &Config, tail_bytes: usize) -> String {
-    let Ok(reg) = global_registry().lock() else {
-        return json!({ "jobs": [], "running_count": 0, "reserved_slots": 0 }).to_string();
+    let (running_count, reserved_slots, occupied_slots, shutting_down, job_refs) = {
+        let Ok(reg) = global_registry().lock() else {
+            return json!({ "jobs": [], "running_count": 0, "reserved_slots": 0 }).to_string();
+        };
+        (
+            reg.running_count(),
+            reg.reserved_slots,
+            reg.occupied_slots(),
+            reg.shutting_down,
+            reg.jobs.iter().rev().cloned().collect::<Vec<_>>(),
+        )
     };
-    let jobs: Vec<Value> = reg
-        .jobs
+    let jobs: Vec<Value> = job_refs
         .iter()
-        .rev()
         .filter_map(|job| format_job_status(job, tail_bytes, config).ok())
         .collect();
     json!({
-        "running_count": reg.running_count(),
-        "reserved_slots": reg.reserved_slots,
-        "occupied_slots": reg.occupied_slots(),
+        "running_count": running_count,
+        "reserved_slots": reserved_slots,
+        "occupied_slots": occupied_slots,
         "retained_count": jobs.len(),
-        "shutting_down": reg.shutting_down,
+        "shutting_down": shutting_down,
         "jobs": jobs,
     })
     .to_string()
@@ -1393,6 +1471,8 @@ mod tests {
             permission_mode: "read-only".to_string(),
             timeout_secs: 30,
             lease_resource_key: Some("cwd:pc-bridge-mcp".to_string()),
+            add_dirs: vec![PathBuf::from("/tmp")],
+            prompt_summary: "hello prompt".to_string(),
             started_at: Instant::now(),
             started_at_unix_secs: 0,
             state: Arc::new(Mutex::new(JobState {
@@ -1416,6 +1496,35 @@ mod tests {
         assert_eq!(status["stderr_total_bytes"], 0);
         assert_eq!(status["tail_bytes_applied"], 1024);
         assert_eq!(status["lease_resource_key"], "cwd:pc-bridge-mcp");
+        assert_eq!(status["add_dirs"][0], "/tmp");
+        assert_eq!(status["prompt_summary"], "hello prompt");
+    }
+
+    #[test]
+    fn test_prompt_summary_and_add_dirs_derivation() {
+        assert_eq!(
+            prompt_summary_from_stdin(b"\n\n  hello world  \nsecond"),
+            "hello world"
+        );
+        assert_eq!(prompt_summary_from_stdin(b""), "");
+        assert_eq!(
+            prompt_summary_from_stdin(&vec![b'x'; 300]).chars().count(),
+            120
+        );
+        let args = vec![
+            "--profile".to_string(),
+            "headless".into(),
+            "--add-dir".into(),
+            "/tmp/a".into(),
+            "--add-dir".into(),
+            "/tmp/b".into(),
+            "-".into(),
+        ];
+        assert_eq!(
+            add_dirs_from_args(&args),
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
+        assert!(add_dirs_from_args(&[]).is_empty());
     }
 
     #[test]
@@ -1859,7 +1968,7 @@ mod tests {
 
         let reg_spawn = Arc::clone(&registry);
         let spawn_thread = thread::spawn(move || {
-            let mut reservation = reserve_slot(&reg_spawn, 2, None).unwrap();
+            let mut reservation = reserve_slot(&reg_spawn, 2, &[]).unwrap();
             let mut cmd = std::process::Command::new("/bin/sh");
             cmd.args(["-c", "exec sleep 30"])
                 .current_dir("/tmp")
@@ -1878,6 +1987,8 @@ mod tests {
                 permission_mode: "read-only".to_string(),
                 timeout_secs: 30,
                 lease_resource_key: None,
+                add_dirs: Vec::new(),
+                prompt_summary: String::new(),
                 started_at: Instant::now(),
                 started_at_unix_secs: 0,
                 state: Arc::new(Mutex::new(JobState {
@@ -2292,20 +2403,14 @@ mod tests {
 
         rec.cancel_requested.store(true, Ordering::Relaxed);
         wait_until_terminal(&reg, &rec.id);
-        // Watcher thread releases the lease right after update_state().
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let after_raw = crate::claims::claim_list(&cfg, &json!({})).unwrap();
-            let after: Value = serde_json::from_str(&after_raw).unwrap();
-            if after["active_count"] == 0 {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "auto-lease was not released on finish"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        // Auto-leases are released BEFORE update_state(), so the lease must
+        // already be gone with zero polling as soon as terminal status is observed.
+        let after_raw = crate::claims::claim_list(&cfg, &json!({})).unwrap();
+        let after: Value = serde_json::from_str(&after_raw).unwrap();
+        assert_eq!(
+            after["active_count"], 0,
+            "auto-lease must already be released when terminal status is observed"
+        );
 
         let _ = std::fs::remove_dir_all(work.parent().unwrap());
     }
@@ -2405,6 +2510,113 @@ mod tests {
         assert_eq!(
             list["active_count"], 0,
             "auto-lease must be released on spawn failure"
+        );
+
+        let _ = std::fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn write_job_detects_conflict_and_acquires_lease_for_add_dirs() {
+        let (cfg, work) = temp_hub_config();
+        let extra = work.parent().unwrap().join("extra-repo");
+        let other = work.parent().unwrap().join("other-repo");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let reg = Mutex::new(JobRegistry::new());
+        let expected_work_key = crate::claims::workspace_resource_key(&work);
+        let expected_extra_key = crate::claims::workspace_resource_key(&extra);
+        assert_ne!(expected_work_key, expected_extra_key);
+
+        let rec = spawn_job_in_registry(
+            &reg,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "exec sleep 10".to_string(),
+                    "--".to_string(),
+                    "--add-dir".to_string(),
+                    extra.display().to_string(),
+                ],
+                cwd: work.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: Some(cfg.clone()),
+            },
+            3,
+        )
+        .expect("write job with add_dirs should start");
+
+        // Both cwd and add_dir should have active auto-leases.
+        let list_raw = crate::claims::claim_list(&cfg, &json!({})).unwrap();
+        let list: Value = serde_json::from_str(&list_raw).unwrap();
+        assert_eq!(list["active_count"], 2);
+        let keys: Vec<&str> = list["active"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["resource_key"].as_str())
+            .collect();
+        assert!(keys.contains(&expected_work_key.as_str()));
+        assert!(keys.contains(&expected_extra_key.as_str()));
+
+        // Another write job targeting `extra` as its cwd must conflict.
+        let err1 = spawn_job_in_registry(
+            &reg,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo blocked".to_string()],
+                cwd: extra.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: None,
+            },
+            3,
+        )
+        .err()
+        .expect("write job whose cwd overlaps active job add_dir must fail");
+        assert!(err1.contains("workspace write conflict"), "got {err1}");
+
+        // Another write job targeting `other` with `--add-dir <work>` must conflict.
+        let err2 = spawn_job_in_registry(
+            &reg,
+            SpawnSpec {
+                program: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    "echo blocked".to_string(),
+                    "--".to_string(),
+                    "--add-dir".to_string(),
+                    work.display().to_string(),
+                ],
+                cwd: other.clone(),
+                stdin_data: Vec::new(),
+                permission_mode: "workspace-write".to_string(),
+                timeout_secs: 10,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: None,
+            },
+            3,
+        )
+        .err()
+        .expect("write job whose add_dir overlaps active job cwd must fail");
+        assert!(err2.contains("workspace write conflict"), "got {err2}");
+
+        rec.cancel_requested.store(true, Ordering::Relaxed);
+        wait_until_terminal(&reg, &rec.id);
+        let after_raw = crate::claims::claim_list(&cfg, &json!({})).unwrap();
+        let after: Value = serde_json::from_str(&after_raw).unwrap();
+        assert_eq!(
+            after["active_count"], 0,
+            "auto-leases for cwd and add_dir must already be released on terminal status"
         );
 
         let _ = std::fs::remove_dir_all(work.parent().unwrap());

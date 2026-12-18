@@ -1,0 +1,16 @@
+[Unit]
+Description=Poll Google Tasks [DSH-QUEUE] via read-only gwscli and dispatch to local pc-bridge-mcp
+After=pc-bridge-mcp.service
+Wants=pc-bridge-mcp.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+EnvironmentFile=-%h/.config/pc-bridge-mcp/env
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+# Required (fail-closed): set DSH_TASK_QUEUE_TASK_LIST_ID to a dedicated Google Tasks list ID in env.
+# Optional: set DSH_TASK_QUEUE_ALLOW_WRITE=true in env if workspace-write jobs are needed.
+ExecStart=%h/pc-bridge-mcp/target/release/dsh-task-queue
+NoNewPrivileges=true
+PrivateTmp=true
+Nice=10

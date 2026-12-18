@@ -65,12 +65,6 @@ pub fn run_command_with_timeout(
         .spawn()
         .map_err(|e| format!("failed to spawn {prog}: {e}"))?;
 
-    if let Some(data) = stdin_data
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        let _ = stdin.write_all(data);
-    }
-
     let stdout_pipe = child
         .stdout
         .take()
@@ -83,6 +77,17 @@ pub fn run_command_with_timeout(
     let t_out = thread::spawn(move || read_capped(stdout_pipe, max_bytes));
     let t_err = thread::spawn(move || read_capped(stderr_pipe, max_bytes));
 
+    let t_in = if let Some(data) = stdin_data
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let owned = data.to_vec();
+        Some(thread::spawn(move || {
+            let _ = stdin.write_all(&owned);
+        }))
+    } else {
+        None
+    };
+
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -91,6 +96,9 @@ pub fn run_command_with_timeout(
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(handle) = t_in {
+                        let _ = handle.join();
+                    }
                     let _ = t_out.join();
                     let _ = t_err.join();
                     let label = if timeout.as_secs() > 0 {
@@ -105,6 +113,9 @@ pub fn run_command_with_timeout(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(handle) = t_in {
+                    let _ = handle.join();
+                }
                 let _ = t_out.join();
                 let _ = t_err.join();
                 return Err(format!("wait failed for {prog}: {e}"));
@@ -112,6 +123,9 @@ pub fn run_command_with_timeout(
         }
     };
 
+    if let Some(handle) = t_in {
+        let _ = handle.join();
+    }
     let (stdout, stdout_truncated) = t_out.join().unwrap_or_else(|_| (String::new(), false));
     let (stderr, _) = t_err.join().unwrap_or_else(|_| (String::new(), false));
 
@@ -191,5 +205,33 @@ mod tests {
         .unwrap();
         assert_eq!(out.status_code, 42);
         assert_eq!(out.stderr.trim(), "fail");
+    }
+
+    #[test]
+    fn test_run_command_with_timeout_large_stdin_no_deadlock_and_respects_timeout() {
+        let payload = vec![b'x'; 256 * 1024];
+        let out = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "cat"],
+            None,
+            Some(&payload),
+            Duration::from_secs(5),
+            payload.len(),
+        )
+        .unwrap();
+        assert_eq!(out.status_code, 0);
+        assert_eq!(out.stdout.len(), payload.len());
+        assert!(!out.stdout_truncated);
+
+        let err = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "exec sleep 5"],
+            None,
+            Some(&payload),
+            Duration::from_millis(100),
+            1024,
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "err={err}");
     }
 }

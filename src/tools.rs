@@ -7,11 +7,12 @@ use crate::security::{
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::path::Path;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_HA_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+const HA_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
     let mut tools = vec![
@@ -87,7 +88,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "Read-only prompt for DSH (max 4000 chars)" },
-                    "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp)" }
+                    "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp only when /tmp is inside PC_BRIDGE_ALLOWED_ROOTS; otherwise required)" }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -470,11 +471,17 @@ fn pc_system_status() -> Result<String, String> {
 
     let result = json!({
         "hostname": hostname,
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": env!("PC_BRIDGE_GIT_SHA"),
         "uptime_hours": (uptime_secs / 3600.0 * 10.0).round() / 10.0,
+        "bridge_uptime_secs": crate::http::server_uptime_secs(),
         "loadavg": loadavg,
         "memory": mem_lines,
         "disk": df_out.lines().collect::<Vec<_>>(),
         "services": svc_lines,
+        "running_dsh_jobs": crate::dsh_jobs::running_jobs_count(),
+        "active_connections": crate::http::active_connection_count(),
+        "auth_failures": crate::http::auth_failure_count(),
         "audit_log_failures": crate::security::audit_log_failure_count(),
     });
     serde_json::to_string_pretty(&result).map_err(|e| e.to_string())
@@ -616,7 +623,15 @@ fn pc_git_status(args: &Value, config: &Config) -> Result<String, String> {
 
     let st = run_command_with_timeout(
         "git",
-        &["-C", &repo_s, "status", "--short", "--branch"],
+        &[
+            "-C",
+            &repo_s,
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--short",
+            "--branch",
+        ],
         None,
         None,
         Duration::from_secs(10),
@@ -632,7 +647,16 @@ fn pc_git_status(args: &Value, config: &Config) -> Result<String, String> {
 
     let log = run_command_with_timeout(
         "git",
-        &["-C", &repo_s, "log", "-n", "5", "--oneline"],
+        &[
+            "-C",
+            &repo_s,
+            "-c",
+            "core.fsmonitor=false",
+            "log",
+            "-n",
+            "5",
+            "--oneline",
+        ],
         None,
         None,
         Duration::from_secs(10),
@@ -655,8 +679,25 @@ fn pc_git_diff(args: &Value, config: &Config) -> Result<String, String> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let mut stat_args = vec!["-C", &repo_s, "diff", "--stat"];
-    let mut diff_args = vec!["-C", &repo_s, "diff"];
+    let mut stat_args = vec![
+        "-C",
+        &repo_s,
+        "-c",
+        "core.fsmonitor=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--stat",
+    ];
+    let mut diff_args = vec![
+        "-C",
+        &repo_s,
+        "-c",
+        "core.fsmonitor=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+    ];
     if staged {
         stat_args.push("--cached");
         diff_args.push("--cached");
@@ -695,16 +736,25 @@ fn pc_git_diff(args: &Value, config: &Config) -> Result<String, String> {
     Ok(out)
 }
 
+fn dsh_ask_args() -> &'static [&'static str] {
+    &[
+        "--profile",
+        "headless",
+        "--permission-mode",
+        "read-only",
+        "--approval-policy",
+        "never",
+        "-",
+    ]
+}
+
 fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String> {
     let prompt = req_str(args, "prompt")?.trim();
     if prompt.is_empty() || prompt.chars().count() > 4000 {
         return Err("prompt must be 1..=4000 characters".to_string());
     }
 
-    let cwd_buf = match args.get("cwd").and_then(|v| v.as_str()) {
-        Some(raw) if !raw.trim().is_empty() => resolve_allowed_path(raw, &config.allowed_roots)?,
-        _ => Path::new("/tmp").to_path_buf(),
-    };
+    let cwd_buf = crate::dsh_jobs::resolve_dsh_cwd(args, &config.allowed_roots)?;
 
     eprintln!(
         "INFO: pc-bridge-mcp pc.dsh_ask start (prompt_chars={}, cwd={})",
@@ -714,27 +764,20 @@ fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String> {
     let started = Instant::now();
     let out = match run_command_with_timeout(
         "dsh",
-        &[
-            "--profile",
-            "headless",
-            "--permission-mode",
-            "read-only",
-            "--approval-policy",
-            "never",
-            prompt,
-        ],
+        dsh_ask_args(),
         Some(&cwd_buf),
-        None,
+        Some(prompt.as_bytes()),
         Duration::from_secs(90),
         MAX_OUTPUT_BYTES,
     ) {
         Ok(out) => out,
         Err(err) => {
+            let safe_err = redact_secrets(&err, config);
             eprintln!(
                 "INFO: pc-bridge-mcp pc.dsh_ask failed (elapsed={:?}, cwd={}): {}",
                 started.elapsed(),
                 cwd_buf.display(),
-                err
+                safe_err
             );
             return Err(err);
         }
@@ -880,20 +923,54 @@ fn parse_ha_host_port(url: &str) -> Result<(String, u16), String> {
     }
 }
 
+fn validate_ha_token(raw: &str) -> Result<String, String> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err("HA token file is empty".to_string());
+    }
+    if token.chars().any(|c| c.is_control()) {
+        return Err("HA token contains disallowed control characters".to_string());
+    }
+    Ok(token.to_string())
+}
+
 fn ha_http_request(
     config: &Config,
     method: &str,
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    let token = fs::read_to_string(&config.ha_token_file)
-        .map_err(|e| format!("failed to read HA token file: {e}"))?
-        .trim()
-        .to_string();
+    let raw_token = fs::read_to_string(&config.ha_token_file)
+        .map_err(|e| format!("failed to read HA token file: {e}"))?;
+    let token = validate_ha_token(&raw_token)?;
     let (host, port) = parse_ha_host_port(&config.ha_url)?;
     let addr = format!("{host}:{port}");
-    let mut stream =
-        TcpStream::connect(&addr).map_err(|e| format!("failed to connect HA ({addr}): {e}"))?;
+    let sock_addrs: Vec<_> = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve HA ({addr}): {e}"))?
+        .collect();
+    if sock_addrs.is_empty() {
+        return Err(format!("failed to resolve HA ({addr}): no addresses"));
+    }
+    let mut last_err = None;
+    let mut stream_opt = None;
+    for sock_addr in sock_addrs {
+        match TcpStream::connect_timeout(&sock_addr, HA_CONNECT_TIMEOUT) {
+            Ok(s) => {
+                stream_opt = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let mut stream = stream_opt.ok_or_else(|| {
+        format!(
+            "failed to connect HA ({addr}): {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no reachable address".to_string())
+        )
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -913,7 +990,15 @@ fn ha_http_request(
         .map_err(|e| format!("HA write failed: {e}"))?;
 
     let mut resp = Vec::new();
-    let _ = stream.read_to_end(&mut resp);
+    stream
+        .take(MAX_HA_RESPONSE_BYTES + 1)
+        .read_to_end(&mut resp)
+        .map_err(|e| format!("HA read failed: {e}"))?;
+    if resp.len() as u64 > MAX_HA_RESPONSE_BYTES {
+        return Err(format!(
+            "HA response exceeded {MAX_HA_RESPONSE_BYTES} byte safety cap"
+        ));
+    }
     let text = String::from_utf8_lossy(&resp).into_owned();
     let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let status = head
@@ -1147,22 +1232,14 @@ fn phone_notify(args: &Value, config: &Config) -> Result<String, String> {
         return Err("invalid NTFY_TOPIC format".to_string());
     }
 
-    // Pass URL via stdin (-K -) so topic is not exposed in process arguments
+    // Pass URL via stdin (-K -) so topic is not exposed in process arguments,
+    // and use --data-raw so '@'-prefixed bodies never read local files.
     let curl_cfg = format!("url = \"https://ntfy.sh/{topic}\"\n");
     let header_title = format!("Title: {}", title.replace(['\r', '\n'], " "));
+    let curl_args = ntfy_curl_args(&header_title, body);
     let out = run_command_with_timeout(
         "curl",
-        &[
-            "-sS",
-            "--max-time",
-            "10",
-            "-K",
-            "-",
-            "-H",
-            &header_title,
-            "--data-binary",
-            body,
-        ],
+        &curl_args,
         None,
         Some(curl_cfg.as_bytes()),
         Duration::from_secs(12),
@@ -1181,17 +1258,49 @@ fn phone_notify(args: &Value, config: &Config) -> Result<String, String> {
     Ok("sent via ntfy.sh fallback (HA mobile_app not yet registered)".to_string())
 }
 
-fn phone_open_url(args: &Value, config: &Config) -> Result<String, String> {
-    if !config.allow_actions {
-        return Err("action disabled (Phase 1)".to_string());
-    }
-    let url = req_str(args, "url")?.trim();
-    if !url.starts_with("https://") || url.len() > 1024 {
+fn ntfy_curl_args<'a>(header_title: &'a str, body: &'a str) -> [&'a str; 9] {
+    [
+        "-sS",
+        "--max-time",
+        "10",
+        "-K",
+        "-",
+        "-H",
+        header_title,
+        "--data-raw",
+        body,
+    ]
+}
+
+fn validate_and_quote_phone_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("url must start with https:// and be <= 1024 chars".to_string());
+    };
+    if url.len() > 1024 || rest.is_empty() || rest.starts_with('/') {
         return Err("url must start with https:// and be <= 1024 chars".to_string());
     }
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("url must not contain whitespace or control characters".to_string());
     }
+    if url.chars().any(|c| {
+        matches!(
+            c,
+            '\'' | '"' | '`' | '$' | '\\' | ';' | '|' | '<' | '>' | '(' | ')' | '{' | '}'
+        )
+    }) {
+        return Err("url contains disallowed shell metacharacters".to_string());
+    }
+    // `adb shell` joins arguments and passes them to `/system/bin/sh -c` on Android.
+    // Single-quoting guarantees characters like `&` in query strings remain literal.
+    Ok(format!("'{url}'"))
+}
+
+fn phone_open_url(args: &Value, config: &Config) -> Result<String, String> {
+    if !config.allow_actions {
+        return Err("action disabled (Phase 1)".to_string());
+    }
+    let quoted_url = validate_and_quote_phone_url(req_str(args, "url")?)?;
 
     let dev = find_target_adb_device(&config.adb_model)?
         .ok_or_else(|| "phone not connected via ADB on LAN".to_string())?;
@@ -1206,7 +1315,7 @@ fn phone_open_url(args: &Value, config: &Config) -> Result<String, String> {
             "-a",
             "android.intent.action.VIEW",
             "-d",
-            url,
+            &quoted_url,
         ],
         None,
         None,
@@ -1378,6 +1487,32 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_ha_token() {
+        assert_eq!(
+            validate_ha_token("  eyJhbGciOiJIUzI1NiJ9.abc.def\n").unwrap(),
+            "eyJhbGciOiJIUzI1NiJ9.abc.def"
+        );
+        assert!(validate_ha_token("").is_err());
+        assert!(validate_ha_token("   \n\t ").is_err());
+        assert!(validate_ha_token("abc\r\nX-Injected: 1").is_err());
+        assert!(validate_ha_token("abc\ndef").is_err());
+        assert!(validate_ha_token("abc\0def").is_err());
+    }
+
+    #[test]
+    fn test_pc_system_status_includes_bridge_observability() {
+        let raw = pc_system_status().unwrap();
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(val["git_sha"], env!("PC_BRIDGE_GIT_SHA"));
+        assert!(val["bridge_uptime_secs"].is_u64());
+        assert!(val["running_dsh_jobs"].is_u64());
+        assert!(val["active_connections"].is_u64());
+        assert!(val["auth_failures"].is_u64());
+        assert!(val["audit_log_failures"].is_u64());
+    }
+
+    #[test]
     fn test_pc_list_dir_filters_sensitive_and_escape_symlinks() {
         let base = unique_temp_dir("pc-bridge-listdir");
         let allowed = base.join("allowed");
@@ -1444,5 +1579,48 @@ mod tests {
         assert!(phone_open_url(&json!({ "url": "http://example.com" }), &cfg).is_err());
         assert!(phone_open_url(&json!({ "url": "https://example.com/a b" }), &cfg).is_err());
         assert!(phone_open_url(&json!({ "url": "https://example.com/\n" }), &cfg).is_err());
+        assert!(validate_and_quote_phone_url("https://").is_err());
+        assert!(validate_and_quote_phone_url("https:///only-path").is_err());
+        for bad in [
+            "https://example.com/;id",
+            "https://example.com/$(whoami)",
+            "https://example.com/`id`",
+            "https://example.com/|cat",
+            "https://example.com/'injected'",
+            "https://example.com/\"quoted\"",
+            "https://example.com/>/sdcard/x",
+        ] {
+            assert!(
+                validate_and_quote_phone_url(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        assert_eq!(
+            validate_and_quote_phone_url("https://example.com/search?a=1&b=2#top").unwrap(),
+            "'https://example.com/search?a=1&b=2#top'"
+        );
+    }
+
+    #[test]
+    fn test_ntfy_curl_args_uses_data_raw_for_at_prefix() {
+        let args = ntfy_curl_args("Title: alert", "@/etc/passwd");
+        assert!(args.contains(&"--data-raw"));
+        assert!(!args.contains(&"--data-binary"));
+        assert_eq!(args.last(), Some(&"@/etc/passwd"));
+    }
+
+    #[test]
+    fn test_dsh_ask_enforces_allowed_roots_and_passes_prompt_on_stdin() {
+        assert_eq!(dsh_ask_args().last(), Some(&"-"));
+        let base = unique_temp_dir("pc-bridge-dsh-ask-roots");
+        fs::create_dir_all(&base).unwrap();
+        let mut cfg = dummy_config(false);
+        cfg.allowed_roots = vec![fs::canonicalize(&base).unwrap()];
+        let err = pc_dsh_ask(&json!({ "prompt": "--help" }), &cfg).unwrap_err();
+        assert!(
+            err.contains("outside allowed roots"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -9,8 +9,12 @@ use crate::hub::{contains_forbidden, hub_root, int_arg, req_str, require_actions
 use crate::security::{Config, is_sensitive_path};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -184,7 +188,17 @@ fn claims_path(config: &Config) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn load_store(path: &PathBuf) -> Result<ClaimStore, String> {
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err("refusing to access claims store through symlink".to_string());
+    }
+    Ok(())
+}
+
+fn load_store(path: &Path) -> Result<ClaimStore, String> {
+    reject_symlink(path)?;
     if !path.is_file() {
         return Ok(ClaimStore::default());
     }
@@ -198,8 +212,51 @@ fn load_store(path: &PathBuf) -> Result<ClaimStore, String> {
     ClaimStore::from_json(&val)
 }
 
-fn save_store(path: &PathBuf, store: &ClaimStore) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+fn write_atomic_private(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(".claims.json.tmp.{pid}.{nanos}.{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("write claims tmp: {e}"));
+                }
+                return Ok(tmp);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create claims tmp: {e}")),
+        }
+    }
+    Err("create claims tmp: failed to allocate unique temp file".to_string())
+}
+
+fn save_store(path: &Path, store: &ClaimStore) -> Result<(), String> {
+    reject_symlink(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "claims store path has no parent directory".to_string())?;
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| format!("create claims state dir: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
         fs::create_dir_all(parent).map_err(|e| format!("create claims state dir: {e}"))?;
     }
     let serialized = serde_json::to_string_pretty(&store.to_json())
@@ -207,9 +264,11 @@ fn save_store(path: &PathBuf, store: &ClaimStore) -> Result<(), String> {
     if contains_forbidden(&serialized) {
         return Err("claim contains forbidden text (secret / PII / absolute path)".to_string());
     }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, serialized).map_err(|e| format!("write claims tmp: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("replace claims store: {e}"))?;
+    let tmp = write_atomic_private(parent, serialized.as_bytes())?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("replace claims store: {e}")
+    })?;
     Ok(())
 }
 
@@ -343,6 +402,40 @@ fn claim_list_at(config: &Config, args: &Value, now: u64) -> Result<String, Stri
     .map_err(|e| format!("serialize: {e}"))
 }
 
+/// Structured denial/conflict error: the human-readable message is kept for
+/// substring matching, while machine-readable fields (existing claim,
+/// remaining TTL, error code) let cross-harness callers act without a
+/// follow-up `claim_list` round-trip.
+fn claim_denied_error(
+    code: &str,
+    message: String,
+    resource_key: &str,
+    existing: &ClaimRecord,
+    now: u64,
+) -> String {
+    json!({
+        "error_code": code,
+        "message": message,
+        "resource_key": resource_key,
+        "now_unix_secs": now,
+        "remaining_secs": existing.expires_at_unix_secs.saturating_sub(now),
+        "claim": existing.to_json(),
+    })
+    .to_string()
+}
+
+fn too_many_active_error(active_count: usize) -> String {
+    json!({
+        "error_code": "too_many_active",
+        "message": format!(
+            "too many active claims (max {MAX_ACTIVE_CLAIMS}); release finished claims first"
+        ),
+        "active_count": active_count,
+        "max_active_claims": MAX_ACTIVE_CLAIMS,
+    })
+    .to_string()
+}
+
 pub fn claim_acquire(config: &Config, args: &Value) -> Result<String, String> {
     claim_acquire_at(config, args, current_unix_secs())
 }
@@ -371,11 +464,10 @@ fn claim_acquire_at(config: &Config, args: &Value, now: u64) -> Result<String, S
     store.purge_expired(now);
 
     if let Some(ref idem) = idempotency_key
-        && let Some(done) = store
-            .completed
-            .iter()
-            .rev()
-            .find(|rec| rec.idempotency_key.as_deref() == Some(idem.as_str()))
+        && let Some(done) = store.completed.iter().rev().find(|rec| {
+            rec.resource_key == resource_key
+                && rec.idempotency_key.as_deref() == Some(idem.as_str())
+        })
     {
         return serde_json::to_string_pretty(&json!({
             "status": "already_completed",
@@ -387,21 +479,20 @@ fn claim_acquire_at(config: &Config, args: &Value, now: u64) -> Result<String, S
     let mut reentered = false;
     if let Some(existing) = store.active.get(&resource_key) {
         if existing.holder != holder {
-            let ref_note = existing
-                .reference
-                .as_deref()
-                .map(|r| format!(" (ref: {r})"))
-                .unwrap_or_default();
-            return Err(format!(
-                "claim conflict: resource '{}' is held by '{}' until {}{}",
-                resource_key, existing.holder, existing.expires_at_unix_secs, ref_note
+            return Err(claim_denied_error(
+                "conflict",
+                format!(
+                    "claim conflict: resource '{}' is held by '{}' until {}",
+                    resource_key, existing.holder, existing.expires_at_unix_secs
+                ),
+                &resource_key,
+                existing,
+                now,
             ));
         }
         reentered = true;
     } else if store.active.len() >= MAX_ACTIVE_CLAIMS {
-        return Err(format!(
-            "too many active claims (max {MAX_ACTIVE_CLAIMS}); release finished claims first"
-        ));
+        return Err(too_many_active_error(store.active.len()));
     }
 
     let record = ClaimRecord {
@@ -449,12 +540,25 @@ fn claim_renew_at(config: &Config, args: &Value, now: u64) -> Result<String, Str
     store.purge_expired(now);
 
     let Some(record) = store.active.get_mut(&resource_key) else {
-        return Err(format!("claim not found or expired: '{resource_key}'"));
+        return Err(json!({
+            "error_code": "not_found_or_expired",
+            "message": format!("claim not found or expired: '{resource_key}'"),
+            "resource_key": resource_key,
+            "now_unix_secs": now,
+            "next_action": "check hub.claim_list; if the lease expired, re-acquire it",
+        })
+        .to_string());
     };
     if record.holder != holder {
-        return Err(format!(
-            "claim renew denied: resource '{}' is held by '{}'",
-            resource_key, record.holder
+        return Err(claim_denied_error(
+            "denied",
+            format!(
+                "claim renew denied: resource '{}' is held by '{}'",
+                resource_key, record.holder
+            ),
+            &resource_key,
+            record,
+            now,
         ));
     }
     record.expires_at_unix_secs = now.saturating_add(ttl_secs);
@@ -508,9 +612,15 @@ fn claim_release_at(config: &Config, args: &Value, now: u64) -> Result<String, S
         .to_string());
     };
     if existing.holder != holder && !force {
-        return Err(format!(
-            "claim release denied: resource '{}' is held by '{}' (pass force=true to override)",
-            resource_key, existing.holder
+        return Err(claim_denied_error(
+            "denied",
+            format!(
+                "claim release denied: resource '{}' is held by '{}' (pass force=true to override)",
+                resource_key, existing.holder
+            ),
+            &resource_key,
+            existing,
+            now,
         ));
     }
 
@@ -548,12 +658,25 @@ fn claim_release_at(config: &Config, args: &Value, now: u64) -> Result<String, S
     .map_err(|e| format!("serialize: {e}"))
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x00000100000001b3);
+    }
+    hash
+}
+
 pub(crate) fn workspace_resource_key(cwd: &Path) -> String {
-    let raw = cwd
+    let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let hash = fnv1a_64(canonical.as_os_str().as_encoded_bytes());
+    let raw = canonical
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("workspace");
-    let mut slug = String::with_capacity(raw.len().min(120));
+    // Reserve room for "cwd:" (4) + "#" (1) + 16 hex chars = 21 chars (limit 128).
+    const MAX_SLUG_LEN: usize = 100;
+    let mut slug = String::with_capacity(raw.len().min(MAX_SLUG_LEN));
     let mut prev_dash = false;
     for ch in raw.chars() {
         let lower = ch.to_ascii_lowercase();
@@ -565,7 +688,7 @@ pub(crate) fn workspace_resource_key(cwd: &Path) -> String {
             slug.push('-');
             prev_dash = true;
         }
-        if slug.len() >= 120 {
+        if slug.len() >= MAX_SLUG_LEN {
             break;
         }
     }
@@ -575,7 +698,7 @@ pub(crate) fn workspace_resource_key(cwd: &Path) -> String {
     } else {
         trimmed.replace("..", "-")
     };
-    format!("cwd:{final_slug}")
+    format!("cwd:{final_slug}#{hash:016x}")
 }
 
 pub(crate) fn acquire_auto_lease(
@@ -608,20 +731,19 @@ pub(crate) fn acquire_auto_lease(
     if let Some(existing) = store.active.get(&key)
         && existing.holder != holder
     {
-        let ref_note = existing
-            .reference
-            .as_deref()
-            .map(|r| format!(" (ref: {r})"))
-            .unwrap_or_default();
-        return Err(format!(
-            "workspace lease conflict: resource '{}' is held by '{}' until {}{}",
-            key, existing.holder, existing.expires_at_unix_secs, ref_note
+        return Err(claim_denied_error(
+            "conflict",
+            format!(
+                "workspace lease conflict: resource '{}' is held by '{}' until {}",
+                key, existing.holder, existing.expires_at_unix_secs
+            ),
+            &key,
+            existing,
+            now,
         ));
     }
     if !store.active.contains_key(&key) && store.active.len() >= MAX_ACTIVE_CLAIMS {
-        return Err(format!(
-            "too many active claims (max {MAX_ACTIVE_CLAIMS}); release finished claims first"
-        ));
+        return Err(too_many_active_error(store.active.len()));
     }
 
     let record = ClaimRecord {
@@ -723,6 +845,10 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("claim conflict"));
         assert!(err.contains("gemini:s1"));
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error_code"], "conflict");
+        assert_eq!(v["claim"]["holder"], "gemini:s1");
+        assert_eq!(v["remaining_secs"], 200);
 
         let r2: Value = serde_json::from_str(
             &claim_acquire_at(
@@ -845,6 +971,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("renew denied"));
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error_code"], "denied");
+        assert!(v["claim"]["holder"].is_string());
+        assert!(v["remaining_secs"].is_number());
 
         let renewed: Value = serde_json::from_str(
             &claim_renew_at(
@@ -871,6 +1001,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("release denied"));
+        let v: Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(v["error_code"], "denied");
+        assert!(v["claim"]["holder"].is_string());
 
         let forced: Value = serde_json::from_str(
             &claim_release_at(
@@ -924,17 +1057,74 @@ mod tests {
 
     #[test]
     fn workspace_resource_key_normalizes_and_sanitizes() {
-        assert_eq!(
-            workspace_resource_key(Path::new("/home/user/work/pc-bridge-mcp")),
-            "cwd:pc-bridge-mcp"
-        );
-        assert_eq!(
-            workspace_resource_key(Path::new("/tmp/Policy_Discussion Casual")),
-            "cwd:policy_discussion-casual"
-        );
-        assert_eq!(workspace_resource_key(Path::new("/")), "cwd:workspace");
+        let k1 = workspace_resource_key(Path::new("/home/user/work/pc-bridge-mcp"));
+        assert!(k1.starts_with("cwd:pc-bridge-mcp#"), "got {k1}");
+        assert!(validate_resource_key(&k1).is_ok());
+
+        let k2 = workspace_resource_key(Path::new("/home/user/other/pc-bridge-mcp"));
+        assert!(k2.starts_with("cwd:pc-bridge-mcp#"), "got {k2}");
+        assert_ne!(k1, k2, "distinct paths with same basename must not collide");
+
+        let k_space = workspace_resource_key(Path::new("/tmp/Policy_Discussion Casual"));
         assert!(
-            validate_resource_key(&workspace_resource_key(Path::new("/tmp/..weird.."))).is_ok()
+            k_space.starts_with("cwd:policy_discussion-casual#"),
+            "got {k_space}"
         );
+        assert!(validate_resource_key(&k_space).is_ok());
+
+        let k_root = workspace_resource_key(Path::new("/"));
+        assert!(k_root.starts_with("cwd:workspace#"), "got {k_root}");
+        assert!(validate_resource_key(&k_root).is_ok());
+
+        let k_weird = workspace_resource_key(Path::new("/tmp/..weird.."));
+        assert!(validate_resource_key(&k_weird).is_ok());
+        assert!(!contains_forbidden(&k1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claims_store_writes_0600_leaves_no_tmp_and_rejects_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (cfg, root) = temp_config(true);
+
+        claim_acquire_at(
+            &cfg,
+            &json!({
+                "resource_key": "issue:test#1",
+                "holder": "gemini:s1",
+                "ttl_secs": 300
+            }),
+            4000,
+        )
+        .unwrap();
+
+        let state_dir = root.join("state");
+        let store_path = state_dir.join("claims.json");
+        let mode = fs::metadata(&store_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "claims.json must have 0600 permissions");
+        let leftovers: Vec<_> = fs::read_dir(&state_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files should remain");
+
+        fs::remove_file(&store_path).unwrap();
+        let target = root.join("outside.txt");
+        fs::write(&target, "keep").unwrap();
+        symlink(&target, &store_path).unwrap();
+
+        let err = claim_list_at(&cfg, &json!({}), 4100).unwrap_err();
+        assert!(err.contains("symlink"), "err={err}");
+        let err = claim_acquire_at(
+            &cfg,
+            &json!({ "resource_key": "issue:test#2", "holder": "gemini:s1" }),
+            4100,
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"), "err={err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
+        let _ = fs::remove_dir_all(root);
     }
 }

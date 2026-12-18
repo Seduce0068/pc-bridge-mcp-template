@@ -8,7 +8,11 @@ use crate::security::{Config, home_dir, is_sensitive_path};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_READ_BYTES: u64 = 64 * 1024;
 const MAX_OUTPUT_CHARS: usize = 64 * 1024;
@@ -36,6 +40,30 @@ const ACTIONS: &[&str] = &[
     "handoff",
 ];
 const STATUSES: &[&str] = &["ok", "warn", "blocked", "error"];
+
+fn create_private_dir_all(dir: &Path, label: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|error| format!("create {label} dir: {error}"))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).map_err(|error| format!("create {label} dir: {error}"))
+    }
+}
+
+fn reject_symlink(path: &Path, label: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing to access {label} through symlink"));
+    }
+    Ok(())
+}
 
 pub fn get_state(config: &Config, args: &Value) -> Result<String, String> {
     let root = hub_root(config)?;
@@ -206,14 +234,17 @@ pub fn log_event(config: &Config, args: &Value) -> Result<String, String> {
     }
     let month = &ts[..7];
     let dir = root.join("ledger");
-    fs::create_dir_all(&dir).map_err(|error| format!("create ledger dir: {error}"))?;
+    create_private_dir_all(&dir, "ledger")?;
     let path = dir.join(format!("{month}.jsonl"));
     if is_sensitive_path(&path) {
         return Err("access denied: sensitive ledger path".to_string());
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    reject_symlink(&path, "ledger file")?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
         .open(&path)
         .map_err(|error| format!("open ledger: {error}"))?;
     writeln!(file, "{line}").map_err(|error| format!("append ledger: {error}"))?;
@@ -269,19 +300,52 @@ pub fn memory_upsert(config: &Config, args: &Value) -> Result<String, String> {
         return Err("content contains forbidden text (secret / PII / absolute path)".to_string());
     }
     let dir = root.join("memory");
-    fs::create_dir_all(&dir).map_err(|error| format!("create memory dir: {error}"))?;
+    create_private_dir_all(&dir, "memory")?;
     let path = dir.join(format!("{slug}.md"));
     if is_sensitive_path(&path) {
         return Err("access denied: sensitive memory path".to_string());
     }
+    reject_symlink(&path, "memory file")?;
     let created = !path.exists();
-    let tmp = dir.join(format!(".{slug}.md.tmp"));
-    fs::write(&tmp, text).map_err(|error| format!("write memory tmp: {error}"))?;
-    fs::rename(&tmp, &path).map_err(|error| format!("replace memory file: {error}"))?;
+    let tmp = write_atomic_private(&dir, slug, text.as_bytes())?;
+    fs::rename(&tmp, &path).map_err(|error| {
+        let _ = fs::remove_file(&tmp);
+        format!("replace memory file: {error}")
+    })?;
     Ok(
         json!({ "status": "upserted", "path": format!("memory/{slug}.md"), "created": created })
             .to_string(),
     )
+}
+
+fn write_atomic_private(dir: &Path, slug: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(".{slug}.md.tmp.{pid}.{nanos}.{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("write memory tmp: {error}"));
+                }
+                return Ok(tmp);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("create memory tmp: {error}")),
+        }
+    }
+    Err("create memory tmp: failed to allocate unique temp file".to_string())
 }
 
 pub(crate) fn require_actions(config: &Config) -> Result<(), String> {
@@ -339,6 +403,7 @@ fn req_enum(args: &Value, key: &str, allowed: &[&str]) -> Result<String, String>
 }
 
 fn read_text_limited(path: &Path, max_bytes: u64) -> Result<String, String> {
+    reject_symlink(path, "hub file")?;
     let metadata = fs::metadata(path).map_err(|error| format!("stat: {error}"))?;
     if metadata.len() > max_bytes {
         return Err(format!("file exceeds {max_bytes} bytes"));
@@ -690,5 +755,78 @@ mod tests {
     fn truncate_chars_handles_multibyte() {
         assert_eq!(truncate_chars("あいうえお", 3), "あいう");
         assert_eq!(truncate_chars("abc", 10), "abc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_upsert_writes_0600_and_leaves_no_tmp_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_hub();
+        let config = test_config(&root, true);
+        memory_upsert(
+            &config,
+            &json!({
+                "slug": "private-note",
+                "title": "Private Note",
+                "content": "atomic 0600 write",
+            }),
+        )
+        .unwrap();
+        let mem_dir = root.join("memory");
+        let file_path = mem_dir.join("private-note.md");
+        let mode = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "memory file must have 0600 permissions");
+        let leftovers: Vec<_> = fs::read_dir(&mem_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files should remain");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_event_writes_0600_and_rejects_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = temp_hub();
+        let config = test_config(&root, true);
+
+        log_event(
+            &config,
+            &json!({
+                "ts": "2026-11-01T00:00:00Z",
+                "harness": "dsh",
+                "repo": "example/agent-hub",
+                "action": "collect",
+                "status": "ok",
+                "summary": "perm-check"
+            }),
+        )
+        .unwrap();
+        let ledger_path = root.join("ledger/2026-11.jsonl");
+        let mode = fs::metadata(&ledger_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "ledger file must have 0600 permissions");
+
+        let target = root.join("outside-target.txt");
+        fs::write(&target, "untouched").unwrap();
+        let link = root.join("ledger/2026-10.jsonl");
+        symlink(&target, &link).unwrap();
+        let err = log_event(
+            &config,
+            &json!({
+                "ts": "2026-10-01T00:00:00Z",
+                "harness": "dsh",
+                "repo": "example/agent-hub",
+                "action": "collect",
+                "status": "ok",
+                "summary": "symlink-check"
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"), "err={err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+
+        let _ = fs::remove_dir_all(root);
     }
 }

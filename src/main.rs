@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod claims;
+mod coverage;
 mod dsh_jobs;
+mod dsh_models;
 mod http;
 mod hub;
 mod jobs_ui;

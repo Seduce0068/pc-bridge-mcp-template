@@ -596,6 +596,8 @@ mod tests {
             allow_actions,
             audit_log_path: PathBuf::from("/tmp/pc-bridge-test-audit.jsonl"),
             hub_root: root.to_path_buf(),
+            dsh_models_file: root.join("dsh-models.json"),
+            dsh_model_health_file: root.join("dsh-model-health.json"),
             ..Config::test_default()
         }
     }

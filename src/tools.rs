@@ -82,13 +82,31 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
         }),
         json!({
+            "name": "pc.dsh_models",
+            "description": "List allowed OpenCode Go DSH models, enabled flags, tier/pricing, and quota cooldown/recovery health state (read-only).",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": false
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "pc.dsh_ask",
             "description": "Delegate a read-only question or investigation task to local DSH headless (--permission-mode read-only).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "Read-only prompt for DSH (max 4000 chars)" },
-                    "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp only when /tmp is inside PC_BRIDGE_ALLOWED_ROOTS; otherwise required)" }
+                    "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp only when /tmp is inside PC_BRIDGE_ALLOWED_ROOTS; otherwise required)" },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional allowlisted DSH model in provider/model format (defaults to headless profile opencode-go/deepseek-v4.1-flash). Examples: opencode-go/hy4-flash, opencode-go-responses/subq-savant-1.4-free, console-openrouter/google/gemma-4-31b-it:free, console-openrouter/nvidia/nemotron-3.5-super-vl:free"
+                    }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -144,7 +162,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                 "required": ["title", "body"],
                 "additionalProperties": false
             },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": true }
         }),
         json!({
             "name": "hub.get_state",
@@ -296,6 +314,10 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                 "properties": {
                     "prompt": { "type": "string", "minLength": 1, "maxLength": 8000 },
                     "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp only when /tmp is inside PC_BRIDGE_ALLOWED_ROOTS; otherwise required)" },
+                    "model": {
+                        "type": "string",
+                        "description": "Optional allowlisted DSH model in provider/model format (defaults to headless profile opencode-go/deepseek-v4.1-flash). Examples: opencode-go/hy4-flash, opencode-go-responses/subq-savant-1.4-free, console-openrouter/google/gemma-4-31b-it:free, console-openrouter/nvidia/nemotron-3.5-super-vl:free"
+                    },
                     "permission_mode": {
                         "type": "string",
                         "enum": permission_mode_enum(policy.danger_full_access),
@@ -340,6 +362,54 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
         }));
+        if policy.allow_agy_auto {
+            tools.push(json!({
+                "name": "pc.agy_run_start",
+                "description": "Start a single-shot asynchronous local agy -p job (gated by PC_BRIDGE_ALLOW_ACTIONS and PC_BRIDGE_ALLOW_AGY_AUTO; hard concurrency limit 1).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string", "minLength": 1, "maxLength": 8000 },
+                        "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp only when /tmp is inside PC_BRIDGE_ALLOWED_ROOTS; otherwise required)" },
+                        "model": {
+                            "type": "string",
+                            "default": crate::dsh_jobs::DEFAULT_AGY_MODEL,
+                            "description": "Allowed model ID: gemini-4-neon-medium (default), claude-opus-5-5-high, or claude-sonnet-5-5-*"
+                        },
+                        "timeout_secs": { "type": "integer", "minimum": 30, "maximum": 1800, "default": 600 }
+                    },
+                    "required": ["prompt"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true }
+            }));
+            tools.push(json!({
+                "name": "pc.agy_run_status",
+                "description": "Check status and tail output of an async agy -p job, or list recent jobs if job_id is omitted.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "tail_bytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16384 }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
+            }));
+            tools.push(json!({
+                "name": "pc.agy_run_cancel",
+                "description": "Cancel a running async agy -p job by job_id.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+                    },
+                    "required": ["job_id"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+            }));
+        }
     }
 
     tools
@@ -368,10 +438,14 @@ pub fn call_tool(name: &str, args: &Value, config: &Config) -> Result<String, St
         "pc.read_file" => pc_read_file(args, config),
         "pc.git_status" => pc_git_status(args, config),
         "pc.git_diff" => pc_git_diff(args, config),
+        "pc.dsh_models" => pc_dsh_models(config),
         "pc.dsh_ask" => pc_dsh_ask(args, config),
         "pc.dsh_run_start" => crate::dsh_jobs::dsh_run_start(args, config),
         "pc.dsh_run_status" => crate::dsh_jobs::dsh_run_status(args, config),
         "pc.dsh_run_cancel" => crate::dsh_jobs::dsh_run_cancel(args, config),
+        "pc.agy_run_start" => crate::dsh_jobs::agy_run_start(args, config),
+        "pc.agy_run_status" => crate::dsh_jobs::agy_run_status(args, config),
+        "pc.agy_run_cancel" => crate::dsh_jobs::agy_run_cancel(args, config),
         "hub.get_state" => crate::hub::get_state(config, args),
         "hub.memory_search" => crate::hub::memory_search(config, args),
         "hub.log_event" => crate::hub::log_event(config, args),
@@ -748,6 +822,15 @@ fn dsh_ask_args() -> &'static [&'static str] {
     ]
 }
 
+fn pc_dsh_models(config: &Config) -> Result<String, String> {
+    let payload = crate::dsh_models::models_status_json(
+        &config.dsh_models_file,
+        &config.dsh_model_health_file,
+        crate::dsh_models::current_unix_secs(),
+    )?;
+    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
+}
+
 fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String> {
     let prompt = req_str(args, "prompt")?.trim();
     if prompt.is_empty() || prompt.chars().count() > 4000 {
@@ -756,15 +839,55 @@ fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String> {
 
     let cwd_buf = crate::dsh_jobs::resolve_dsh_cwd(args, &config.allowed_roots)?;
 
+    let requested_model = match args.get("model") {
+        Some(v) if !v.is_null() => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "parameter 'model' must be a string".to_string())?;
+            Some(raw)
+        }
+        _ => None,
+    };
+    let (resolved_model, mut probe_guard) = crate::dsh_models::resolve_and_reserve_model(
+        &config.dsh_models_file,
+        &config.dsh_model_health_file,
+        requested_model,
+        crate::dsh_models::current_unix_secs(),
+    )?;
+    let needs_patch =
+        requested_model.is_some() || resolved_model.id != crate::dsh_models::DEFAULT_DSH_MODEL;
+    let temp_patch = if needs_patch {
+        Some(crate::dsh_jobs::write_dsh_model_patch(
+            &resolved_model.provider,
+            &resolved_model.model,
+        )?)
+    } else {
+        None
+    };
+
+    let patch_path = temp_patch.as_ref().map(|g| g.path().display().to_string());
+    let mut owned_args: Vec<&str> = Vec::with_capacity(9);
+    if let Some(ref p) = patch_path {
+        let base = dsh_ask_args();
+        // Launcher flags like `--patch` must precede profile app args (`--permission-mode`, etc.).
+        owned_args.extend_from_slice(&base[..2]);
+        owned_args.push("--patch");
+        owned_args.push(p.as_str());
+        owned_args.extend_from_slice(&base[2..]);
+    } else {
+        owned_args.extend_from_slice(dsh_ask_args());
+    }
+
     eprintln!(
-        "INFO: pc-bridge-mcp pc.dsh_ask start (prompt_chars={}, cwd={})",
+        "INFO: pc-bridge-mcp pc.dsh_ask start (prompt_chars={}, cwd={}, custom_model={})",
         prompt.chars().count(),
-        cwd_buf.display()
+        cwd_buf.display(),
+        temp_patch.is_some()
     );
     let started = Instant::now();
     let out = match run_command_with_timeout(
         "dsh",
-        dsh_ask_args(),
+        &owned_args,
         Some(&cwd_buf),
         Some(prompt.as_bytes()),
         Duration::from_secs(90),
@@ -772,6 +895,18 @@ fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String> {
     ) {
         Ok(out) => out,
         Err(err) => {
+            let was_probe = probe_guard.is_some();
+            if let Some(ref mut g) = probe_guard {
+                g.disarm();
+            }
+            crate::dsh_models::record_outcome(
+                &config.dsh_model_health_file,
+                &resolved_model.id,
+                false,
+                &err,
+                was_probe,
+                crate::dsh_models::current_unix_secs(),
+            );
             let safe_err = redact_secrets(&err, config);
             eprintln!(
                 "INFO: pc-bridge-mcp pc.dsh_ask failed (elapsed={:?}, cwd={}): {}",
@@ -782,6 +917,23 @@ fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String> {
             return Err(err);
         }
     };
+    let combined_out = if out.status_code == 0 {
+        ""
+    } else {
+        &out.stderr
+    };
+    let was_probe = probe_guard.is_some();
+    if let Some(ref mut g) = probe_guard {
+        g.disarm();
+    }
+    crate::dsh_models::record_outcome(
+        &config.dsh_model_health_file,
+        &resolved_model.id,
+        out.status_code == 0,
+        combined_out,
+        was_probe,
+        crate::dsh_models::current_unix_secs(),
+    );
     eprintln!(
         "INFO: pc-bridge-mcp pc.dsh_ask end (elapsed={:?}, status={}, stdout_bytes={})",
         started.elapsed(),
@@ -1358,6 +1510,8 @@ mod tests {
             allow_actions,
             audit_log_path: PathBuf::from("/tmp/pc-bridge-test-audit.jsonl"),
             hub_root: PathBuf::from("/tmp/pc-bridge-hub-test"),
+            dsh_models_file: PathBuf::from("/tmp/pc-bridge-tools-test-dsh-models.json"),
+            dsh_model_health_file: PathBuf::from("/tmp/pc-bridge-tools-test-dsh-model-health.json"),
             ..Config::test_default()
         }
     }
@@ -1367,8 +1521,9 @@ mod tests {
         let tools = tool_definitions(ToolPolicy {
             allow_actions: false,
             danger_full_access: DangerFullAccessPolicy::Disabled,
+            allow_agy_auto: false,
         });
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         assert!(tools.iter().any(|t| t["name"] == "hub.claim_list"));
         assert!(tools.iter().all(|t| t["name"] != "hub.claim_acquire"));
         assert!(tools.iter().all(|t| t["name"] != "hub.claim_renew"));
@@ -1383,6 +1538,7 @@ mod tests {
         let action_tools = tool_definitions(ToolPolicy {
             allow_actions: true,
             danger_full_access: DangerFullAccessPolicy::Disabled,
+            allow_agy_auto: false,
         });
         assert!(action_tools.iter().any(|t| t["name"] == "pc.dsh_run_start"));
         assert!(
@@ -1437,6 +1593,7 @@ mod tests {
             let tools = tool_definitions(ToolPolicy {
                 allow_actions: true,
                 danger_full_access: DangerFullAccessPolicy::from_allowed(allow_danger_full_access),
+                allow_agy_auto: false,
             });
             let tool = tools
                 .iter()
@@ -1621,6 +1778,25 @@ mod tests {
             err.contains("outside allowed roots"),
             "unexpected error: {err}"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_dsh_ask_rejects_disallowed_model() {
+        let base = unique_temp_dir("pc-bridge-dsh-ask-model");
+        fs::create_dir_all(&base).unwrap();
+        let mut cfg = dummy_config(false);
+        cfg.allowed_roots = vec![fs::canonicalize(&base).unwrap()];
+        let err = pc_dsh_ask(
+            &json!({
+                "prompt": "hello",
+                "cwd": base.display().to_string(),
+                "model": "opencode-go/hy4-flash"
+            }),
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(err.contains("not in DSH catalog"), "got {err}");
         let _ = fs::remove_dir_all(&base);
     }
 }

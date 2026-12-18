@@ -806,6 +806,8 @@ mod tests {
         let cfg = Config {
             allow_actions,
             hub_root: root.clone(),
+            dsh_models_file: root.join("dsh-models.json"),
+            dsh_model_health_file: root.join("dsh-model-health.json"),
             ..Config::test_default()
         };
         (cfg, root)

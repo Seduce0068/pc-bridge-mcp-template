@@ -2,7 +2,9 @@ name: rust-ci
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,4 +15,6 @@ concurrency:
 
 jobs:
   gates:
-    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@9be8bfed02b5ade14b7bb10718da4fd84c06b1de # v1
+    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@06b247536d0d939483657498d53da9086fb9525f # main (v1)
+    with:
+      locked: true

@@ -1,7 +1,8 @@
-# pc-bridge-mcp
+# pc-bridge-mcp-template
 
 Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
-（Rust, std + serde_json + Unix 限定 signal-hook, `#![forbid(unsafe_code)]`）。
+（Rust, std + serde_json + Unix 限定 signal-hook, `#![forbid(unsafe_code)]`）の公開テンプレートです。
+コントリビュータ・AI エージェント向け規約は [AGENTS.md](AGENTS.md) を参照してください。
 
 ## 構成
 
@@ -12,6 +13,9 @@ Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
 | `src/http.rs` | Streamable HTTP の受け口 |
 | `src/mcp.rs` | MCP プロトコル（初期化・ツール一覧・呼び出し） |
 | `src/tools.rs` | ツール定義と実装 |
+| `src/claims.rs` | ワークスペース書き込みリース管理（`hub.claim_*`） |
+| `src/hub.rs` | Tier 1 `agent-hub` 状態・メモリ・イベントログ |
+| `src/jobs_ui.rs` | 非同期ジョブ監視 Web UI / PWA アセット |
 | `src/dsh_jobs.rs` | 非同期 DSH ヘッドレスジョブ管理（開始・状態確認・キャンセル） |
 | `src/proc.rs` | 外部コマンド実行（タイムアウト・出力上限つき） |
 
@@ -53,6 +57,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | ツール | 内容 |
 | --- | --- |
 | `hub.get_state` / `hub.memory_search` | Tier 1 agent-hub の状態・共有メモリ検索 |
+| `hub.claim_list` | クロスハーネスのタスク/PR/レビュー lease と完了済み冪等レコードの一覧（読み取り専用） |
 | `pc.notify` / `phone.notify` | スマホ通知 |
 | `pc.dsh_ask` | DSH への同期読み取り専用問い合わせ（90秒上限） |
 
@@ -61,6 +66,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | ツール | 内容 |
 | --- | --- |
 | `hub.log_event` / `hub.memory_upsert` | agent-hub への追記・メモリ更新（秘密/PII/絶対パス拒否） |
+| `hub.claim_acquire` / `hub.claim_renew` / `hub.claim_release` | タスク/PR/レビューの lease 取得・TTL 更新・解放（ハーネス間の重複作業防止） |
 | `phone.open_url` | スマホで URL を開く（https のみ・1024 文字以内） |
 | `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` | DSH ヘッドレスの非同期実行・ポーリング・キャンセル（`read-only` / `workspace-write`、および `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` の場合のみ `danger-full-access`、同時実行上限は既定10件・環境変数で1〜32件、30〜1800秒） |
 

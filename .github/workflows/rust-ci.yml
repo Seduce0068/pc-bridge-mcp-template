@@ -15,6 +15,6 @@ concurrency:
 
 jobs:
   gates:
-    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@06b247536d0d939483657498d53da9086fb9525f # main (v1)
+    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@901d54792c2d542e1dcc4f91bd2afbe4293892a8 # main (v1)
     with:
       locked: true

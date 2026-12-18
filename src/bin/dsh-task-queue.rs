@@ -952,11 +952,13 @@ mod tests {
 
     #[test]
     fn parses_valid_dispatch_spec_defaults_to_read_only_and_gates_write() {
-        let body = "```json\n{\"cwd\":\"/home/user/work\",\"prompt\":\"check\",\"timeout_secs\":300}\n```";
+        let body =
+            "```json\n{\"cwd\":\"/home/user/work\",\"prompt\":\"check\",\"timeout_secs\":300}\n```";
         let spec = parse_dispatch_spec(body, false).unwrap();
         assert_eq!(spec.permission_mode, "read-only");
 
-        let write_body = r#"{"cwd":"/home/user/work","permission_mode":"workspace-write","prompt":"edit"}"#;
+        let write_body =
+            r#"{"cwd":"/home/user/work","permission_mode":"workspace-write","prompt":"edit"}"#;
         assert!(parse_dispatch_spec(write_body, false).is_err());
         assert_eq!(
             parse_dispatch_spec(write_body, true)
@@ -968,7 +970,8 @@ mod tests {
 
     #[test]
     fn rejects_danger_full_access_and_traversal() {
-        let danger = r#"{"cwd":"/home/user/work","permission_mode":"danger-full-access","prompt":"x"}"#;
+        let danger =
+            r#"{"cwd":"/home/user/work","permission_mode":"danger-full-access","prompt":"x"}"#;
         assert!(parse_dispatch_spec(danger, true).is_err());
 
         let traversal = r#"{"cwd":"/home/user/../etc","prompt":"x"}"#;

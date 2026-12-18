@@ -13,4 +13,5 @@ Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/pc-bridge-mcp/target/release/dsh-task-queue
 NoNewPrivileges=true
 PrivateTmp=true
+UMask=0077
 Nice=10

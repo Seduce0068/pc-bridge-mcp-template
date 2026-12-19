@@ -4,12 +4,31 @@
 //! Passkey 認証付きリバースプロキシ（Caddy `forward_auth`）経由でスマホ・PC から
 //! リアルタイムに進捗とマスク済みログを確認できるようにする。
 
-use crate::security::Config;
+use crate::security::{Config, redact_known_secrets};
 use serde_json::{Value, json};
 
 pub const JOBS_UI_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const DEFAULT_UI_TAIL_BYTES: usize = 8 * 1024;
+
+fn redact_json_value(val: &mut Value, config: &Config) {
+    match val {
+        Value::String(s) => {
+            *s = redact_known_secrets(s, config);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, config);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_json_value(v, config);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
 
 pub fn jobs_api_json(config: &Config) -> String {
     let jobs_val: Value = serde_json::from_str(&crate::dsh_jobs::jobs_snapshot_json(
@@ -24,12 +43,13 @@ pub fn jobs_api_json(config: &Config) -> String {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({ "active_count": 0, "active": [], "completed": [] }));
 
-    let payload = json!({
+    let mut payload = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "git_sha": env!("PC_BRIDGE_GIT_SHA"),
         "jobs": jobs_val,
         "claims": claims_val,
     });
+    redact_json_value(&mut payload, config);
     serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 
@@ -302,3 +322,36 @@ pre{margin:6px 0 0;padding:8px;background:#090c10;border:1px solid var(--border)
 </body>
 </html>
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_redact_json_value_masks_known_secrets_preserving_valid_json() {
+        let secret = r#"tok-"quote"-and-\slash-secret"#;
+        let cfg = Config {
+            token: secret.to_string(),
+            hub_root: PathBuf::from("/tmp/pc-bridge-jobs-ui-test-hub"),
+            ..Config::test_default()
+        };
+        let mut val = json!({
+            "jobs": { "jobs": [{ "prompt_summary": format!("run with {secret}") }] },
+            "claims": { "active": [{ "ref": format!("pr:{secret}"), "holder": "gemini" }] },
+            "count": 1,
+            "ok": true
+        });
+        redact_json_value(&mut val, &cfg);
+        let serialized = serde_json::to_string(&val).unwrap();
+        assert!(!serialized.contains(secret), "leaked secret: {serialized}");
+        let reparsed: Value = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(
+            reparsed["jobs"]["jobs"][0]["prompt_summary"],
+            "run with [REDACTED]"
+        );
+        assert_eq!(reparsed["claims"]["active"][0]["ref"], "pr:[REDACTED]");
+        assert_eq!(reparsed["count"], 1);
+        assert_eq!(reparsed["ok"], true);
+    }
+}

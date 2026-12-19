@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MAX_CONCURRENT_DSH_JOBS: usize = 10;
+pub const DEFAULT_MAX_CONCURRENT_AGY_JOBS: usize = 10;
 pub const MIN_MAX_CONCURRENT_DSH_JOBS: usize = 1;
 pub const MAX_MAX_CONCURRENT_DSH_JOBS: usize = 32;
 
@@ -55,6 +56,7 @@ pub struct Config {
     pub allow_danger_full_access: bool,
     pub allow_agy_auto: bool,
     pub max_concurrent_dsh_jobs: usize,
+    pub max_concurrent_agy_jobs: usize,
     pub notify_on_job_finish: bool,
     pub adb_model: String,
     pub ha_url: String,
@@ -82,6 +84,23 @@ pub fn parse_max_concurrent_dsh_jobs(raw: Option<&str>) -> Result<usize, String>
     if !(MIN_MAX_CONCURRENT_DSH_JOBS..=MAX_MAX_CONCURRENT_DSH_JOBS).contains(&parsed) {
         return Err(format!(
             "PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS must be between {MIN_MAX_CONCURRENT_DSH_JOBS} and {MAX_MAX_CONCURRENT_DSH_JOBS}"
+        ));
+    }
+    Ok(parsed)
+}
+
+pub fn parse_max_concurrent_agy_jobs(raw: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_MAX_CONCURRENT_AGY_JOBS);
+    };
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        format!(
+            "invalid PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS '{raw}': expected integer in {MIN_MAX_CONCURRENT_DSH_JOBS}..={MAX_MAX_CONCURRENT_DSH_JOBS}"
+        )
+    })?;
+    if !(MIN_MAX_CONCURRENT_DSH_JOBS..=MAX_MAX_CONCURRENT_DSH_JOBS).contains(&parsed) {
+        return Err(format!(
+            "invalid PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS '{raw}': must be between {MIN_MAX_CONCURRENT_DSH_JOBS} and {MAX_MAX_CONCURRENT_DSH_JOBS}"
         ));
     }
     Ok(parsed)
@@ -169,6 +188,11 @@ impl Config {
                 .ok()
                 .as_deref(),
         )?;
+        let max_concurrent_agy_jobs = parse_max_concurrent_agy_jobs(
+            env::var("PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS")
+                .ok()
+                .as_deref(),
+        )?;
         let adb_model = env::var("PC_BRIDGE_ADB_MODEL")
             .unwrap_or_default()
             .trim()
@@ -220,6 +244,7 @@ impl Config {
             allow_danger_full_access,
             allow_agy_auto,
             max_concurrent_dsh_jobs,
+            max_concurrent_agy_jobs,
             notify_on_job_finish,
             adb_model,
             ha_url,
@@ -247,7 +272,7 @@ impl Config {
     /// Non-secret single-line startup summary for operational logs.
     pub fn startup_banner(&self) -> String {
         format!(
-            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, max_concurrent_dsh_jobs={}, ntfy_configured={})",
+            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, max_concurrent_dsh_jobs={}, max_concurrent_agy_jobs={}, ntfy_configured={})",
             env!("CARGO_PKG_VERSION"),
             env!("PC_BRIDGE_GIT_SHA"),
             self.bind,
@@ -256,6 +281,7 @@ impl Config {
             self.allow_danger_full_access,
             self.allow_agy_auto,
             self.max_concurrent_dsh_jobs,
+            self.max_concurrent_agy_jobs,
             self.ntfy_topic.is_some(),
         )
     }
@@ -280,6 +306,7 @@ impl Config {
             allow_danger_full_access: false,
             allow_agy_auto: false,
             max_concurrent_dsh_jobs: DEFAULT_MAX_CONCURRENT_DSH_JOBS,
+            max_concurrent_agy_jobs: DEFAULT_MAX_CONCURRENT_AGY_JOBS,
             notify_on_job_finish: false,
             adb_model: "TEST-MODEL".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),
@@ -516,7 +543,9 @@ pub fn redact_secrets(input: &str, config: &Config) -> String {
     let mut out = redact_known_secrets(input, config);
     for prefix in [
         "bearer ",
+        "basic ",
         "x-bridge-token:",
+        "x-api-key:",
         "token=",
         "api_key=",
         "apikey=",
@@ -1122,6 +1151,21 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_max_concurrent_agy_jobs() {
+        assert_eq!(
+            parse_max_concurrent_agy_jobs(None).unwrap(),
+            DEFAULT_MAX_CONCURRENT_AGY_JOBS
+        );
+        assert_eq!(DEFAULT_MAX_CONCURRENT_AGY_JOBS, 10);
+        assert_eq!(parse_max_concurrent_agy_jobs(Some("1")).unwrap(), 1);
+        assert_eq!(parse_max_concurrent_agy_jobs(Some("10")).unwrap(), 10);
+        assert_eq!(parse_max_concurrent_agy_jobs(Some("32")).unwrap(), 32);
+        assert!(parse_max_concurrent_agy_jobs(Some("0")).is_err());
+        assert!(parse_max_concurrent_agy_jobs(Some("33")).is_err());
+        assert!(parse_max_concurrent_agy_jobs(Some("abc")).is_err());
+    }
+
+    #[test]
     fn test_redact_secrets_handles_quoted_values() {
         let cfg = Config::test_default();
         let raw = r#"err: token="super-secret-1" api_key='live-key-2' password="pw 3" ok=1"#;
@@ -1156,5 +1200,17 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_redact_secrets_masks_basic_auth_and_x_api_key() {
+        let cfg = Config::test_default();
+        let raw =
+            "upstream 401: Authorization: Basic dXNlcjpzZWNyZXQ= X-API-Key: sk-live-secret-99";
+        let masked = redact_secrets(raw, &cfg);
+        assert!(!masked.contains("dXNlcjpzZWNyZXQ="), "masked={masked}");
+        assert!(!masked.contains("sk-live-secret-99"), "masked={masked}");
+        assert!(masked.contains("Basic [REDACTED]"), "masked={masked}");
+        assert!(masked.contains("X-API-Key: [REDACTED]"), "masked={masked}");
     }
 }

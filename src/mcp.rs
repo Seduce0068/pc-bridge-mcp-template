@@ -17,10 +17,11 @@ pub fn handle_payload(body: &str, config: &Config) -> McpOutcome {
     let parsed: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => {
+            let msg = redact_known_secrets(&format!("Parse error: {e}"), config);
             return McpOutcome::Json(json!({
                 "jsonrpc": "2.0",
                 "id": Value::Null,
-                "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                "error": { "code": -32700, "message": msg }
             }));
         }
     };
@@ -141,10 +142,17 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
                     }));
                 }
             };
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v @ Value::Object(_)) => v.clone(),
+                Some(_) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32602, "message": "Invalid params: arguments must be an object" }
+                    }));
+                }
+            };
             let arg_keys: Vec<String> = args
                 .as_object()
                 .map(|m| {
@@ -189,10 +197,11 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
                     false,
                     started.elapsed().as_millis(),
                 );
+                let safe_err_msg = redact_known_secrets(&err_msg, config);
                 return Some(json!({
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": { "code": -32601, "message": err_msg }
+                    "error": { "code": -32601, "message": safe_err_msg }
                 }));
             }
 
@@ -235,11 +244,14 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
                 }
             }
         }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") }
-        }),
+        _ => {
+            let msg = redact_known_secrets(&format!("Method not found: {method}"), config);
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32601, "message": msg }
+            })
+        }
     };
 
     Some(resp)
@@ -654,6 +666,41 @@ mod tests {
                 assert!(tools.iter().any(|t| t["name"] == "pc.agy_run_cancel"));
             }
             McpOutcome::AcceptedEmpty => panic!("expected json"),
+        }
+    }
+
+    #[test]
+    fn test_tools_call_rejects_non_object_arguments_and_redacts_jsonrpc_errors() {
+        let cfg = test_cfg();
+        let bad_args = json!({
+            "jsonrpc": "2.0",
+            "id": 60,
+            "method": "tools/call",
+            "params": { "name": "pc.system_status", "arguments": "not-an-object" }
+        })
+        .to_string();
+        match handle_payload(&bad_args, &cfg) {
+            McpOutcome::Json(v) => {
+                assert_eq!(v["error"]["code"], -32602);
+                assert!(v["error"]["message"].as_str().unwrap().contains("object"));
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected invalid params error"),
+        }
+
+        let leak_method = json!({
+            "jsonrpc": "2.0",
+            "id": 61,
+            "method": format!("unknown/{}", cfg.token)
+        })
+        .to_string();
+        match handle_payload(&leak_method, &cfg) {
+            McpOutcome::Json(v) => {
+                assert_eq!(v["error"]["code"], -32601);
+                let msg = v["error"]["message"].as_str().unwrap();
+                assert!(!msg.contains(&cfg.token), "leaked token: {msg}");
+                assert!(msg.contains("[REDACTED]"));
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected method not found error"),
         }
     }
 }

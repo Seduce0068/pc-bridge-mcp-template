@@ -13,6 +13,7 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 static AUTH_FAILURE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -176,6 +177,7 @@ fn reason_phrase(status: u16) -> &'static str {
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         503 => "Service Unavailable",
@@ -183,17 +185,40 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
+fn sanitize_log_field(input: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_chars));
+    for (idx, ch) in input.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        if ch.is_control() {
+            out.push('?');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn read_line_limited<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
+    deadline: Instant,
     too_large_err: (u16, &'static str),
     io_err: (u16, &'static str),
 ) -> Result<Option<String>, (u16, &'static str)> {
     let mut buf = Vec::new();
     loop {
+        if Instant::now() > deadline {
+            return Err((408, "request timeout"));
+        }
         let available = match reader.fill_buf() {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err((408, "request timeout"));
+            }
             Err(_) => return Err(io_err),
         };
         if available.is_empty() {
@@ -226,11 +251,13 @@ fn read_line_limited<R: BufRead>(
 fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static str)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let deadline = Instant::now() + REQUEST_READ_TIMEOUT;
 
     let mut reader = BufReader::new(stream);
     let Some(request_line) = read_line_limited(
         &mut reader,
         MAX_HEADER_BYTES,
+        deadline,
         (431, "headers too large"),
         (400, "bad request"),
     )?
@@ -259,6 +286,7 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
         let Some(line) = read_line_limited(
             &mut reader,
             remaining,
+            deadline,
             (431, "headers too large"),
             (400, "header read error"),
         )?
@@ -270,17 +298,27 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            if key == "content-length"
-                && let Some(prev) = headers.get(&key)
-                && prev != &val
-            {
-                return Err((400, "conflicting content-length headers"));
-            }
-            headers.insert(key, val);
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return Err((400, "malformed header"));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err((400, "malformed header"));
         }
+        let val = v.trim().to_string();
+        if key == "content-length"
+            && let Some(prev) = headers.get(&key)
+            && prev != &val
+        {
+            return Err((400, "conflicting content-length headers"));
+        }
+        if key == "transfer-encoding" && headers.contains_key(&key) {
+            return Err((400, "duplicate transfer-encoding header"));
+        }
+        if key == "x-bridge-token" && headers.contains_key(&key) {
+            return Err((400, "duplicate auth header"));
+        }
+        headers.insert(key, val);
     }
 
     let has_te = headers.contains_key("transfer-encoding");
@@ -291,22 +329,32 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
 
     let body_bytes = if headers
         .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("chunked"))
     {
-        read_chunked(&mut reader)?
+        read_chunked(&mut reader, deadline)?
     } else if has_te {
         return Err((400, "unsupported transfer-encoding"));
     } else if let Some(len_str) = headers.get("content-length") {
+        if len_str.is_empty() || !len_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err((400, "invalid content-length"));
+        }
         let len = len_str
             .parse::<usize>()
             .map_err(|_| (400, "invalid content-length"))?;
         if len > MAX_BODY_BYTES {
             return Err((413, "payload too large"));
         }
+        if Instant::now() > deadline {
+            return Err((408, "request timeout"));
+        }
         let mut buf = vec![0u8; len];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|_| (400, "incomplete body"))?;
+        reader.read_exact(&mut buf).map_err(|e| {
+            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                (408, "request timeout")
+            } else {
+                (400, "incomplete body")
+            }
+        })?;
         buf
     } else {
         Vec::new()
@@ -321,12 +369,19 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
     })
 }
 
-fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static str)> {
+fn read_chunked<R: BufRead>(
+    reader: &mut R,
+    deadline: Instant,
+) -> Result<Vec<u8>, (u16, &'static str)> {
     let mut out = Vec::new();
     loop {
+        if Instant::now() > deadline {
+            return Err((408, "request timeout"));
+        }
         let Some(size_line) = read_line_limited(
             reader,
             MAX_CHUNK_LINE_BYTES,
+            deadline,
             (400, "chunk header too large"),
             (400, "invalid chunk"),
         )?
@@ -334,6 +389,9 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static st
             return Err((400, "unexpected eof in chunked body"));
         };
         let hex = size_line.trim().split(';').next().unwrap_or("").trim();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err((400, "invalid chunk size"));
+        }
         let size = usize::from_str_radix(hex, 16).map_err(|_| (400, "invalid chunk size"))?;
         if size == 0 {
             // Drain optional trailing headers up to MAX_HEADER_BYTES until blank line.
@@ -346,6 +404,7 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static st
                 let Some(tail) = read_line_limited(
                     reader,
                     remaining,
+                    deadline,
                     (431, "headers too large"),
                     (400, "invalid chunk trailer"),
                 )?
@@ -363,13 +422,18 @@ fn read_chunked<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static st
             return Err((413, "payload too large"));
         }
         let mut buf = vec![0u8; size];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|_| (400, "incomplete chunk"))?;
+        reader.read_exact(&mut buf).map_err(|e| {
+            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                (408, "request timeout")
+            } else {
+                (400, "incomplete chunk")
+            }
+        })?;
         out.extend_from_slice(&buf);
         let Some(crlf) = read_line_limited(
             reader,
             16,
+            deadline,
             (400, "invalid chunk terminator"),
             (400, "invalid chunk terminator"),
         )?
@@ -545,7 +609,8 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
         AUTH_FAILURE_COUNT.fetch_add(1, Ordering::Relaxed);
         eprintln!(
             "WARN: pc-bridge-mcp unauthorized request ({} {})",
-            req.method, req.path
+            sanitize_log_field(&req.method, 16),
+            sanitize_log_field(&req.path, 128)
         );
         send_response(
             &mut stream,
@@ -792,31 +857,44 @@ mod tests {
 
     #[test]
     fn test_read_chunked_valid_and_errors() {
+        let deadline = Instant::now() + Duration::from_secs(10);
         let mut cur = Cursor::new(b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".as_slice());
-        assert_eq!(read_chunked(&mut cur).unwrap(), b"hello world");
+        assert_eq!(read_chunked(&mut cur, deadline).unwrap(), b"hello world");
 
         let mut bad_hex = Cursor::new(b"zz\r\n".as_slice());
-        assert_eq!(read_chunked(&mut bad_hex).unwrap_err().0, 400);
+        assert_eq!(read_chunked(&mut bad_hex, deadline).unwrap_err().0, 400);
+
+        // Leading '+' sign in chunk size must be rejected per RFC 9112.
+        let mut signed_hex = Cursor::new(b"+5\r\nhello\r\n0\r\n\r\n".as_slice());
+        assert_eq!(read_chunked(&mut signed_hex, deadline).unwrap_err().0, 400);
 
         let mut eof = Cursor::new(b"".as_slice());
-        assert_eq!(read_chunked(&mut eof).unwrap_err().0, 400);
+        assert_eq!(read_chunked(&mut eof, deadline).unwrap_err().0, 400);
 
         // Huge hex chunk size must return 413 without overflowing out.len() + size.
         let mut overflow = Cursor::new(b"ffffffffffffffff\r\n".as_slice());
-        assert_eq!(read_chunked(&mut overflow).unwrap_err().0, 413);
+        assert_eq!(read_chunked(&mut overflow, deadline).unwrap_err().0, 413);
 
         // Oversized chunk-size line without newline must be rejected before unbounded allocation.
         let oversized_line = vec![b'a'; MAX_CHUNK_LINE_BYTES + 128];
         let mut oversized_cur = Cursor::new(oversized_line.as_slice());
-        assert_eq!(read_chunked(&mut oversized_cur).unwrap_err().0, 400);
+        assert_eq!(
+            read_chunked(&mut oversized_cur, deadline).unwrap_err().0,
+            400
+        );
 
         // Non-empty chunk terminator must be rejected.
         let mut bad_term = Cursor::new(b"5\r\nhelloEXTRA\r\n0\r\n\r\n".as_slice());
-        assert_eq!(read_chunked(&mut bad_term).unwrap_err().0, 400);
+        assert_eq!(read_chunked(&mut bad_term, deadline).unwrap_err().0, 400);
 
         // Multi-line trailers after 0-chunk are drained cleanly.
         let mut with_trailers = Cursor::new(b"2\r\nhi\r\n0\r\nX-Trailer: one\r\n\r\n".as_slice());
-        assert_eq!(read_chunked(&mut with_trailers).unwrap(), b"hi");
+        assert_eq!(read_chunked(&mut with_trailers, deadline).unwrap(), b"hi");
+
+        // Expired deadline returns 408 Request Timeout.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let mut cur_expired = Cursor::new(b"2\r\nhi\r\n0\r\n\r\n".as_slice());
+        assert_eq!(read_chunked(&mut cur_expired, expired).unwrap_err().0, 408);
     }
 
     #[test]
@@ -852,6 +930,61 @@ mod tests {
             resp2.starts_with("HTTP/1.1 400 Bad Request\r\n"),
             "resp={resp2}"
         );
+
+        let dup_te = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            cfg.token
+        );
+        let resp3 = send_raw_http(&cfg, &dup_te);
+        assert!(
+            resp3.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "resp={resp3}"
+        );
+
+        let composite_te = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            cfg.token
+        );
+        let resp4 = send_raw_http(&cfg, &composite_te);
+        assert!(
+            resp4.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "resp={resp4}"
+        );
+
+        let signed_cl = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\nContent-Length: +2\r\n\r\n{{}}",
+            cfg.token
+        );
+        let resp5 = send_raw_http(&cfg, &signed_cl);
+        assert!(
+            resp5.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "resp={resp5}"
+        );
+
+        let dup_auth = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: bad\r\nX-Bridge-Token: {}\r\nContent-Length: 2\r\n\r\n{{}}",
+            cfg.token
+        );
+        let resp6 = send_raw_http(&cfg, &dup_auth);
+        assert!(
+            resp6.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "resp={resp6}"
+        );
+
+        let bad_hdr =
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nMalformedHeaderWithoutColon\r\n\r\n";
+        let resp7 = send_raw_http(&cfg, bad_hdr);
+        assert!(
+            resp7.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "resp={resp7}"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_log_field_strips_control_chars_and_truncates() {
+        assert_eq!(sanitize_log_field("GET", 16), "GET");
+        assert_eq!(sanitize_log_field("/mcp\x1b[31m\0", 32), "/mcp?[31m?");
+        assert_eq!(sanitize_log_field("abcdefghij", 4), "abcd...");
     }
 
     #[test]

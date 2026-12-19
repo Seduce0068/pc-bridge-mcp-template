@@ -1,7 +1,7 @@
 //! Dynamic OpenCode Go model registry and quota cooldown/recovery state.
 //!
 //! Policy:
-//! - Delegation is strictly limited to `opencode-go` and `opencode-go-responses` (fail-closed).
+//! - Delegation is strictly limited to `opencode-go`, `opencode-go-responses`, and `opendesign-go` (fail-closed).
 //! - Free models (`input_price == 0.0 && output_price == 0.0`) default to `enabled: true`
 //!   (`tier: "free"`). Paid or unknown-pricing models default to `enabled: false`.
 //! - Models are loaded from an external JSON catalog (`PC_BRIDGE_DSH_MODELS_FILE`, default
@@ -17,15 +17,20 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_DSH_MODEL: &str = "opencode-go/deepseek-v4.1-flash";
-pub const ALLOWED_DSH_PROVIDERS: &[&str] = &["opencode-go", "opencode-go-responses"];
+pub const ALLOWED_DSH_PROVIDERS: &[&str] =
+    &["opencode-go", "opencode-go-responses", "opendesign-go"];
 
 const COOLDOWN_BASE_SECS: u64 = 300; // 5 minutes
 const COOLDOWN_MAX_SECS: u64 = 21_600; // 6 hours
 const MAX_REASON_CHARS: usize = 240;
+/// Maximum age of a persisted `half_open` probe before it is treated as stale
+/// (e.g. after a server crash or restart) and reclaimed by the next caller.
+pub const PROBE_STALE_SECS: u64 = 1_860;
 
 fn health_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -118,6 +123,7 @@ pub struct ModelHealthEntry {
     pub last_failure_at_unix_secs: Option<u64>,
     pub last_success_at_unix_secs: Option<u64>,
     pub half_open_probe_in_flight: bool,
+    pub half_open_probe_started_at_unix_secs: Option<u64>,
 }
 
 impl ModelHealthEntry {
@@ -409,7 +415,22 @@ fn truncate_reason(raw: &str) -> String {
     out
 }
 
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to access DSH health file through symlink ({})",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn load_health_store(path: &Path) -> HealthStore {
+    if reject_symlink(path).is_err() {
+        return HealthStore::default();
+    }
     let Ok(raw) = fs::read_to_string(path) else {
         return HealthStore::default();
     };
@@ -445,15 +466,73 @@ fn load_health_store(path: &Path) -> HealthStore {
                 .get("half_open_probe_in_flight")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            half_open_probe_started_at_unix_secs: obj
+                .get("half_open_probe_started_at_unix_secs")
+                .and_then(Value::as_u64),
         };
         models.insert(id.clone(), entry);
     }
     HealthStore { models }
 }
 
+fn write_atomic_private_health(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(".dsh-model-health.tmp.{pid}.{nanos}.{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                if let Err(e) = file
+                    .write_all(bytes)
+                    .and_then(|()| file.write_all(b"\n"))
+                    .and_then(|()| file.sync_all())
+                {
+                    drop(file);
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!("failed to write temp DSH health file: {e}"));
+                }
+                return Ok(tmp);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create temp DSH health file: {e}")),
+        }
+    }
+    Err("failed to allocate unique temp DSH health file".to_string())
+}
+
 fn save_health_store(path: &Path, store: &HealthStore) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+    reject_symlink(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| {
+                format!(
+                    "failed to create DSH health dir ({}): {e}",
+                    parent.display()
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
     {
         fs::create_dir_all(parent).map_err(|e| {
             format!(
@@ -475,6 +554,7 @@ fn save_health_store(path: &Path, store: &HealthStore) -> Result<(), String> {
                 "last_failure_at_unix_secs": entry.last_failure_at_unix_secs,
                 "last_success_at_unix_secs": entry.last_success_at_unix_secs,
                 "half_open_probe_in_flight": entry.half_open_probe_in_flight,
+                "half_open_probe_started_at_unix_secs": entry.half_open_probe_started_at_unix_secs,
             }),
         );
     }
@@ -484,29 +564,7 @@ fn save_health_store(path: &Path, store: &HealthStore) -> Result<(), String> {
     }))
     .map_err(|e| format!("failed to serialize DSH health JSON: {e}"))?;
 
-    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp_path).map_err(|e| {
-        format!(
-            "failed to create temp DSH health file ({}): {e}",
-            tmp_path.display()
-        )
-    })?;
-    file.write_all(body.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!(
-                "failed to write temp DSH health file ({}): {e}",
-                tmp_path.display()
-            )
-        })?;
+    let tmp_path = write_atomic_private_health(parent, body.as_bytes())?;
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!(
@@ -596,15 +654,24 @@ fn check_and_reserve_entry(
             }
             entry.status = Some(ModelHealthStatus::HalfOpen);
             entry.half_open_probe_in_flight = true;
+            entry.half_open_probe_started_at_unix_secs = Some(now_unix_secs);
             Ok(true)
         }
         ModelHealthStatus::HalfOpen => {
             if entry.half_open_probe_in_flight {
-                return Err(format!(
-                    "model '{model_id}' is currently running a half_open recovery probe; retry shortly or pick another enabled model"
-                ));
+                let stale = entry
+                    .half_open_probe_started_at_unix_secs
+                    .is_none_or(|started| {
+                        now_unix_secs.saturating_sub(started) >= PROBE_STALE_SECS
+                    });
+                if !stale {
+                    return Err(format!(
+                        "model '{model_id}' is currently running a half_open recovery probe; retry shortly or pick another enabled model"
+                    ));
+                }
             }
             entry.half_open_probe_in_flight = true;
+            entry.half_open_probe_started_at_unix_secs = Some(now_unix_secs);
             Ok(true)
         }
     }
@@ -641,6 +708,7 @@ fn apply_success(store: &mut HealthStore, model_id: &str, now_unix_secs: u64) ->
     entry.consecutive_quota_failures = 0;
     entry.cooldown_until_unix_secs = None;
     entry.half_open_probe_in_flight = false;
+    entry.half_open_probe_started_at_unix_secs = None;
     entry.last_success_at_unix_secs = Some(now_unix_secs);
     true
 }
@@ -652,6 +720,7 @@ fn apply_quota_failure(store: &mut HealthStore, model_id: &str, reason: &str, no
     entry.status = Some(ModelHealthStatus::Cooldown);
     entry.cooldown_until_unix_secs = Some(now_unix_secs.saturating_add(wait));
     entry.half_open_probe_in_flight = false;
+    entry.half_open_probe_started_at_unix_secs = None;
     entry.last_failure_at_unix_secs = Some(now_unix_secs);
     entry.last_failure_reason = Some(truncate_reason(reason));
 }
@@ -660,8 +729,9 @@ fn release_half_open_probe(store: &mut HealthStore, model_id: &str) -> bool {
     let Some(entry) = store.models.get_mut(model_id) else {
         return false;
     };
-    if entry.half_open_probe_in_flight {
+    if entry.half_open_probe_in_flight || entry.half_open_probe_started_at_unix_secs.is_some() {
         entry.half_open_probe_in_flight = false;
+        entry.half_open_probe_started_at_unix_secs = None;
         return true;
     }
     false
@@ -709,6 +779,7 @@ pub fn models_status_json(
                     "cooldown_until_unix_secs": h.cooldown_until_unix_secs,
                     "consecutive_quota_failures": h.consecutive_quota_failures,
                     "half_open_probe_in_flight": h.half_open_probe_in_flight,
+                    "half_open_probe_started_at_unix_secs": h.half_open_probe_started_at_unix_secs,
                     "last_failure_reason": h.last_failure_reason,
                     "last_failure_at_unix_secs": h.last_failure_at_unix_secs,
                     "last_success_at_unix_secs": h.last_success_at_unix_secs,
@@ -811,6 +882,28 @@ mod tests {
 
         let bad_provider = r#"{"models":[{"id":"console-openrouter/foo"}]}"#;
         assert!(parse_catalog_json(bad_provider, "bad").is_err());
+
+        let opendesign_raw = r#"{
+            "default_model": "opencode-go/deepseek-v4.1-flash",
+            "models": [
+                {"id": "opendesign-go/deepseek-v4.1-flash-eco-1214", "enabled": true},
+                {"id": "opendesign-go/deepseek-v4.1-flash-1214"}
+            ]
+        }"#;
+        let od_catalog = parse_catalog_json(opendesign_raw, "opendesign-test").unwrap();
+        assert!(od_catalog.models[0].enabled);
+        assert!(!od_catalog.models[1].enabled);
+        assert!(
+            validate_model_against_catalog(
+                &od_catalog,
+                "opendesign-go/deepseek-v4.1-flash-eco-1214"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_model_against_catalog(&od_catalog, "opendesign-go/deepseek-v4.1-flash-1214")
+                .is_err()
+        );
     }
 
     #[test]
@@ -916,5 +1009,117 @@ mod tests {
         assert!(is_quota_or_rate_limit_error("rate_limit reached"));
         assert!(!is_quota_or_rate_limit_error("unknown option '--patch'"));
         assert!(!is_quota_or_rate_limit_error("syntax error on line 4290"));
+    }
+
+    #[test]
+    fn test_stale_half_open_probe_is_reclaimed_after_restart() {
+        let catalog_path = temp_path("stale-probe-catalog");
+        let health_path = temp_path("stale-probe-health");
+
+        // Trigger cooldown at t=1000 -> until t=1300.
+        record_outcome(
+            &health_path,
+            DEFAULT_DSH_MODEL,
+            false,
+            "HTTP 429 quota exceeded",
+            false,
+            1_000,
+        );
+        // Acquire probe at t=1300 and simulate process crash by disarming guard without recording outcome.
+        let (_, mut probe) =
+            resolve_and_reserve_model(&catalog_path, &health_path, None, 1_300).unwrap();
+        probe.as_mut().unwrap().disarm();
+        drop(probe);
+
+        // Fresh probe still blocks concurrent callers before PROBE_STALE_SECS.
+        let err = resolve_and_reserve_model(
+            &catalog_path,
+            &health_path,
+            None,
+            1_300 + PROBE_STALE_SECS - 1,
+        )
+        .unwrap_err();
+        assert!(err.contains("half_open"));
+
+        // Once PROBE_STALE_SECS elapses, the stale probe is reclaimed cleanly.
+        let (_, probe2) =
+            resolve_and_reserve_model(&catalog_path, &health_path, None, 1_300 + PROBE_STALE_SECS)
+                .unwrap();
+        assert!(probe2.is_some());
+        drop(probe2);
+
+        // Legacy persisted entry with half_open_probe_in_flight=true and no timestamp is also reclaimed.
+        fs::write(
+            &health_path,
+            format!(
+                r#"{{"version":1,"models":{{"{DEFAULT_DSH_MODEL}":{{"status":"half_open","consecutive_quota_failures":1,"half_open_probe_in_flight":true}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let (_, probe3) =
+            resolve_and_reserve_model(&catalog_path, &health_path, None, 5_000).unwrap();
+        assert!(probe3.is_some());
+        drop(probe3);
+
+        let _ = fs::remove_file(&health_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_health_store_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+        let target = temp_path("symlink-target");
+        let link = temp_path("symlink-health");
+        fs::write(&target, "keep").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let err = save_health_store(&link, &HealthStore::default()).unwrap_err();
+        assert!(err.contains("symlink"), "err={err}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
+    }
+
+    #[test]
+    fn test_quota_failure_reason_redacts_secrets_before_persisting() {
+        let catalog_path = temp_path("redact-catalog");
+        let health_path = temp_path("redact-health");
+        let cfg = crate::security::Config {
+            token: "super-secret-bridge-token".to_string(),
+            ..crate::security::Config::test_default()
+        };
+        let raw_err = "HTTP 429 quota exceeded: Bearer topsecret123 api_key=mykey999 token=super-secret-bridge-token";
+        let safe_err = crate::security::redact_secrets(raw_err, &cfg);
+        record_outcome(
+            &health_path,
+            DEFAULT_DSH_MODEL,
+            false,
+            &safe_err,
+            false,
+            1_000,
+        );
+
+        let persisted = fs::read_to_string(&health_path).unwrap();
+        assert!(
+            !persisted.contains("topsecret123"),
+            "leaked bearer: {persisted}"
+        );
+        assert!(
+            !persisted.contains("mykey999"),
+            "leaked api_key: {persisted}"
+        );
+        assert!(
+            !persisted.contains("super-secret-bridge-token"),
+            "leaked bridge token: {persisted}"
+        );
+        let status = models_status_json(&catalog_path, &health_path, 1_001).unwrap();
+        let reason = status["models"][0]["health"]["last_failure_reason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("[REDACTED]"));
+        assert!(!reason.contains("topsecret123"));
+
+        let _ = fs::remove_file(&health_path);
     }
 }

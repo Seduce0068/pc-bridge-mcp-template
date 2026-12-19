@@ -445,7 +445,7 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
         let shutting_down = shutdown.load(Ordering::Relaxed) || crate::dsh_jobs::is_shutting_down();
         let roots_ok = config.allowed_roots.iter().all(|p| p.is_dir());
         let audit_log_failures = crate::security::audit_log_failure_count();
-        let running_jobs = crate::dsh_jobs::running_jobs_count();
+        let running_jobs = crate::dsh_jobs::running_all_jobs_count();
         let active_connections = active_connection_count();
         let uptime_secs = server_uptime_secs();
         let version = env!("CARGO_PKG_VERSION");
@@ -762,6 +762,8 @@ mod tests {
             token: "test-http-token-12345".to_string(),
             audit_log_path: PathBuf::from("/tmp/pc-bridge-http-test-audit.jsonl"),
             hub_root: PathBuf::from("/tmp/pc-bridge-http-test-hub"),
+            dsh_models_file: PathBuf::from("/tmp/pc-bridge-http-test-dsh-models.json"),
+            dsh_model_health_file: PathBuf::from("/tmp/pc-bridge-http-test-dsh-model-health.json"),
             ..Config::test_default()
         }
     }

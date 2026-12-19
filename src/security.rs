@@ -34,6 +34,7 @@ impl DangerFullAccessPolicy {
 pub struct ToolPolicy {
     pub allow_actions: bool,
     pub danger_full_access: DangerFullAccessPolicy,
+    pub allow_agy_auto: bool,
 }
 
 impl ToolPolicy {
@@ -52,6 +53,7 @@ pub struct Config {
     pub allowed_roots: Vec<PathBuf>,
     pub allow_actions: bool,
     pub allow_danger_full_access: bool,
+    pub allow_agy_auto: bool,
     pub max_concurrent_dsh_jobs: usize,
     pub notify_on_job_finish: bool,
     pub adb_model: String,
@@ -60,6 +62,8 @@ pub struct Config {
     pub ntfy_topic: Option<String>,
     pub audit_log_path: PathBuf,
     pub hub_root: PathBuf,
+    pub dsh_models_file: PathBuf,
+    pub dsh_model_health_file: PathBuf,
 }
 
 fn parse_bool_env(key: &str) -> bool {
@@ -150,6 +154,7 @@ impl Config {
 
         let allow_actions = parse_bool_env("PC_BRIDGE_ALLOW_ACTIONS");
         let allow_danger_full_access = parse_bool_env("PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS");
+        let allow_agy_auto = parse_bool_env("PC_BRIDGE_ALLOW_AGY_AUTO");
         let notify_on_job_finish = env::var("PC_BRIDGE_NOTIFY_ON_JOB_FINISH")
             .ok()
             .map(|v| {
@@ -198,6 +203,14 @@ impl Config {
             .filter(|value| !value.is_empty())
             .map(|value| expand_tilde(&value, &home))
             .unwrap_or_else(|| home.join("agent-hub"));
+        let dsh_models_file = match env::var("PC_BRIDGE_DSH_MODELS_FILE") {
+            Ok(p) if !p.trim().is_empty() => expand_tilde(p.trim(), &home),
+            _ => home.join(".config/pc-bridge-mcp/dsh-models.json"),
+        };
+        let dsh_model_health_file = match env::var("PC_BRIDGE_DSH_MODEL_HEALTH_FILE") {
+            Ok(p) if !p.trim().is_empty() => expand_tilde(p.trim(), &home),
+            _ => home.join(".config/pc-bridge-mcp/dsh-model-health.json"),
+        };
 
         Ok(Self {
             bind,
@@ -205,6 +218,7 @@ impl Config {
             allowed_roots,
             allow_actions,
             allow_danger_full_access,
+            allow_agy_auto,
             max_concurrent_dsh_jobs,
             notify_on_job_finish,
             adb_model,
@@ -213,6 +227,8 @@ impl Config {
             ntfy_topic,
             audit_log_path,
             hub_root,
+            dsh_models_file,
+            dsh_model_health_file,
         })
     }
 
@@ -224,19 +240,21 @@ impl Config {
         ToolPolicy {
             allow_actions: self.allow_actions,
             danger_full_access: self.danger_full_access_policy(),
+            allow_agy_auto: self.allow_agy_auto,
         }
     }
 
     /// Non-secret single-line startup summary for operational logs.
     pub fn startup_banner(&self) -> String {
         format!(
-            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, allow_actions={}, allow_danger_full_access={}, max_concurrent_dsh_jobs={}, ntfy_configured={})",
+            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, max_concurrent_dsh_jobs={}, ntfy_configured={})",
             env!("CARGO_PKG_VERSION"),
             env!("PC_BRIDGE_GIT_SHA"),
             self.bind,
             self.allowed_roots.len(),
             self.allow_actions,
             self.allow_danger_full_access,
+            self.allow_agy_auto,
             self.max_concurrent_dsh_jobs,
             self.ntfy_topic.is_some(),
         )
@@ -260,6 +278,7 @@ impl Config {
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions: false,
             allow_danger_full_access: false,
+            allow_agy_auto: false,
             max_concurrent_dsh_jobs: DEFAULT_MAX_CONCURRENT_DSH_JOBS,
             notify_on_job_finish: false,
             adb_model: "TEST-MODEL".to_string(),
@@ -268,6 +287,8 @@ impl Config {
             ntfy_topic: None,
             audit_log_path: PathBuf::from("/tmp/pc-bridge-mcp-test-audit.jsonl"),
             hub_root: PathBuf::from("/tmp/pc-bridge-mcp-test-hub"),
+            dsh_models_file: PathBuf::from("/tmp/pc-bridge-mcp-test-dsh-models.json"),
+            dsh_model_health_file: PathBuf::from("/tmp/pc-bridge-mcp-test-dsh-model-health.json"),
         }
     }
 }
@@ -1029,6 +1050,8 @@ mod tests {
             ntfy_topic: Some("private-topic-xyz".to_string()),
             audit_log_path: PathBuf::from("/tmp/audit.jsonl"),
             hub_root: PathBuf::from("/tmp/hub"),
+            dsh_models_file: PathBuf::from("/tmp/pc-bridge-mcp-test-dsh-models.json"),
+            dsh_model_health_file: PathBuf::from("/tmp/pc-bridge-mcp-test-dsh-model-health.json"),
             ..Config::test_default()
         };
 

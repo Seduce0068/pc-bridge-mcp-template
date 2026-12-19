@@ -168,10 +168,17 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
                     && tool_definitions(policy.with_actions_enabled())
                         .iter()
                         .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(name));
+                let is_agy_tool = !policy.allow_agy_auto
+                    && matches!(
+                        name,
+                        "pc.agy_run_start" | "pc.agy_run_status" | "pc.agy_run_cancel"
+                    );
                 let err_msg = if let Some(msg) = removed_tool_migration_message(name) {
                     format!("{name}: {msg}")
                 } else if is_action_tool {
                     "action disabled (Phase 1)".to_string()
+                } else if is_agy_tool {
+                    crate::dsh_jobs::AGY_AUTO_DISABLED_ERROR.to_string()
                 } else {
                     format!("tool not allowed: {name}")
                 };
@@ -278,7 +285,7 @@ mod tests {
         match handle_payload(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &cfg) {
             McpOutcome::Json(v) => {
                 let tools = v["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 13);
+                assert_eq!(tools.len(), 14);
             }
             McpOutcome::AcceptedEmpty => panic!("expected json"),
         }
@@ -397,7 +404,7 @@ mod tests {
         ) {
             McpOutcome::Json(v) => {
                 let tools = v["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 22);
+                assert_eq!(tools.len(), 23);
                 let start_tool = tools
                     .iter()
                     .find(|t| t["name"] == "pc.dsh_run_start")
@@ -590,6 +597,63 @@ mod tests {
                 );
             }
             McpOutcome::AcceptedEmpty => panic!("expected invalid request error"),
+        }
+    }
+
+    #[test]
+    fn test_agy_tools_gated_by_allow_agy_auto() {
+        let cfg_off = Config {
+            allow_actions: true,
+            allow_agy_auto: false,
+            ..test_cfg()
+        };
+        match handle_payload(
+            r#"{"jsonrpc":"2.0","id":50,"method":"tools/list"}"#,
+            &cfg_off,
+        ) {
+            McpOutcome::Json(v) => {
+                let tools = v["result"]["tools"].as_array().unwrap();
+                assert!(!tools.iter().any(|t| t["name"] == "pc.agy_run_start"));
+                assert!(!tools.iter().any(|t| t["name"] == "pc.agy_run_status"));
+                assert!(!tools.iter().any(|t| t["name"] == "pc.agy_run_cancel"));
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected json"),
+        }
+        let call_off = json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": { "name": "pc.agy_run_start", "arguments": { "prompt": "hi" } }
+        })
+        .to_string();
+        match handle_payload(&call_off, &cfg_off) {
+            McpOutcome::Json(v) => {
+                assert_eq!(v["error"]["code"], -32601);
+                assert_eq!(
+                    v["error"]["message"],
+                    crate::dsh_jobs::AGY_AUTO_DISABLED_ERROR
+                );
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected json"),
+        }
+
+        let cfg_on = Config {
+            allow_actions: true,
+            allow_agy_auto: true,
+            ..test_cfg()
+        };
+        match handle_payload(
+            r#"{"jsonrpc":"2.0","id":52,"method":"tools/list"}"#,
+            &cfg_on,
+        ) {
+            McpOutcome::Json(v) => {
+                let tools = v["result"]["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 26);
+                assert!(tools.iter().any(|t| t["name"] == "pc.agy_run_start"));
+                assert!(tools.iter().any(|t| t["name"] == "pc.agy_run_status"));
+                assert!(tools.iter().any(|t| t["name"] == "pc.agy_run_cancel"));
+            }
+            McpOutcome::AcceptedEmpty => panic!("expected json"),
         }
     }
 }

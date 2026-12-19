@@ -240,7 +240,24 @@ impl JobRegistry {
     }
 }
 
+pub const MAX_CONCURRENT_AGY_JOBS: usize = 1;
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-medium";
+#[cfg(test)]
+pub const ALLOWED_DSH_MODELS: &[&str] = &[
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/beam-contributor",
+    "opencode-go-responses/iceman-contributor-free",
+    "opencode-go-responses/subq-savant-1.4-free",
+];
+pub const AGY_AUTO_DISABLED_ERROR: &str =
+    "pc.agy_run_* is disabled (set PC_BRIDGE_ALLOW_AGY_AUTO=true to enable)";
+
 fn global_registry() -> &'static Mutex<JobRegistry> {
+    static REGISTRY: OnceLock<Mutex<JobRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(JobRegistry::new()))
+}
+
+fn agy_registry() -> &'static Mutex<JobRegistry> {
     static REGISTRY: OnceLock<Mutex<JobRegistry>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(JobRegistry::new()))
 }
@@ -252,11 +269,117 @@ fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn next_job_id() -> String {
+    next_job_id_with_prefix("dsh")
+}
+
+fn next_job_id_with_prefix(prefix: &str) -> String {
     static SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let secs = current_unix_secs();
-    format!("dsh-{secs}-{seq}")
+    format!("{prefix}-{secs}-{seq}")
+}
+
+pub fn validate_agy_model(raw: &str) -> Result<String, String> {
+    let model = raw.trim();
+    if model.is_empty() || model.len() > 80 {
+        return Err("model must be 1..=80 characters".to_string());
+    }
+    let allowed = model == DEFAULT_AGY_MODEL
+        || model == "claude-opus-5-5-high"
+        || model
+            .strip_prefix("claude-sonnet-5-5-")
+            .is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            });
+    if !allowed {
+        return Err(format!(
+            "model '{model}' is not in AGY allowlist (allowed: {DEFAULT_AGY_MODEL}, claude-opus-5-5-high, claude-sonnet-5-5-*)"
+        ));
+    }
+    Ok(model.to_string())
+}
+
+#[cfg(test)]
+pub fn validate_dsh_model(raw: &str) -> Result<(&'static str, &'static str), String> {
+    let model = raw.trim();
+    if model.is_empty() || model.len() > 120 {
+        return Err("model must be 1..=120 characters".to_string());
+    }
+    let Some(matched) = ALLOWED_DSH_MODELS.iter().copied().find(|m| *m == model) else {
+        return Err(format!(
+            "model '{model}' is not in DSH allowlist (allowed: {})",
+            ALLOWED_DSH_MODELS.join(", ")
+        ));
+    };
+    matched
+        .split_once('/')
+        .ok_or_else(|| format!("invalid DSH model entry: {matched}"))
+}
+
+pub struct TempFileGuard {
+    path: PathBuf,
+}
+
+impl TempFileGuard {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub fn write_dsh_model_patch(provider: &str, model: &str) -> Result<TempFileGuard, String> {
+    static PATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = env::temp_dir().join(format!("pc-bridge-dsh-model-{pid}-{nanos}-{seq}.yml"));
+
+    let entry = json!({
+        "id": "agent-default-model",
+        "config": {
+            "provider": provider,
+            "model": model,
+        }
+    });
+    let body = format!("- {entry}\n");
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| format!("failed to create temp DSH patch file: {e}"))?;
+    let guard = TempFileGuard { path };
+    file.write_all(body.as_bytes())
+        .map_err(|e| format!("failed to write temp DSH patch file: {e}"))?;
+    Ok(guard)
+}
+
+fn resolve_agy_program() -> String {
+    if let Some(home) = env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join(".gemini/bin/agy");
+        if candidate.is_file() {
+            return candidate.display().to_string();
+        }
+    }
+    "agy".to_string()
 }
 
 // Async DSH job tools (`pc.dsh_run_start`, `pc.dsh_run_status`, `pc.dsh_run_cancel`)
@@ -423,6 +546,13 @@ struct SpawnSpec {
     set_node_options: bool,
     notify_config: Option<Config>,
     lease_config: Option<Config>,
+}
+
+#[derive(Debug)]
+struct ModelHealthHook {
+    health_path: PathBuf,
+    model_id: String,
+    probe_guard: Option<crate::dsh_models::ProbeReservationGuard>,
 }
 
 struct AutoLeaseGuard {
@@ -707,14 +837,28 @@ fn shutdown_jobs_in_registry(registry: &Mutex<JobRegistry>, grace: Duration) -> 
 }
 
 pub(crate) fn shutdown_all_running_jobs(grace: Duration) -> ShutdownReport {
-    shutdown_jobs_in_registry(global_registry(), grace)
+    let dsh = shutdown_jobs_in_registry(global_registry(), grace);
+    let agy = shutdown_jobs_in_registry(agy_registry(), grace);
+    let mut still_running = dsh.still_running;
+    still_running.extend(agy.still_running);
+    ShutdownReport {
+        requested: dsh.requested + agy.requested,
+        stopped: dsh.stopped + agy.stopped,
+        still_running,
+        remaining_in_flight_spawns: dsh.remaining_in_flight_spawns + agy.remaining_in_flight_spawns,
+    }
 }
 
 pub(crate) fn is_shutting_down() -> bool {
-    global_registry()
+    let dsh_down = global_registry()
         .lock()
         .map(|reg| reg.shutting_down)
-        .unwrap_or(true)
+        .unwrap_or(true);
+    let agy_down = agy_registry()
+        .lock()
+        .map(|reg| reg.shutting_down)
+        .unwrap_or(true);
+    dsh_down || agy_down
 }
 
 pub(crate) fn running_jobs_count() -> usize {
@@ -722,6 +866,15 @@ pub(crate) fn running_jobs_count() -> usize {
         .lock()
         .map(|reg| reg.running_count())
         .unwrap_or(0)
+}
+
+pub(crate) fn running_all_jobs_count() -> usize {
+    let dsh = running_jobs_count();
+    let agy = agy_registry()
+        .lock()
+        .map(|reg| reg.running_count())
+        .unwrap_or(0);
+    dsh + agy
 }
 
 fn prompt_summary_from_stdin(data: &[u8]) -> String {
@@ -745,15 +898,54 @@ fn add_dirs_from_args(args: &[String]) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(test)]
 fn spawn_job_in_registry(
     registry: &Mutex<JobRegistry>,
     spec: SpawnSpec,
     max_concurrent_jobs: usize,
 ) -> Result<Arc<JobRecord>, String> {
+    spawn_job_in_registry_with_meta(registry, spec, max_concurrent_jobs, "dsh", None, None)
+}
+
+fn spawn_job_in_registry_with_meta(
+    registry: &Mutex<JobRegistry>,
+    spec: SpawnSpec,
+    max_concurrent_jobs: usize,
+    job_prefix: &'static str,
+    prompt_summary_override: Option<String>,
+    lease_ref_override: Option<String>,
+) -> Result<Arc<JobRecord>, String> {
+    spawn_job_in_registry_full(
+        registry,
+        spec,
+        max_concurrent_jobs,
+        job_prefix,
+        prompt_summary_override,
+        lease_ref_override,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_job_in_registry_full(
+    registry: &Mutex<JobRegistry>,
+    spec: SpawnSpec,
+    max_concurrent_jobs: usize,
+    job_prefix: &'static str,
+    prompt_summary_override: Option<String>,
+    lease_ref_override: Option<String>,
+    temp_patch: Option<TempFileGuard>,
+    model_health: Option<ModelHealthHook>,
+) -> Result<Arc<JobRecord>, String> {
     // Phase 1 (short lock): reserve a slot, then release the registry lock
     // before spawning so a slow spawn/stdin write cannot block other jobs.
     // The reservation guard frees the slot on any early return (RAII).
-    let record_add_dirs = add_dirs_from_args(&spec.args);
+    let record_add_dirs = if job_prefix == "dsh" {
+        add_dirs_from_args(&spec.args)
+    } else {
+        Vec::new()
+    };
     let mut write_paths = Vec::new();
     if is_write_permission_mode(&spec.permission_mode) {
         write_paths.push(spec.cwd.clone());
@@ -764,14 +956,15 @@ fn spawn_job_in_registry(
         }
     }
     let mut reservation = reserve_slot(registry, max_concurrent_jobs, &write_paths)?;
-    let job_id = next_job_id();
+    let job_id = next_job_id_with_prefix(job_prefix);
     let mut auto_leases: Vec<AutoLeaseGuard> = Vec::new();
     let mut lease_resource_key: Option<String> = None;
     if !write_paths.is_empty()
         && let Some(ref cfg) = spec.lease_config
     {
-        let holder = format!("dsh:{job_id}");
-        let reference = format!("dsh_run_start ({})", spec.permission_mode);
+        let holder = format!("{job_prefix}:{job_id}");
+        let reference = lease_ref_override
+            .unwrap_or_else(|| format!("{job_prefix}_run_start ({})", spec.permission_mode));
         let ttl = spec.timeout_secs.saturating_add(60);
         let mut seen_keys = Vec::new();
         for dir in &write_paths {
@@ -820,7 +1013,7 @@ fn spawn_job_in_registry(
     if let Some(mut stdin) = child.stdin.take()
         && let Err(e) = stdin.write_all(&spec.stdin_data)
     {
-        eprintln!("WARN: pc-bridge-mcp dsh job {job_id} stdin write error: {e}");
+        eprintln!("WARN: pc-bridge-mcp {job_prefix} job {job_id} stdin write error: {e}");
     }
 
     let stdout_pipe = match child.stdout.take() {
@@ -848,7 +1041,8 @@ fn spawn_job_in_registry(
     let stderr = Arc::new(Mutex::new(StreamBuf::new()));
     let cancel_requested = Arc::new(AtomicBool::new(false));
 
-    let record_prompt_summary = prompt_summary_from_stdin(&spec.stdin_data);
+    let record_prompt_summary =
+        prompt_summary_override.unwrap_or_else(|| prompt_summary_from_stdin(&spec.stdin_data));
     let record = Arc::new(JobRecord {
         id: job_id.clone(),
         cwd: spec.cwd,
@@ -870,7 +1064,7 @@ fn spawn_job_in_registry(
     // If shutdown started during Phase 2, abort and terminate the child group.
     publish_job_in_registry(registry, &record, &mut reservation, &mut child)?;
     eprintln!(
-        "INFO: pc-bridge-mcp dsh job {} started (cwd={}, mode={}, timeout={}s)",
+        "INFO: pc-bridge-mcp {job_prefix} job {} started (cwd={}, mode={}, timeout={}s)",
         record.id,
         record.cwd.display(),
         record.permission_mode,
@@ -880,6 +1074,8 @@ fn spawn_job_in_registry(
     let t_out = thread::spawn(move || read_stream_into(stdout_pipe, stdout));
     let t_err = thread::spawn(move || read_stream_into(stderr_pipe, stderr));
 
+    let health_stdout = Arc::clone(&record.stdout);
+    let health_stderr = Arc::clone(&record.stderr);
     let notify_config = spec.notify_config;
     let notify_job_id = record.id.clone();
     let notify_cwd_name = record
@@ -910,7 +1106,10 @@ fn spawn_job_in_registry(
                         break (
                             JobStatus::TimedOut,
                             None,
-                            Some(format!("dsh timed out after {}s", timeout.as_secs())),
+                            Some(format!(
+                                "{job_prefix} timed out after {}s",
+                                timeout.as_secs()
+                            )),
                         );
                     }
                     thread::sleep(Duration::from_millis(100));
@@ -920,7 +1119,7 @@ fn spawn_job_in_registry(
                     break (
                         JobStatus::Failed,
                         None,
-                        Some(format!("wait failed for dsh: {e}")),
+                        Some(format!("wait failed for {job_prefix}: {e}")),
                     );
                 }
             }
@@ -935,6 +1134,7 @@ fn spawn_job_in_registry(
         for mut lease in auto_leases {
             lease.release();
         }
+        drop(temp_patch);
 
         // On normal exit, drain pipes before marking terminal so callers see full output.
         // On cancel/timeout, mark terminal immediately so grandchild-held pipes cannot stall status.
@@ -947,7 +1147,7 @@ fn spawn_job_in_registry(
                 st.error = err_msg;
             }
             eprintln!(
-                "INFO: pc-bridge-mcp dsh job {job_id} finished (status={}, exit_code={exit_code:?}, elapsed={elapsed}s)",
+                "INFO: pc-bridge-mcp {job_prefix} job {job_id} finished (status={}, exit_code={exit_code:?}, elapsed={elapsed}s)",
                 final_status.as_str()
             );
         };
@@ -962,9 +1162,38 @@ fn spawn_job_in_registry(
             let _ = t_err.join();
         }
 
+        if let Some(mut hook) = model_health {
+            let succeeded = final_status == JobStatus::Completed && exit_code == Some(0);
+            let mut combined = String::new();
+            if !succeeded {
+                if let Ok(err_buf) = health_stderr.lock() {
+                    combined.push_str(&String::from_utf8_lossy(&err_buf.bytes));
+                }
+                if let Ok(out_buf) = health_stdout.lock() {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&String::from_utf8_lossy(&out_buf.bytes));
+                }
+            }
+            let was_probe = hook.probe_guard.is_some();
+            if let Some(ref mut g) = hook.probe_guard {
+                g.disarm();
+            }
+            crate::dsh_models::record_outcome(
+                &hook.health_path,
+                &hook.model_id,
+                succeeded,
+                &combined,
+                was_probe,
+                crate::dsh_models::current_unix_secs(),
+            );
+        }
+
         if let Some(cfg) = notify_config {
             let elapsed = started_at.elapsed().as_secs();
-            let title = format!("DSH {} ({})", final_status.as_str(), notify_cwd_name);
+            let label = job_prefix.to_ascii_uppercase();
+            let title = format!("{label} {} ({})", final_status.as_str(), notify_cwd_name);
             let exit_part = exit_code.map(|c| format!(" exit={c}")).unwrap_or_default();
             let body = format!("{notify_job_id} | {elapsed}s{exit_part}");
             thread::spawn(move || {
@@ -1023,21 +1252,59 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         }
     }
 
-    let mut cmd_args = vec![
-        "--profile".to_string(),
-        "headless".to_string(),
+    let requested_model = match args.get("model") {
+        Some(v) if !v.is_null() => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "parameter 'model' must be a string".to_string())?;
+            Some(raw)
+        }
+        _ => None,
+    };
+    let (resolved_model, probe_guard) = crate::dsh_models::resolve_and_reserve_model(
+        &config.dsh_models_file,
+        &config.dsh_model_health_file,
+        requested_model,
+        crate::dsh_models::current_unix_secs(),
+    )?;
+    let model_health_hook = Some(ModelHealthHook {
+        health_path: config.dsh_model_health_file.clone(),
+        model_id: resolved_model.id.clone(),
+        probe_guard,
+    });
+    let needs_patch =
+        requested_model.is_some() || resolved_model.id != crate::dsh_models::DEFAULT_DSH_MODEL;
+    let selected_model = if needs_patch {
+        let guard = write_dsh_model_patch(&resolved_model.provider, &resolved_model.model)?;
+        Some(guard)
+    } else {
+        None
+    };
+
+    let mut cmd_args = vec!["--profile".to_string(), "headless".to_string()];
+    // Launcher flags like `--patch` must precede profile app args (`--permission-mode`, etc.).
+    let temp_patch = match selected_model {
+        Some(guard) => {
+            cmd_args.push("--patch".to_string());
+            cmd_args.push(guard.path().display().to_string());
+            Some(guard)
+        }
+        None => None,
+    };
+    let response_model = resolved_model.id.clone();
+    cmd_args.extend([
         "--permission-mode".to_string(),
         permission_mode.to_string(),
         "--approval-policy".to_string(),
         "never".to_string(),
-    ];
+    ]);
     for dir in &add_dirs {
         cmd_args.push("--add-dir".to_string());
         cmd_args.push(dir.display().to_string());
     }
     cmd_args.push("-".to_string());
 
-    let record = spawn_job_in_registry(
+    let record = spawn_job_in_registry_full(
         global_registry(),
         SpawnSpec {
             program: "dsh".to_string(),
@@ -1051,12 +1318,18 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
             lease_config: is_write_permission_mode(permission_mode).then(|| config.clone()),
         },
         config.max_concurrent_dsh_jobs,
+        "dsh",
+        None,
+        None,
+        temp_patch,
+        model_health_hook,
     )?;
 
     Ok(json!({
         "job_id": record.id,
         "status": JobStatus::Running.as_str(),
         "cwd": cwd.display().to_string(),
+        "model": response_model,
         "permission_mode": permission_mode,
         "timeout_secs": timeout_secs,
         "lease_resource_key": record.lease_resource_key,
@@ -1290,6 +1563,82 @@ pub fn dsh_run_cancel(args: &Value, config: &Config) -> Result<String, String> {
     dsh_run_cancel_in_registry(global_registry(), args)
 }
 
+fn require_agy_auto_enabled(config: &Config) -> Result<(), String> {
+    require_actions_enabled(config)?;
+    if !config.allow_agy_auto {
+        return Err(AGY_AUTO_DISABLED_ERROR.to_string());
+    }
+    Ok(())
+}
+
+pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
+    require_agy_auto_enabled(config)?;
+
+    let prompt = args
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing string parameter: prompt".to_string())?
+        .trim();
+    if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT_CHARS {
+        return Err(format!("prompt must be 1..={MAX_PROMPT_CHARS} characters"));
+    }
+
+    let cwd = resolve_dsh_cwd(args, &config.allowed_roots)?;
+    let model_raw = args
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(DEFAULT_AGY_MODEL);
+    let model = validate_agy_model(model_raw)?;
+    let timeout_secs = parse_timeout_secs(args)?;
+
+    let summary = prompt_summary_from_stdin(prompt.as_bytes());
+    let cmd_args = vec![
+        "-p".to_string(),
+        prompt.to_string(),
+        "--model".to_string(),
+        model.clone(),
+    ];
+
+    let record = spawn_job_in_registry_with_meta(
+        agy_registry(),
+        SpawnSpec {
+            program: resolve_agy_program(),
+            args: cmd_args,
+            cwd: cwd.clone(),
+            stdin_data: Vec::new(),
+            permission_mode: PermissionMode::DEFAULT.as_str().to_string(),
+            timeout_secs,
+            set_node_options: false,
+            notify_config: config.notify_on_job_finish.then(|| config.clone()),
+            lease_config: Some(config.clone()),
+        },
+        MAX_CONCURRENT_AGY_JOBS,
+        "agy",
+        Some(summary),
+        Some(format!("agy_run_start ({model})")),
+    )?;
+
+    Ok(json!({
+        "job_id": record.id,
+        "status": JobStatus::Running.as_str(),
+        "cwd": cwd.display().to_string(),
+        "model": model,
+        "timeout_secs": timeout_secs,
+        "lease_resource_key": record.lease_resource_key,
+    })
+    .to_string())
+}
+
+pub fn agy_run_status(args: &Value, config: &Config) -> Result<String, String> {
+    require_agy_auto_enabled(config)?;
+    dsh_run_status_in_registry(agy_registry(), args, config)
+}
+
+pub fn agy_run_cancel(args: &Value, config: &Config) -> Result<String, String> {
+    require_agy_auto_enabled(config)?;
+    dsh_run_cancel_in_registry(agy_registry(), args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1346,6 +1695,10 @@ mod tests {
             allow_danger_full_access: danger_policy.is_allowed(),
             audit_log_path: PathBuf::from("/tmp/pc-bridge-dsh-test-audit.jsonl"),
             hub_root: PathBuf::from("/tmp/pc-bridge-dsh-test-hub"),
+            dsh_models_file: PathBuf::from("/tmp/pc-bridge-dsh_jobs-test-dsh-models.json"),
+            dsh_model_health_file: PathBuf::from(
+                "/tmp/pc-bridge-dsh_jobs-test-dsh-model-health.json",
+            ),
             ..Config::test_default()
         }
     }
@@ -2108,6 +2461,7 @@ mod tests {
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions: false,
             allow_danger_full_access: false,
+            allow_agy_auto: false,
             max_concurrent_dsh_jobs: 4,
             notify_on_job_finish: false,
             adb_model: "TEST".to_string(),
@@ -2116,6 +2470,10 @@ mod tests {
             ntfy_topic: None,
             audit_log_path: PathBuf::from("/tmp/pc-bridge-test-audit.jsonl"),
             hub_root: PathBuf::from("/tmp/pc-bridge-test-hub"),
+            dsh_models_file: PathBuf::from("/tmp/pc-bridge-dsh_jobs-test-dsh-models.json"),
+            dsh_model_health_file: PathBuf::from(
+                "/tmp/pc-bridge-dsh_jobs-test-dsh-model-health.json",
+            ),
         };
         for err in [
             dsh_run_start(&json!({ "prompt": "hi" }), &cfg).unwrap_err(),
@@ -2620,5 +2978,208 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(work.parent().unwrap());
+    }
+
+    #[test]
+    fn test_validate_agy_model_allowlist() {
+        assert_eq!(
+            validate_agy_model("gemini-4-neon-medium").unwrap(),
+            "gemini-4-neon-medium"
+        );
+        assert_eq!(
+            validate_agy_model("  claude-opus-5-5-high  ").unwrap(),
+            "claude-opus-5-5-high"
+        );
+        assert_eq!(
+            validate_agy_model("claude-sonnet-5-5-medium").unwrap(),
+            "claude-sonnet-5-5-medium"
+        );
+        assert!(validate_agy_model("").is_err());
+        assert!(validate_agy_model("claude-sonnet-5-5-").is_err());
+        assert!(validate_agy_model("claude-sonnet-5-5-high;rm -rf /").is_err());
+        assert!(validate_agy_model("gpt-4o").is_err());
+        assert!(validate_agy_model("gemini-4-neon-high").is_err());
+    }
+
+    #[test]
+    fn test_agy_run_start_rejects_disabled_outside_cwd_and_bad_model() {
+        let disabled_cfg = Config {
+            allow_actions: true,
+            allow_agy_auto: false,
+            ..Config::test_default()
+        };
+        let err = agy_run_start(&json!({ "prompt": "hi" }), &disabled_cfg).unwrap_err();
+        assert_eq!(err, AGY_AUTO_DISABLED_ERROR);
+
+        let enabled_cfg = Config {
+            allow_actions: true,
+            allow_agy_auto: true,
+            ..Config::test_default()
+        };
+        let bad_model = agy_run_start(
+            &json!({ "prompt": "hi", "model": "not-allowed-model" }),
+            &enabled_cfg,
+        )
+        .unwrap_err();
+        assert!(bad_model.contains("allowlist"), "err={bad_model}");
+
+        let outside_cwd =
+            agy_run_start(&json!({ "prompt": "hi", "cwd": "/etc" }), &enabled_cfg).unwrap_err();
+        assert!(
+            outside_cwd.to_ascii_lowercase().contains("allowed")
+                || outside_cwd.to_ascii_lowercase().contains("root")
+                || outside_cwd.to_ascii_lowercase().contains("sensitive"),
+            "err={outside_cwd}"
+        );
+    }
+
+    #[test]
+    fn test_agy_registry_enforces_hard_concurrency_cap_one() {
+        let registry = Mutex::new(JobRegistry::new());
+        let first = spawn_job_in_registry_with_meta(
+            &registry,
+            SpawnSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "sleep 5".to_string()],
+                cwd: std::env::temp_dir(),
+                stdin_data: Vec::new(),
+                permission_mode: PermissionMode::DEFAULT.as_str().to_string(),
+                timeout_secs: 30,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: None,
+            },
+            MAX_CONCURRENT_AGY_JOBS,
+            "agy",
+            Some("first agy job".to_string()),
+            Some("agy_run_start (gemini-4-neon-medium)".to_string()),
+        )
+        .expect("first agy job should start");
+        assert!(first.id.starts_with("agy-"), "id={}", first.id);
+
+        let second_res = spawn_job_in_registry_with_meta(
+            &registry,
+            SpawnSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "sleep 5".to_string()],
+                cwd: std::env::temp_dir(),
+                stdin_data: Vec::new(),
+                permission_mode: PermissionMode::DEFAULT.as_str().to_string(),
+                timeout_secs: 30,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: None,
+            },
+            MAX_CONCURRENT_AGY_JOBS,
+            "agy",
+            Some("second agy job".to_string()),
+            Some("agy_run_start (gemini-4-neon-medium)".to_string()),
+        );
+        let second_err = match second_res {
+            Ok(_) => panic!("expected second agy job to be rejected by concurrency cap 1"),
+            Err(e) => e,
+        };
+        assert!(
+            second_err.contains("max 1"),
+            "expected hard concurrency cap error, got: {second_err}"
+        );
+
+        let _ = dsh_run_cancel_in_registry(&registry, &json!({ "job_id": first.id }));
+        let _ = shutdown_jobs_in_registry(&registry, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_agy_prompt_add_dir_token_is_not_parsed_as_add_dir() {
+        let registry = Mutex::new(JobRegistry::new());
+        let job = spawn_job_in_registry_with_meta(
+            &registry,
+            SpawnSpec {
+                program: "sh".to_string(),
+                args: vec![
+                    "-p".to_string(),
+                    "--add-dir".to_string(),
+                    "--model".to_string(),
+                    "gemini-4-neon-medium".to_string(),
+                ],
+                cwd: std::env::temp_dir(),
+                stdin_data: Vec::new(),
+                permission_mode: PermissionMode::ReadOnly.as_str().to_string(),
+                timeout_secs: 30,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: None,
+            },
+            MAX_CONCURRENT_AGY_JOBS,
+            "agy",
+            Some("--add-dir".to_string()),
+            Some("agy_run_start (gemini-4-neon-medium)".to_string()),
+        )
+        .expect("agy job should spawn");
+        assert!(
+            job.add_dirs.is_empty(),
+            "agy prompt '--add-dir' must not be parsed as add_dir: {:?}",
+            job.add_dirs
+        );
+        let _ = shutdown_jobs_in_registry(&registry, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_validate_dsh_model_allowlist() {
+        for allowed in ALLOWED_DSH_MODELS {
+            let (provider, model) = validate_dsh_model(allowed).unwrap();
+            assert!(!provider.is_empty() && !model.is_empty());
+        }
+        assert_eq!(
+            validate_dsh_model("  opencode-go/beam-contributor  ").unwrap(),
+            ("opencode-go", "beam-contributor")
+        );
+        assert_eq!(
+            validate_dsh_model("opencode-go-responses/iceman-contributor-free").unwrap(),
+            ("opencode-go-responses", "iceman-contributor-free")
+        );
+        assert!(validate_dsh_model("").is_err());
+        assert!(validate_dsh_model("console-openrouter/google/gemma-4-31b-it:free").is_err());
+        assert!(validate_dsh_model("opencode-go/hy4-flash").is_err());
+        assert!(validate_dsh_model("opencode-go-responses/muse-ember-1.1-free").is_err());
+        assert!(validate_dsh_model("opencode-go/deepseek-v4.1-flash;rm -rf /").is_err());
+        assert!(validate_dsh_model("unknown/model").is_err());
+    }
+
+    #[test]
+    fn test_write_dsh_model_patch_format_and_cleanup() {
+        let guard = write_dsh_model_patch("opencode-go-responses", "subq-savant-1.4-free").unwrap();
+        let path = guard.path().to_path_buf();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.starts_with("- "));
+        let parsed: Value = serde_json::from_str(content.trim_start_matches("- ").trim()).unwrap();
+        assert_eq!(parsed["id"], "agent-default-model");
+        assert_eq!(parsed["config"]["provider"], "opencode-go-responses");
+        assert_eq!(parsed["config"]["model"], "subq-savant-1.4-free");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(guard);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_dsh_run_start_rejects_disallowed_model() {
+        let cfg = Config {
+            allow_actions: true,
+            ..Config::test_default()
+        };
+        let err = dsh_run_start(
+            &json!({
+                "prompt": "hi",
+                "cwd": std::env::temp_dir().display().to_string(),
+                "model": "opencode-go/hy4-flash"
+            }),
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(err.contains("not in DSH catalog"), "got {err}");
     }
 }

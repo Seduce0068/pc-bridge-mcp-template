@@ -1,6 +1,5 @@
 mod registry;
 mod spawn;
-pub(crate) use spawn::{AGY_ALLOWED_MODELS_SUMMARY, resolve_agy_program};
 
 pub use registry::{AGY_AUTO_DISABLED_ERROR, DEFAULT_AGY_MODEL, JobStatus};
 #[cfg(test)]

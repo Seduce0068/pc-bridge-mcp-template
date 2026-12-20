@@ -36,9 +36,8 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - `PC_BRIDGE_ALLOWED_ROOTS`（**必須**・コロン区切りの許可ディレクトリ）
 - `PC_BRIDGE_ALLOW_ACTIONS`（書き込み・実行系ツールを有効にする場合のみ `true` / `1`）
 - `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS`（既定 `false`。`pc.dsh_run_start` の `permission_mode: "danger-full-access"` を明示許可する場合のみ `true` / `1`）
-- `PC_BRIDGE_ALLOW_AGY_AUTO`（既定 `false`。`pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` の公開（`PC_BRIDGE_ALLOW_ACTIONS=true` も必要）と `pc.quota_status` の `agy usage` 取得を有効化する場合のみ `true` / `1`）
+- `PC_BRIDGE_ALLOW_AGY_AUTO`（既定 `false`。`PC_BRIDGE_ALLOW_ACTIONS=true` と併せて `pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` を明示有効化する場合のみ `true` / `1`）
 - `PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS`（非同期 DSH ジョブの同時実行上限。既定 `10`、許容範囲 `1`〜`32`）
-- `PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS`（非同期 agy ジョブの同時実行上限。既定 `10`、許容範囲 `1`〜`32`）
 - `PC_BRIDGE_NOTIFY_ON_JOB_FINISH`（既定 `true`。非同期 DSH ジョブ終了時のスマホ通知を無効化する場合は `false` / `0`）
 - `PC_BRIDGE_ADB_MODEL`（任意・優先する Android 端末モデル名。未指定時は最初に見つかった実機を選択）
 - `PC_BRIDGE_HA_URL`・`PC_BRIDGE_HA_TOKEN_FILE`・`PC_BRIDGE_NTFY_TOPIC_FILE`
@@ -53,8 +52,6 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | `pc.system_status` | PC の状態 |
 | `pc.list_dir` / `pc.read_file` | 許可ルート内の一覧・読み取り |
 | `pc.git_status` / `pc.git_diff` | git 状態・差分 |
-| `pc.dsh_models` | DSH モデルカタログとクールダウン健全性状態 |
-| `pc.quota_status` | `agy usage`（120秒 TTL キャッシュ・15秒スロットル・single-flight・stderr 破棄）と `pc.dsh_models` 健全性状態を統合返却する読み取り専用ツール（`agy` 取得は `PC_BRIDGE_ALLOW_AGY_AUTO` でゲート） |
 | `phone.status` / `phone.list_files` | Android の状態・ファイル一覧 |
 
 通知・問い合わせ（常時）:
@@ -74,7 +71,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | `hub.claim_acquire` / `hub.claim_renew` / `hub.claim_release` | タスク/PR/レビューの lease 取得・TTL 更新・解放（ハーネス間の重複作業防止） |
 | `phone.open_url` | スマホで URL を開く（https のみ・1024 文字以内） |
 | `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` | DSH ヘッドレスの非同期実行・ポーリング・キャンセル（`read-only` / `workspace-write`、および `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` の場合のみ `danger-full-access`、同時実行上限は既定10件・環境変数で1〜32件、30〜1800秒） |
-| `pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` | 単発 `agy -p` の非同期実行・ポーリング・キャンセル（`PC_BRIDGE_ALLOW_ACTIONS` と `PC_BRIDGE_ALLOW_AGY_AUTO` の両方が `true` の場合のみ公開。同時実行上限は既定10件（`PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS` で1〜32件）、モデルは `gemini-4-neon-{low,medium,high,xhigh}` / `gemini-4-carbon-{low,medium,high,xhigh}` / `claude-opus-5-5-high` / `claude-sonnet-5-5-*` のみ許可、30〜1800秒） |
+| `pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` | 単発 `agy -p` の非同期実行・ポーリング・キャンセル（`PC_BRIDGE_ALLOW_ACTIONS` と `PC_BRIDGE_ALLOW_AGY_AUTO` の両方が `true` の場合のみ公開。同時実行上限は `1` 固定、モデルは `gemini-4-neon-medium` / `claude-opus-5-5-high` / `claude-sonnet-5-5-*` のみ許可、30〜1800秒） |
 
 ## 安全方針
 
@@ -212,12 +209,17 @@ systemctl --user enable --now dsh-task-queue.timer
 `hub.claim_*` の状態は `<hub_root>/state/claims.json` に保存する（`0600`、親ディレクトリ `0700`）。
 
 - **TTL**: 既定 2700 秒、最小 60、最大 14400（`ttl_secs`）。期限切れは読み書き時に破棄
-- **上限**: active 256 件、完了済み冪等履歴 100 件、ファイル 512 KiB
-- **排他**: プロセス内 Mutex + 一時ファイル rename。複数プロセスで同一 store を共有する前提は置かない（単一インスタンス運用）
-- **破損時**: version 不一致・不正レコード・キー不一致は Fail-Closed でエラーになる。`jq . claims.json` で確認し、
+- **上限**: active 256 件、履歴（完了済み冪等レコードおよび `aborted` tombstone）最大 100 件、ファイル 512 KiB（読み書き双方で検証）
+- **冪等性・監査**:
+  - `already_completed` 判定は `(resource_key, idempotency_key)` かつ `outcome == "completed"` にスコープされる（直近 100 件の履歴内）。`aborted` tombstone は監査履歴に残るが再 acquire をブロックしない
+  - `hub.claim_release` で `force: true` を指定した場合、解放者（`released_by`）と `forced: true` を履歴と応答に記録する
+  - 同一 `holder` による再 acquire 時は、省略したメタデータ（`idempotency_key` / `base_sha` / `worktree` / `ref`）を既存 lease から継承する
+  - `hub.claim_list` は `limit`（既定 100、1〜256）で `active` / `completed` それぞれの返却件数を制限し、`*_total` / `*_truncated` を返す
+- **排他**: プロセス内 `Mutex` + OS アドバイザリファイルロック（`<hub_root>/state/.claims.lock`、`0600`、symlink 拒否）+ 一時ファイル `sync_all` & 原子 `rename` により跨プロセス排他を実現する（lock-free CAS ではない）
+- **破損時**: version 不一致（`version == 1` 必須）・不正レコード・型不一致・キー不一致は Fail-Closed でエラーになる。`jq . claims.json` で確認し、
   復旧できない場合はサービス停止後に `mv claims.json claims.json.corrupt-$(date +%Y%m%d%H%M%S)` で退避してから再 acquire する
   （退避すると active lease は失われるため、`hub.claim_list` の結果を先に記録する）
-- **一時ファイル**: `.claims.json.tmp.*` は 1 時間経過後、次回保存時に回収される
+- **一時ファイル**: `.claims.json.tmp.*` は 1 時間経過後、起動時および次回保存時に回収される
 
 ## 開発
 

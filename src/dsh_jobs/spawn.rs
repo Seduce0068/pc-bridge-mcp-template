@@ -14,29 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const AGY_ALLOWED_MODELS_SUMMARY: &[&str] = &[
-    "gemini-4-neon-{low,medium,high,xhigh}",
-    "gemini-4-carbon-{low,medium,high,xhigh}",
-    "claude-opus-5-5-high",
-    "claude-sonnet-5-5-*",
-];
-
-fn is_allowed_gemini_tier(suffix: &str) -> bool {
-    matches!(suffix, "low" | "medium" | "high" | "xhigh")
-}
-
 pub fn validate_agy_model(raw: &str) -> Result<String, String> {
     let model = raw.trim();
     if model.is_empty() || model.len() > 80 {
         return Err("model must be 1..=80 characters".to_string());
     }
     let allowed = model == DEFAULT_AGY_MODEL
-        || model
-            .strip_prefix("gemini-4-neon-")
-            .is_some_and(is_allowed_gemini_tier)
-        || model
-            .strip_prefix("gemini-4-carbon-")
-            .is_some_and(is_allowed_gemini_tier)
         || model == "claude-opus-5-5-high"
         || model
             .strip_prefix("claude-sonnet-5-5-")
@@ -48,7 +31,7 @@ pub fn validate_agy_model(raw: &str) -> Result<String, String> {
             });
     if !allowed {
         return Err(format!(
-            "model '{model}' is not in AGY allowlist (allowed: gemini-4-neon-{{low,medium,high,xhigh}}, gemini-4-carbon-{{low,medium,high,xhigh}}, claude-opus-5-5-high, claude-sonnet-5-5-*)"
+            "model '{model}' is not in AGY allowlist (allowed: {DEFAULT_AGY_MODEL}, claude-opus-5-5-high, claude-sonnet-5-5-*)"
         ));
     }
     Ok(model.to_string())
@@ -122,7 +105,7 @@ pub fn write_dsh_model_patch(provider: &str, model: &str) -> Result<TempFileGuar
     Ok(guard)
 }
 
-pub(crate) fn resolve_agy_program() -> String {
+pub(super) fn resolve_agy_program() -> String {
     if let Some(home) = env::var_os("HOME") {
         let candidate = PathBuf::from(home).join(".gemini/bin/agy");
         if candidate.is_file() {

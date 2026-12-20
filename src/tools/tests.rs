@@ -36,7 +36,7 @@ fn test_phase1_excludes_and_blocks_open_url() {
         danger_full_access: DangerFullAccessPolicy::Disabled,
         allow_agy_auto: false,
     });
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 14);
     assert!(tools.iter().any(|t| t["name"] == "hub.claim_list"));
     assert!(tools.iter().all(|t| t["name"] != "hub.claim_acquire"));
     assert!(tools.iter().all(|t| t["name"] != "hub.claim_renew"));

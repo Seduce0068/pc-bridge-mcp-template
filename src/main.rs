@@ -9,7 +9,6 @@ mod hub;
 mod jobs_ui;
 mod mcp;
 mod proc;
-mod quota;
 mod security;
 mod tools;
 
@@ -25,6 +24,8 @@ fn main() {
             process::exit(1);
         }
     };
+
+    claims::sweep_stale_tmp_on_startup(&config);
 
     if let Err(err) = http::serve(config) {
         eprintln!("pc-bridge-mcp server error: {err}");

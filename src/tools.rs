@@ -99,26 +99,6 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
             }
         }),
         json!({
-            "name": "pc.quota_status",
-            "description": "Return unified read-only quota status combining cached `agy usage` (120s TTL, 15s refresh throttle, stderr omitted) and `pc.dsh_models` health state.",
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "openWorldHint": false
-            },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "refresh": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Bypass TTL cache if at least 15s have elapsed since the last live agy usage fetch"
-                    }
-                },
-                "additionalProperties": false
-            }
-        }),
-        json!({
             "name": "pc.dsh_ask",
             "description": "Delegate a read-only question or investigation task to local DSH headless (--permission-mode read-only).",
             "inputSchema": {
@@ -220,7 +200,8 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "prefix": { "type": "string", "maxLength": 128, "description": "Optional resource_key prefix filter (e.g. 'issue:agents#')" },
-                    "include_completed": { "type": "boolean", "default": true }
+                    "include_completed": { "type": "boolean", "default": true },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 100, "description": "Max entries returned per list (active and completed)" }
                 },
                 "additionalProperties": false
             },
@@ -257,7 +238,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                     "resource_key": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Unique resource key (e.g. 'issue:agents#42', 'pr-review:pc-bridge-mcp#23', 'prompt:lock-design')" },
                     "holder": { "type": "string", "minLength": 1, "maxLength": 80, "description": "Harness/session identifier (e.g. 'gemini:s1', 'dsh:job-1', 'opencode', 'muse', 't3-opencode', 'agy')" },
                     "ttl_secs": { "type": "integer", "minimum": 60, "maximum": 14400, "default": 2700 },
-                    "idempotency_key": { "type": "string", "maxLength": 128, "description": "Optional idempotency key; returns already_completed if previously finished" },
+                    "idempotency_key": { "type": "string", "maxLength": 128, "description": "Optional idempotency key scoped to (resource_key, idempotency_key); returns already_completed if found in the latest 100 completed history entries" },
                     "base_sha": { "type": "string", "minLength": 7, "maxLength": 40 },
                     "worktree": { "type": "string", "maxLength": 120, "description": "Optional relative worktree label (no absolute home paths)" },
                     "ref": { "type": "string", "maxLength": 500, "description": "Optional related PR or Issue URL" }
@@ -284,7 +265,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "hub.claim_release",
-            "description": "Release an active lease and optionally record its completion in the idempotency history.",
+            "description": "Release an active lease and record its completion or aborted tombstone (with releaser audit on force=true) in the bounded history (max 100).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -397,7 +378,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                         "model": {
                             "type": "string",
                             "default": crate::dsh_jobs::DEFAULT_AGY_MODEL,
-                            "description": "Allowed model ID: gemini-4-neon-{low,medium,high,xhigh} (default gemini-4-neon-medium), gemini-4-carbon-{low,medium,high,xhigh}, claude-opus-5-5-high, or claude-sonnet-5-5-*"
+                            "description": "Allowed model ID: gemini-4-neon-medium (default), claude-opus-5-5-high, or claude-sonnet-5-5-*"
                         },
                         "timeout_secs": { "type": "integer", "minimum": 30, "maximum": 1800, "default": 600 }
                     },
@@ -462,7 +443,6 @@ pub fn call_tool(name: &str, args: &Value, config: &Config) -> Result<String, St
         "pc.git_status" => pc_git_status(args, config),
         "pc.git_diff" => pc_git_diff(args, config),
         "pc.dsh_models" => pc_dsh_models(config),
-        "pc.quota_status" => crate::quota::quota_status(args, config),
         "pc.dsh_ask" => pc_dsh_ask(args, config),
         "pc.dsh_run_start" => crate::dsh_jobs::dsh_run_start(args, config),
         "pc.dsh_run_status" => crate::dsh_jobs::dsh_run_status(args, config),

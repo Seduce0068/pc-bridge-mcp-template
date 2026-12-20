@@ -839,7 +839,7 @@ mod tests {
                     "resource_key": "issue:agents#42",
                     "holder": "gemini:s1",
                     "ttl_secs": 300,
-                    "ref": "https://github.com/Seduce0068/agents/pull/42"
+                    "ref": "https://github.com/<owner>/agents-template/pull/42"
                 }),
                 1000,
             )
@@ -925,7 +925,7 @@ mod tests {
                     "resource_key": "prompt:lock-design",
                     "holder": "dsh:job-9",
                     "outcome": "completed",
-                    "result_ref": "https://github.com/Seduce0068/agents/pull/33",
+                    "result_ref": "https://github.com/<owner>/agents-template/pull/33",
                     "result_sha": "2025050"
                 }),
                 2100,

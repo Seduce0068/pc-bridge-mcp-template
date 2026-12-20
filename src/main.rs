@@ -9,6 +9,7 @@ mod hub;
 mod jobs_ui;
 mod mcp;
 mod proc;
+mod quota;
 mod security;
 mod tools;
 

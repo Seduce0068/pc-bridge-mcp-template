@@ -110,6 +110,15 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         boundary_controls: "read-only catalog + health view; opencode-go/opencode-go-responses/opendesign-go provider guard",
     },
     ToolCoverageSpec {
+        name: "pc.quota_status",
+        gate: ToolGate::Phase1Always,
+        reversibility: ReversibilityClass::ReadOnly,
+        read_only_hint: true,
+        destructive_hint: false,
+        open_world_hint: false,
+        boundary_controls: "read-only unified quota view; agy usage gated by allow_agy_auto with 120s TTL cache, 15s refresh throttle, single-flight coalescing, stderr suppressed",
+    },
+    ToolCoverageSpec {
         name: "pc.dsh_ask",
         gate: ToolGate::Phase1Always,
         reversibility: ReversibilityClass::ReadOnly,

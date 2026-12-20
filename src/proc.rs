@@ -1,9 +1,12 @@
 use crate::security::{scrubbed_command, trim_incomplete_utf8_tail};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+const TIMEOUT_PIPE_REAP_GRACE: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 pub struct CmdOutput {
@@ -31,6 +34,7 @@ fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> (String, bool) {
                     truncated = true;
                 }
             }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -74,18 +78,51 @@ pub fn run_command_with_timeout(
         .take()
         .ok_or_else(|| format!("{prog}: stderr unavailable"))?;
 
-    let t_out = thread::spawn(move || read_capped(stdout_pipe, max_bytes));
-    let t_err = thread::spawn(move || read_capped(stderr_pipe, max_bytes));
+    let (tx_out, rx_out) = mpsc::channel();
+    let t_out = thread::spawn(move || {
+        let res = read_capped(stdout_pipe, max_bytes);
+        let _ = tx_out.send(res);
+    });
+    let (tx_err, rx_err) = mpsc::channel();
+    let t_err = thread::spawn(move || {
+        let res = read_capped(stderr_pipe, max_bytes);
+        let _ = tx_err.send(res);
+    });
 
     let t_in = if let Some(data) = stdin_data
         && let Some(mut stdin) = child.stdin.take()
     {
         let owned = data.to_vec();
-        Some(thread::spawn(move || {
+        let (tx_in, rx_in) = mpsc::channel();
+        let handle = thread::spawn(move || {
             let _ = stdin.write_all(&owned);
-        }))
+            let _ = tx_in.send(());
+        });
+        Some((handle, rx_in))
     } else {
         None
+    };
+
+    let reap_pipes_bounded = |t_in: Option<(thread::JoinHandle<()>, mpsc::Receiver<()>)>,
+                              t_out: thread::JoinHandle<()>,
+                              rx_out: mpsc::Receiver<(String, bool)>,
+                              t_err: thread::JoinHandle<()>,
+                              rx_err: mpsc::Receiver<(String, bool)>| {
+        let deadline = Instant::now() + TIMEOUT_PIPE_REAP_GRACE;
+        if let Some((handle, rx_in)) = t_in {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rx_in.recv_timeout(rem).is_ok() {
+                let _ = handle.join();
+            }
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rx_out.recv_timeout(rem).is_ok() {
+            let _ = t_out.join();
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rx_err.recv_timeout(rem).is_ok() {
+            let _ = t_err.join();
+        }
     };
 
     let started = Instant::now();
@@ -96,11 +133,7 @@ pub fn run_command_with_timeout(
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(handle) = t_in {
-                        let _ = handle.join();
-                    }
-                    let _ = t_out.join();
-                    let _ = t_err.join();
+                    reap_pipes_bounded(t_in, t_out, rx_out, t_err, rx_err);
                     let label = if timeout.as_secs() > 0 {
                         format!("{}s", timeout.as_secs())
                     } else {
@@ -113,21 +146,19 @@ pub fn run_command_with_timeout(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(handle) = t_in {
-                    let _ = handle.join();
-                }
-                let _ = t_out.join();
-                let _ = t_err.join();
+                reap_pipes_bounded(t_in, t_out, rx_out, t_err, rx_err);
                 return Err(format!("wait failed for {prog}: {e}"));
             }
         }
     };
 
-    if let Some(handle) = t_in {
+    if let Some((handle, _rx_in)) = t_in {
         let _ = handle.join();
     }
-    let (stdout, stdout_truncated) = t_out.join().unwrap_or_else(|_| (String::new(), false));
-    let (stderr, _) = t_err.join().unwrap_or_else(|_| (String::new(), false));
+    let _ = t_out.join();
+    let _ = t_err.join();
+    let (stdout, stdout_truncated) = rx_out.try_recv().unwrap_or_else(|_| (String::new(), false));
+    let (stderr, _) = rx_err.try_recv().unwrap_or_else(|_| (String::new(), false));
 
     Ok(CmdOutput {
         status_code: status.code().unwrap_or(-1),
@@ -233,5 +264,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("timed out"), "err={err}");
+    }
+
+    #[test]
+    fn test_read_capped_retries_on_interrupted() {
+        struct FlakyReader {
+            interrupted_once: bool,
+            inner: Cursor<&'static [u8]>,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted_once {
+                    self.interrupted_once = true;
+                    return Err(std::io::Error::new(ErrorKind::Interrupted, "EINTR"));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let reader = FlakyReader {
+            interrupted_once: false,
+            inner: Cursor::new(b"after-eintr"),
+        };
+        let (out, truncated) = read_capped(reader, 64);
+        assert_eq!(out, "after-eintr");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn test_run_command_with_timeout_does_not_hang_when_grandchild_holds_pipe() {
+        let started = Instant::now();
+        let err = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "sleep 2 & wait"],
+            None,
+            None,
+            Duration::from_millis(100),
+            1024,
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "err={err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "timeout hung waiting on grandchild pipe: {:?}",
+            started.elapsed()
+        );
     }
 }

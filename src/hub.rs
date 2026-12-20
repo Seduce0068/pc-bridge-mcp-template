@@ -7,7 +7,7 @@
 use crate::security::{Config, home_dir, is_sensitive_path};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -404,11 +404,23 @@ fn req_enum(args: &Value, key: &str, allowed: &[&str]) -> Result<String, String>
 
 fn read_text_limited(path: &Path, max_bytes: u64) -> Result<String, String> {
     reject_symlink(path, "hub file")?;
-    let metadata = fs::metadata(path).map_err(|error| format!("stat: {error}"))?;
+    let file = fs::File::open(path).map_err(|error| format!("read: {error}"))?;
+    let metadata = file.metadata().map_err(|error| format!("stat: {error}"))?;
+    if !metadata.is_file() {
+        return Err("hub path is not a regular file".to_string());
+    }
     if metadata.len() > max_bytes {
         return Err(format!("file exceeds {max_bytes} bytes"));
     }
-    fs::read_to_string(path).map_err(|error| format!("read: {error}"))
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|error| format!("read: {error}"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("file exceeds {max_bytes} bytes"));
+    }
+    String::from_utf8(buf).map_err(|error| format!("read: {error}"))
 }
 
 fn collect_memory_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -828,6 +840,21 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("symlink"), "err={err}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_text_limited_enforces_size_cap_and_regular_file() {
+        let root = temp_hub();
+        let file = root.join("state/sample.txt");
+        fs::write(&file, "1234567890").unwrap();
+        assert_eq!(read_text_limited(&file, 10).unwrap(), "1234567890");
+        let err = read_text_limited(&file, 9).unwrap_err();
+        assert!(err.contains("exceeds"), "err={err}");
+
+        let err_dir = read_text_limited(&root.join("state"), 1024).unwrap_err();
+        assert!(err_dir.contains("not a regular file"), "err_dir={err_dir}");
 
         let _ = fs::remove_dir_all(root);
     }

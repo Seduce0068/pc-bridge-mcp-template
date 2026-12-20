@@ -34,6 +34,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +50,8 @@ const MAX_GWSCLI_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_GWSCLI_STDERR_BYTES: usize = 64 * 1024;
 const MAX_SEEN_ENTRIES: usize = 500;
 const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_SEEN_FILE_BYTES: u64 = 512 * 1024;
+const MAX_TOKEN_FILE_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct QueueTask {
@@ -107,11 +110,86 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn redact_ascii_prefix_values(input: &str, ascii_prefix: &str) -> String {
+    let plen = ascii_prefix.len();
+    if input.len() < plen {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if input.is_char_boundary(i)
+            && i + plen <= bytes.len()
+            && input.is_char_boundary(i + plen)
+            && input[i..i + plen].eq_ignore_ascii_case(ascii_prefix)
+        {
+            out.push_str(&input[i..i + plen]);
+            let mut val_start = i + plen;
+            while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                out.push(bytes[val_start] as char);
+                val_start += 1;
+            }
+            let rest = &input[val_start..];
+            if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+                out.push(quote);
+                let qlen = quote.len_utf8();
+                let inner = &rest[qlen..];
+                if let Some(end_idx) = inner.find(quote) {
+                    if end_idx > 0 {
+                        out.push_str("[REDACTED]");
+                    }
+                    out.push(quote);
+                    i = val_start + qlen + end_idx + qlen;
+                } else {
+                    if !inner.is_empty() {
+                        out.push_str("[REDACTED]");
+                    }
+                    i = bytes.len();
+                }
+            } else {
+                let val_len = rest
+                    .char_indices()
+                    .find(|&(_, ch)| {
+                        ch.is_whitespace()
+                            || matches!(ch, '"' | '\'' | '&' | ',' | ';' | '}' | ')' | ']')
+                    })
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(rest.len());
+                if val_len > 0 {
+                    out.push_str("[REDACTED]");
+                    i = val_start + val_len;
+                } else {
+                    i = val_start;
+                }
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 fn sanitize_log(msg: &str, token: Option<&str>) -> String {
-    let redacted = match token {
+    let mut redacted = match token {
         Some(tok) if !tok.is_empty() => msg.replace(tok, "[REDACTED]"),
         _ => msg.to_string(),
     };
+    for prefix in [
+        "bearer ",
+        "basic ",
+        "x-bridge-token:",
+        "x-api-key:",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "password=",
+        "secret=",
+    ] {
+        redacted = redact_ascii_prefix_values(&redacted, prefix);
+    }
     redacted
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -166,12 +244,53 @@ fn validate_token(raw: &str) -> Result<String, String> {
     Ok(tok.to_string())
 }
 
+fn reject_symlink(path: &Path, label: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing to access {label} through symlink"));
+    }
+    Ok(())
+}
+
+fn read_text_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat {label} {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{label} {} is not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} {} exceeds {max_bytes} byte limit",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!(
+            "{label} {} exceeds {max_bytes} byte limit",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("{label} {} is not valid UTF-8: {e}", path.display()))
+}
+
 fn load_token() -> Result<String, String> {
     if let Ok(path) = env::var("PC_BRIDGE_TOKEN_FILE") {
         let trimmed = path.trim();
         if !trimmed.is_empty() {
-            let content = fs::read_to_string(expand_tilde(trimmed))
-                .map_err(|e| format!("failed to read PC_BRIDGE_TOKEN_FILE: {e}"))?;
+            let content = read_text_bounded(
+                &expand_tilde(trimmed),
+                MAX_TOKEN_FILE_BYTES,
+                "PC_BRIDGE_TOKEN_FILE",
+            )?;
             return validate_token(&content);
         }
     }
@@ -183,8 +302,7 @@ fn load_token() -> Result<String, String> {
     let home = home_dir()?;
     let candidate = home.join(".config/cloudflare/pc-bridge-token");
     if candidate.is_file() {
-        let content = fs::read_to_string(&candidate)
-            .map_err(|e| format!("failed to read {}: {e}", candidate.display()))?;
+        let content = read_text_bounded(&candidate, MAX_TOKEN_FILE_BYTES, "token file")?;
         return validate_token(&content);
     }
     Err(
@@ -194,11 +312,13 @@ fn load_token() -> Result<String, String> {
 }
 
 fn load_seen(path: &Path) -> Result<BTreeMap<String, SeenEntry>, String> {
-    let text = match fs::read_to_string(path) {
-        Ok(s) => s,
+    reject_symlink(path, "state file")?;
+    match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(e) => return Err(format!("read state {}: {e}", path.display())),
-    };
+        Err(e) => return Err(format!("stat state {}: {e}", path.display())),
+        Ok(_) => {}
+    }
+    let text = read_text_bounded(path, MAX_SEEN_FILE_BYTES, "state")?;
     let parsed: Value =
         serde_json::from_str(&text).map_err(|e| format!("parse state {}: {e}", path.display()))?;
     let obj = parsed
@@ -272,6 +392,7 @@ fn save_seen(
     seen: &mut BTreeMap<String, SeenEntry>,
     active_ids: &HashSet<String>,
 ) -> Result<(), String> {
+    reject_symlink(path, "state file")?;
     prune_seen(seen, active_ids, MAX_SEEN_ENTRIES)?;
 
     if let Some(parent) = path.parent() {
@@ -302,29 +423,42 @@ fn save_seen(
     }
     let payload =
         serde_json::to_string_pretty(&Value::Object(obj)).map_err(|e| format!("serialize: {e}"))?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), nanos));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut tmp = None;
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = path.with_extension(format!("tmp.{pid}.{nanos}.{seq}"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                let write_res = file
+                    .write_all(payload.as_bytes())
+                    .and_then(|_| file.write_all(b"\n"))
+                    .and_then(|_| file.sync_all());
+                drop(file);
+                if let Err(e) = write_res {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("write temp state: {e}"));
+                }
+                tmp = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("open temp state {}: {e}", candidate.display())),
+        }
     }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("open temp state {}: {e}", tmp.display()))?;
-    let write_res = file
-        .write_all(payload.as_bytes())
-        .and_then(|_| file.write_all(b"\n"))
-        .and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("write temp state: {e}"));
-    }
+    let tmp =
+        tmp.ok_or_else(|| "open temp state: failed to allocate unique temp file".to_string())?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("rename state {}: {e}", path.display())
@@ -1261,5 +1395,65 @@ mod tests {
         let err = post_dsh_run_start(&format!(" {} ", addr), "tok-secret-1234", &spec).unwrap_err();
         assert!(err.contains("exceeded"), "err={err}");
         handle.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_and_save_seen_reject_symlinks_and_oversized_state() {
+        use std::os::unix::fs::symlink;
+
+        let dir = env::temp_dir().join(format!(
+            "dsh-task-queue-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("target.json");
+        fs::write(&target, "{}").unwrap();
+        let link = dir.join("seen.json");
+        symlink(&target, &link).unwrap();
+
+        let err_load = load_seen(&link).unwrap_err();
+        assert!(err_load.contains("symlink"), "err_load={err_load}");
+
+        let mut map = BTreeMap::new();
+        let err_save = save_seen(&link, &mut map, &HashSet::new()).unwrap_err();
+        assert!(err_save.contains("symlink"), "err_save={err_save}");
+
+        let oversized = dir.join("oversized.json");
+        let big = vec![b' '; (MAX_SEEN_FILE_BYTES as usize) + 64];
+        fs::write(&oversized, &big).unwrap();
+        let err_big = load_seen(&oversized).unwrap_err();
+        assert!(err_big.contains("exceeds"), "err_big={err_big}");
+
+        let oversized_tok = dir.join("oversized-token");
+        fs::write(
+            &oversized_tok,
+            vec![b'a'; (MAX_TOKEN_FILE_BYTES as usize) + 16],
+        )
+        .unwrap();
+        let err_tok = read_text_bounded(&oversized_tok, MAX_TOKEN_FILE_BYTES, "token").unwrap_err();
+        assert!(err_tok.contains("exceeds"), "err_tok={err_tok}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_log_redacts_generic_credentials_without_token_arg() {
+        let raw = "gwscli failed: Authorization: Bearer ya29.secret-oauth Basic dXNlcjpwYXNz X-API-Key: sk-live-999 token=abc api_key=def password=pw secret=xyz";
+        let cleaned = sanitize_log(raw, None);
+        for leaked in [
+            "ya29.secret-oauth",
+            "dXNlcjpwYXNz",
+            "sk-live-999",
+            "abc",
+            "def",
+            "pw",
+            "xyz",
+        ] {
+            assert!(!cleaned.contains(leaked), "leaked {leaked} in {cleaned}");
+        }
+        assert!(cleaned.contains("[REDACTED]"));
     }
 }

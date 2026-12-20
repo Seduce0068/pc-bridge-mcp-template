@@ -15,7 +15,6 @@ Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
-UMask=0077
 # Matches pc-bridge-mcp graceful shutdown (SIGTERM -> PGID termination) with cgroup fallback.
 KillMode=control-group
 TimeoutStopSec=15

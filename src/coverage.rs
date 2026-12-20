@@ -107,7 +107,7 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         read_only_hint: true,
         destructive_hint: false,
         open_world_hint: false,
-        boundary_controls: "read-only catalog + health view; opencode-go/opencode-go-responses provider guard",
+        boundary_controls: "read-only catalog + health view; opencode-go/opencode-go-responses/opendesign-go provider guard",
     },
     ToolCoverageSpec {
         name: "pc.dsh_ask",
@@ -271,7 +271,7 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         read_only_hint: false,
         destructive_hint: true,
         open_world_hint: true,
-        boundary_controls: "allow_actions + allow_agy_auto fail-closed gates; concurrency cap 1; model allowlist; PC_BRIDGE_ALLOWED_ROOTS; cwd CAS lease; scrubbed env; downstream agy-policy-hook (policy-guard)",
+        boundary_controls: "allow_actions + allow_agy_auto fail-closed gates; configurable concurrency cap (default 10); model allowlist; PC_BRIDGE_ALLOWED_ROOTS; cwd CAS lease; scrubbed env; downstream agy-policy-hook (policy-guard)",
     },
     ToolCoverageSpec {
         name: "pc.agy_run_status",
@@ -331,6 +331,7 @@ mod tests {
             allow_danger_full_access,
             allow_agy_auto,
             max_concurrent_dsh_jobs: 4,
+            max_concurrent_agy_jobs: 10,
             notify_on_job_finish: false,
             adb_model: String::new(),
             ha_url: "http://127.0.0.1:8123".to_string(),

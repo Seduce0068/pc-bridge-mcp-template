@@ -10,7 +10,7 @@ use crate::security::{Config, is_sensitive_path};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -199,14 +199,29 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
 
 fn load_store(path: &Path) -> Result<ClaimStore, String> {
     reject_symlink(path)?;
-    if !path.is_file() {
-        return Ok(ClaimStore::default());
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ClaimStore::default()),
+        Err(e) => return Err(format!("read claims store: {e}")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat claims store: {e}"))?;
+    if !meta.is_file() {
+        return Err("claims store is not a regular file".to_string());
     }
-    let meta = fs::metadata(path).map_err(|e| format!("stat claims store: {e}"))?;
     if meta.len() > MAX_STORE_BYTES {
         return Err(format!("claims store exceeds {MAX_STORE_BYTES} bytes"));
     }
-    let text = fs::read_to_string(path).map_err(|e| format!("read claims store: {e}"))?;
+    let mut buf = Vec::new();
+    let limit = MAX_STORE_BYTES.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read claims store: {e}"))?;
+    if buf.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!("claims store exceeds {MAX_STORE_BYTES} bytes"));
+    }
+    let text = String::from_utf8(buf).map_err(|e| format!("invalid claims store utf-8: {e}"))?;
     let val: Value =
         serde_json::from_str(&text).map_err(|e| format!("invalid claims store json: {e}"))?;
     ClaimStore::from_json(&val)
@@ -824,7 +839,7 @@ mod tests {
                     "resource_key": "issue:agents#42",
                     "holder": "gemini:s1",
                     "ttl_secs": 300,
-                    "ref": "https://github.com/Seduce0068/agents-template/pull/42"
+                    "ref": "https://github.com/<owner>/agents-template/pull/42"
                 }),
                 1000,
             )
@@ -910,7 +925,7 @@ mod tests {
                     "resource_key": "prompt:lock-design",
                     "holder": "dsh:job-9",
                     "outcome": "completed",
-                    "result_ref": "https://github.com/Seduce0068/agents-template/pull/33",
+                    "result_ref": "https://github.com/<owner>/agents-template/pull/33",
                     "result_sha": "2025050"
                 }),
                 2100,
@@ -1126,6 +1141,23 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("symlink"), "err={err}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn load_store_rejects_oversized_and_non_regular_file() {
+        let (_cfg, root) = temp_config(true);
+        let state_dir = root.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        let oversized = state_dir.join("oversized.json");
+        fs::write(&oversized, vec![b' '; (MAX_STORE_BYTES as usize) + 32]).unwrap();
+        let err = load_store(&oversized).unwrap_err();
+        assert!(err.contains("exceeds"), "err={err}");
+
+        let err_dir = load_store(&state_dir).unwrap_err();
+        assert!(err_dir.contains("not a regular file"), "err_dir={err_dir}");
 
         let _ = fs::remove_dir_all(root);
     }

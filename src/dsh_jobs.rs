@@ -240,7 +240,8 @@ impl JobRegistry {
     }
 }
 
-pub const MAX_CONCURRENT_AGY_JOBS: usize = 1;
+#[cfg(test)]
+pub const MAX_CONCURRENT_AGY_JOBS: usize = crate::security::DEFAULT_MAX_CONCURRENT_AGY_JOBS;
 pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-medium";
 #[cfg(test)]
 pub const ALLOWED_DSH_MODELS: &[&str] = &[
@@ -553,6 +554,7 @@ struct ModelHealthHook {
     health_path: PathBuf,
     model_id: String,
     probe_guard: Option<crate::dsh_models::ProbeReservationGuard>,
+    redact_config: Config,
 }
 
 struct AutoLeaseGuard {
@@ -1180,11 +1182,12 @@ fn spawn_job_in_registry_full(
             if let Some(ref mut g) = hook.probe_guard {
                 g.disarm();
             }
+            let safe_combined = redact_secrets(&combined, &hook.redact_config);
             crate::dsh_models::record_outcome(
                 &hook.health_path,
                 &hook.model_id,
                 succeeded,
-                &combined,
+                &safe_combined,
                 was_probe,
                 crate::dsh_models::current_unix_secs(),
             );
@@ -1271,6 +1274,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         health_path: config.dsh_model_health_file.clone(),
         model_id: resolved_model.id.clone(),
         probe_guard,
+        redact_config: config.clone(),
     });
     let needs_patch =
         requested_model.is_some() || resolved_model.id != crate::dsh_models::DEFAULT_DSH_MODEL;
@@ -1612,7 +1616,7 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
             notify_config: config.notify_on_job_finish.then(|| config.clone()),
             lease_config: Some(config.clone()),
         },
-        MAX_CONCURRENT_AGY_JOBS,
+        config.max_concurrent_agy_jobs,
         "agy",
         Some(summary),
         Some(format!("agy_run_start ({model})")),
@@ -2463,6 +2467,7 @@ mod tests {
             allow_danger_full_access: false,
             allow_agy_auto: false,
             max_concurrent_dsh_jobs: 4,
+            max_concurrent_agy_jobs: 10,
             notify_on_job_finish: false,
             adb_model: "TEST".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),
@@ -3034,14 +3039,23 @@ mod tests {
     }
 
     #[test]
-    fn test_agy_registry_enforces_hard_concurrency_cap_one() {
+    fn test_agy_registry_enforces_configurable_concurrency_cap() {
+        assert_eq!(MAX_CONCURRENT_AGY_JOBS, 10);
         let registry = Mutex::new(JobRegistry::new());
+        let base = std::env::temp_dir().join(format!("pc-bridge-agy-cap-{}", std::process::id()));
+        let dir1 = base.join("repo1");
+        let dir2 = base.join("repo2");
+        let dir3 = base.join("repo3");
+        let _ = std::fs::create_dir_all(&dir1);
+        let _ = std::fs::create_dir_all(&dir2);
+        let _ = std::fs::create_dir_all(&dir3);
+
         let first = spawn_job_in_registry_with_meta(
             &registry,
             SpawnSpec {
                 program: "sh".to_string(),
                 args: vec!["-c".to_string(), "sleep 5".to_string()],
-                cwd: std::env::temp_dir(),
+                cwd: dir1,
                 stdin_data: Vec::new(),
                 permission_mode: PermissionMode::DEFAULT.as_str().to_string(),
                 timeout_secs: 30,
@@ -3049,7 +3063,7 @@ mod tests {
                 notify_config: None,
                 lease_config: None,
             },
-            MAX_CONCURRENT_AGY_JOBS,
+            2,
             "agy",
             Some("first agy job".to_string()),
             Some("agy_run_start (gemini-4-neon-medium)".to_string()),
@@ -3057,12 +3071,12 @@ mod tests {
         .expect("first agy job should start");
         assert!(first.id.starts_with("agy-"), "id={}", first.id);
 
-        let second_res = spawn_job_in_registry_with_meta(
+        let second = spawn_job_in_registry_with_meta(
             &registry,
             SpawnSpec {
                 program: "sh".to_string(),
                 args: vec!["-c".to_string(), "sleep 5".to_string()],
-                cwd: std::env::temp_dir(),
+                cwd: dir2,
                 stdin_data: Vec::new(),
                 permission_mode: PermissionMode::DEFAULT.as_str().to_string(),
                 timeout_secs: 30,
@@ -3070,22 +3084,45 @@ mod tests {
                 notify_config: None,
                 lease_config: None,
             },
-            MAX_CONCURRENT_AGY_JOBS,
+            2,
             "agy",
             Some("second agy job".to_string()),
             Some("agy_run_start (gemini-4-neon-medium)".to_string()),
+        )
+        .expect("second agy job should start within cap 2");
+        assert!(second.id.starts_with("agy-"), "id={}", second.id);
+
+        let third_res = spawn_job_in_registry_with_meta(
+            &registry,
+            SpawnSpec {
+                program: "sh".to_string(),
+                args: vec!["-c".to_string(), "sleep 5".to_string()],
+                cwd: dir3,
+                stdin_data: Vec::new(),
+                permission_mode: PermissionMode::DEFAULT.as_str().to_string(),
+                timeout_secs: 30,
+                set_node_options: false,
+                notify_config: None,
+                lease_config: None,
+            },
+            2,
+            "agy",
+            Some("third agy job".to_string()),
+            Some("agy_run_start (gemini-4-neon-medium)".to_string()),
         );
-        let second_err = match second_res {
-            Ok(_) => panic!("expected second agy job to be rejected by concurrency cap 1"),
+        let third_err = match third_res {
+            Ok(_) => panic!("expected third agy job to be rejected by concurrency cap 2"),
             Err(e) => e,
         };
         assert!(
-            second_err.contains("max 1"),
-            "expected hard concurrency cap error, got: {second_err}"
+            third_err.contains("max 2"),
+            "expected concurrency cap error, got: {third_err}"
         );
 
         let _ = dsh_run_cancel_in_registry(&registry, &json!({ "job_id": first.id }));
+        let _ = dsh_run_cancel_in_registry(&registry, &json!({ "job_id": second.id }));
         let _ = shutdown_jobs_in_registry(&registry, Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

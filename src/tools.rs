@@ -365,7 +365,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         if policy.allow_agy_auto {
             tools.push(json!({
                 "name": "pc.agy_run_start",
-                "description": "Start a single-shot asynchronous local agy -p job (gated by PC_BRIDGE_ALLOW_ACTIONS and PC_BRIDGE_ALLOW_AGY_AUTO; hard concurrency limit 1).",
+                "description": "Start a single-shot asynchronous local agy -p job (gated by PC_BRIDGE_ALLOW_ACTIONS and PC_BRIDGE_ALLOW_AGY_AUTO; configurable concurrency limit, default 10).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -899,15 +899,15 @@ fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String> {
             if let Some(ref mut g) = probe_guard {
                 g.disarm();
             }
+            let safe_err = redact_secrets(&err, config);
             crate::dsh_models::record_outcome(
                 &config.dsh_model_health_file,
                 &resolved_model.id,
                 false,
-                &err,
+                &safe_err,
                 was_probe,
                 crate::dsh_models::current_unix_secs(),
             );
-            let safe_err = redact_secrets(&err, config);
             eprintln!(
                 "INFO: pc-bridge-mcp pc.dsh_ask failed (elapsed={:?}, cwd={}): {}",
                 started.elapsed(),
@@ -917,10 +917,20 @@ fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String> {
             return Err(err);
         }
     };
-    let combined_out = if out.status_code == 0 {
-        ""
+    let safe_combined_out = if out.status_code == 0 {
+        String::new()
     } else {
-        &out.stderr
+        let mut combined = String::new();
+        if !out.stderr.is_empty() {
+            combined.push_str(&out.stderr);
+        }
+        if !out.stdout.is_empty() {
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&out.stdout);
+        }
+        redact_secrets(&combined, config)
     };
     let was_probe = probe_guard.is_some();
     if let Some(ref mut g) = probe_guard {
@@ -930,7 +940,7 @@ fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String> {
         &config.dsh_model_health_file,
         &resolved_model.id,
         out.status_code == 0,
-        combined_out,
+        &safe_combined_out,
         was_probe,
         crate::dsh_models::current_unix_secs(),
     );

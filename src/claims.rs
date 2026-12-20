@@ -3,7 +3,9 @@
 //! `<hub_root>/state/claims.json` に現在アクティブな着手 Lease と
 //! 直近の完了済み冪等履歴（最大 100 件）を原子的に永続化する。
 //! プロセス内 `Mutex` と一時ファイル `rename` により、新規外部依存ゼロで
-//! CAS（Compare-And-Swap）排他制御を提供する。
+//! 原子的な読み書きを提供する。排他はプロセス内に限られ、複数プロセスが
+//! 同一 store を共有する場合の CAS は提供しない（単一インスタンス前提。
+//! systemd の pc-bridge-mcp は 1 プロセスで運用する）。
 
 use crate::hub::{contains_forbidden, hub_root, int_arg, req_str, require_actions};
 use crate::security::{Config, is_sensitive_path};
@@ -148,20 +150,34 @@ impl ClaimStore {
     }
 
     fn from_json(v: &Value) -> Result<Self, String> {
-        let mut store = Self::default();
-        if let Some(obj) = v.get("active").and_then(Value::as_object) {
-            for (k, val) in obj {
-                if let Some(rec) = ClaimRecord::from_json(val) {
-                    store.active.insert(k.clone(), rec);
-                }
-            }
+        let version = v
+            .get("version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "claims store is missing version".to_string())?;
+        if version != 1 {
+            return Err(format!("unsupported claims store version: {version}"));
         }
-        if let Some(arr) = v.get("completed").and_then(Value::as_array) {
-            for val in arr {
-                if let Some(rec) = CompletedRecord::from_json(val) {
-                    store.completed.push(rec);
-                }
+        let obj = v
+            .get("active")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "claims store active must be an object".to_string())?;
+        let arr = v
+            .get("completed")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "claims store completed must be an array".to_string())?;
+        let mut store = Self::default();
+        for (k, val) in obj {
+            let rec = ClaimRecord::from_json(val)
+                .ok_or_else(|| format!("invalid active claim record: {k}"))?;
+            if rec.resource_key != *k {
+                return Err(format!("active claim key mismatch: {k}"));
             }
+            store.active.insert(k.clone(), rec);
+        }
+        for (i, val) in arr.iter().enumerate() {
+            let rec = CompletedRecord::from_json(val)
+                .ok_or_else(|| format!("invalid completed claim record at index {i}"))?;
+            store.completed.push(rec);
         }
         Ok(store)
     }
@@ -257,6 +273,33 @@ fn write_atomic_private(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     Err("create claims tmp: failed to allocate unique temp file".to_string())
 }
 
+/// 過去のクラッシュで残った一時ファイルを回収する。別プロセスの書き込み中
+/// ファイルを消さないよう、1 時間より古いものだけを対象にする。
+fn sweep_stale_tmp(dir: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".claims.json.tmp.") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .map(|age| age.as_secs() > 3600)
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn save_store(path: &Path, store: &ClaimStore) -> Result<(), String> {
     reject_symlink(path)?;
     let parent = path
@@ -279,11 +322,19 @@ fn save_store(path: &Path, store: &ClaimStore) -> Result<(), String> {
     if contains_forbidden(&serialized) {
         return Err("claim contains forbidden text (secret / PII / absolute path)".to_string());
     }
+    if serialized.len() as u64 > MAX_STORE_BYTES {
+        return Err(format!("claims store exceeds {MAX_STORE_BYTES} bytes"));
+    }
+    sweep_stale_tmp(parent, SystemTime::now());
     let tmp = write_atomic_private(parent, serialized.as_bytes())?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("replace claims store: {e}")
     })?;
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -492,6 +543,7 @@ fn claim_acquire_at(config: &Config, args: &Value, now: u64) -> Result<String, S
     }
 
     let mut reentered = false;
+    let mut previous: Option<ClaimRecord> = None;
     if let Some(existing) = store.active.get(&resource_key) {
         if existing.holder != holder {
             return Err(claim_denied_error(
@@ -506,19 +558,25 @@ fn claim_acquire_at(config: &Config, args: &Value, now: u64) -> Result<String, S
             ));
         }
         reentered = true;
+        previous = Some(existing.clone());
     } else if store.active.len() >= MAX_ACTIVE_CLAIMS {
         return Err(too_many_active_error(store.active.len()));
     }
 
+    let inherit = |current: Option<String>,
+                   old: Option<&ClaimRecord>,
+                   pick: fn(&ClaimRecord) -> &Option<String>| {
+        current.or_else(|| old.and_then(|r| pick(r).clone()))
+    };
     let record = ClaimRecord {
         resource_key: resource_key.clone(),
         holder,
         acquired_at_unix_secs: now,
         expires_at_unix_secs: now.saturating_add(ttl_secs),
-        idempotency_key,
-        base_sha,
-        worktree,
-        reference,
+        idempotency_key: inherit(idempotency_key, previous.as_ref(), |r| &r.idempotency_key),
+        base_sha: inherit(base_sha, previous.as_ref(), |r| &r.base_sha),
+        worktree: inherit(worktree, previous.as_ref(), |r| &r.worktree),
+        reference: inherit(reference, previous.as_ref(), |r| &r.reference),
     };
     store.active.insert(resource_key, record.clone());
     save_store(&path, &store)?;
@@ -904,6 +962,46 @@ mod tests {
     }
 
     #[test]
+    fn test_reacquire_inherits_omitted_fields() {
+        let (cfg, root) = temp_config(true);
+        claim_acquire_at(
+            &cfg,
+            &json!({
+                "resource_key": "issue:inherit#1",
+                "holder": "dsh:job-1",
+                "ttl_secs": 300,
+                "idempotency_key": "inherit-v1",
+                "base_sha": "abcdef0123456789",
+                "ref": "https://github.com/<owner>/agents-template/pull/1"
+            }),
+            7000,
+        )
+        .unwrap();
+        let again: Value = serde_json::from_str(
+            &claim_acquire_at(
+                &cfg,
+                &json!({
+                    "resource_key": "issue:inherit#1",
+                    "holder": "dsh:job-1",
+                    "ttl_secs": 600
+                }),
+                7100,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(again["reentered"], true);
+        assert_eq!(again["claim"]["idempotency_key"], "inherit-v1");
+        assert_eq!(again["claim"]["base_sha"], "abcdef0123456789");
+        assert_eq!(
+            again["claim"]["ref"],
+            "https://github.com/<owner>/agents-template/pull/1"
+        );
+        assert_eq!(again["claim"]["expires_at_unix_secs"], 7700);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn test_release_records_idempotency_and_prevents_rerun() {
         let (cfg, root) = temp_config(true);
 
@@ -1159,6 +1257,152 @@ mod tests {
         let err_dir = load_store(&state_dir).unwrap_err();
         assert!(err_dir.contains("not a regular file"), "err_dir={err_dir}");
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn load_store_rejects_corrupt_and_version_mismatch() {
+        let (_cfg, root) = temp_config(true);
+        let state_dir = root.join("state");
+        let path = state_dir.join("claims.json");
+
+        fs::write(&path, r#"{"active":{},"completed":[]}"#).unwrap();
+        assert!(load_store(&path).unwrap_err().contains("missing version"));
+
+        fs::write(&path, r#"{"version":2,"active":{},"completed":[]}"#).unwrap();
+        assert!(load_store(&path).unwrap_err().contains("unsupported"));
+
+        fs::write(
+            &path,
+            r#"{"version":1,"active":{},"completed":[{"bad":true}]}"#,
+        )
+        .unwrap();
+        assert!(load_store(&path).unwrap_err().contains("invalid completed"));
+
+        let rec = json!({
+            "resource_key": "issue:other#1",
+            "holder": "dsh",
+            "acquired_at_unix_secs": 1,
+            "expires_at_unix_secs": 2,
+            "idempotency_key": null,
+            "base_sha": null,
+            "worktree": null,
+            "ref": null,
+        });
+        fs::write(
+            &path,
+            json!({"version":1,"active":{"issue:test#1":rec},"completed":[]}).to_string(),
+        )
+        .unwrap();
+        assert!(load_store(&path).unwrap_err().contains("key mismatch"));
+
+        fs::write(&path, r#"{"version":1,"active":{},"completed":[]}"#).unwrap();
+        assert_eq!(load_store(&path).unwrap().active.len(), 0);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn idempotency_is_scoped_per_resource() {
+        let (cfg, root) = temp_config(true);
+        claim_acquire_at(
+            &cfg,
+            &json!({"resource_key":"prompt:a","holder":"dsh","idempotency_key":"same"}),
+            5000,
+        )
+        .unwrap();
+        claim_release_at(
+            &cfg,
+            &json!({"resource_key":"prompt:a","holder":"dsh"}),
+            5100,
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(
+            &claim_acquire_at(
+                &cfg,
+                &json!({"resource_key":"prompt:b","holder":"dsh","idempotency_key":"same"}),
+                5200,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["status"], "acquired");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn active_claim_limit_is_enforced() {
+        let (cfg, root) = temp_config(true);
+        let path = root.join("state").join("claims.json");
+        let mut store = ClaimStore::default();
+        for i in 0..MAX_ACTIVE_CLAIMS {
+            let key = format!("issue:test#{i}");
+            store.active.insert(
+                key.clone(),
+                ClaimRecord {
+                    resource_key: key,
+                    holder: "dsh".to_string(),
+                    acquired_at_unix_secs: 1000,
+                    expires_at_unix_secs: 9000,
+                    idempotency_key: None,
+                    base_sha: None,
+                    worktree: None,
+                    reference: None,
+                },
+            );
+        }
+        save_store(&path, &store).unwrap();
+        let err = claim_acquire_at(
+            &cfg,
+            &json!({"resource_key":"issue:test#new","holder":"dsh"}),
+            1500,
+        )
+        .unwrap_err();
+        assert!(err.contains("too_many_active"), "err={err}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_acquire_has_single_winner() {
+        let (cfg, root) = temp_config(true);
+        let cfg = &cfg;
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    scope.spawn(move || {
+                        claim_acquire_at(
+                            cfg,
+                            &json!({"resource_key":"issue:race#1","holder":format!("dsh:{i}")}),
+                            6000,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(winners, 1, "exactly one acquire must win");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sweep_stale_tmp_removes_only_old_files() {
+        let (_cfg, root) = temp_config(true);
+        let dir = root.join("state");
+        let old = dir.join(".claims.json.tmp.1.1.1");
+        let fresh = dir.join(".claims.json.tmp.2.2.2");
+        fs::write(&old, b"x").unwrap();
+        fs::write(&fresh, b"x").unwrap();
+        let f = fs::File::options().write(true).open(&old).unwrap();
+        f.set_modified(SystemTime::now() - std::time::Duration::from_secs(7200))
+            .unwrap();
+        drop(f);
+        sweep_stale_tmp(&dir, SystemTime::now());
+        assert!(!old.exists(), "old tmp should be swept");
+        assert!(fresh.exists(), "fresh tmp must be kept");
         let _ = fs::remove_dir_all(root);
     }
 }

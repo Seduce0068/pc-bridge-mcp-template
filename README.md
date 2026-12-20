@@ -36,8 +36,9 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - `PC_BRIDGE_ALLOWED_ROOTS`（**必須**・コロン区切りの許可ディレクトリ）
 - `PC_BRIDGE_ALLOW_ACTIONS`（書き込み・実行系ツールを有効にする場合のみ `true` / `1`）
 - `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS`（既定 `false`。`pc.dsh_run_start` の `permission_mode: "danger-full-access"` を明示許可する場合のみ `true` / `1`）
-- `PC_BRIDGE_ALLOW_AGY_AUTO`（既定 `false`。`PC_BRIDGE_ALLOW_ACTIONS=true` と併せて `pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` を明示有効化する場合のみ `true` / `1`）
+- `PC_BRIDGE_ALLOW_AGY_AUTO`（既定 `false`。`pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` の公開（`PC_BRIDGE_ALLOW_ACTIONS=true` も必要）と `pc.quota_status` の `agy usage` 取得を有効化する場合のみ `true` / `1`）
 - `PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS`（非同期 DSH ジョブの同時実行上限。既定 `10`、許容範囲 `1`〜`32`）
+- `PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS`（非同期 agy ジョブの同時実行上限。既定 `10`、許容範囲 `1`〜`32`）
 - `PC_BRIDGE_NOTIFY_ON_JOB_FINISH`（既定 `true`。非同期 DSH ジョブ終了時のスマホ通知を無効化する場合は `false` / `0`）
 - `PC_BRIDGE_ADB_MODEL`（任意・優先する Android 端末モデル名。未指定時は最初に見つかった実機を選択）
 - `PC_BRIDGE_HA_URL`・`PC_BRIDGE_HA_TOKEN_FILE`・`PC_BRIDGE_NTFY_TOPIC_FILE`
@@ -52,6 +53,8 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | `pc.system_status` | PC の状態 |
 | `pc.list_dir` / `pc.read_file` | 許可ルート内の一覧・読み取り |
 | `pc.git_status` / `pc.git_diff` | git 状態・差分 |
+| `pc.dsh_models` | DSH モデルカタログとクールダウン健全性状態 |
+| `pc.quota_status` | `agy usage`（120秒 TTL キャッシュ・15秒スロットル・single-flight・stderr 破棄）と `pc.dsh_models` 健全性状態を統合返却する読み取り専用ツール（`agy` 取得は `PC_BRIDGE_ALLOW_AGY_AUTO` でゲート） |
 | `phone.status` / `phone.list_files` | Android の状態・ファイル一覧 |
 
 通知・問い合わせ（常時）:
@@ -71,7 +74,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | `hub.claim_acquire` / `hub.claim_renew` / `hub.claim_release` | タスク/PR/レビューの lease 取得・TTL 更新・解放（ハーネス間の重複作業防止） |
 | `phone.open_url` | スマホで URL を開く（https のみ・1024 文字以内） |
 | `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` | DSH ヘッドレスの非同期実行・ポーリング・キャンセル（`read-only` / `workspace-write`、および `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` の場合のみ `danger-full-access`、同時実行上限は既定10件・環境変数で1〜32件、30〜1800秒） |
-| `pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` | 単発 `agy -p` の非同期実行・ポーリング・キャンセル（`PC_BRIDGE_ALLOW_ACTIONS` と `PC_BRIDGE_ALLOW_AGY_AUTO` の両方が `true` の場合のみ公開。同時実行上限は `1` 固定、モデルは `gemini-4-neon-medium` / `claude-opus-5-5-high` / `claude-sonnet-5-5-*` のみ許可、30〜1800秒） |
+| `pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` | 単発 `agy -p` の非同期実行・ポーリング・キャンセル（`PC_BRIDGE_ALLOW_ACTIONS` と `PC_BRIDGE_ALLOW_AGY_AUTO` の両方が `true` の場合のみ公開。同時実行上限は既定10件（`PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS` で1〜32件）、モデルは `gemini-4-neon-{low,medium,high,xhigh}` / `gemini-4-carbon-{low,medium,high,xhigh}` / `claude-opus-5-5-high` / `claude-sonnet-5-5-*` のみ許可、30〜1800秒） |
 
 ## 安全方針
 
@@ -85,7 +88,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - `pc.dsh_run_*`（`start` / `status` / `cancel`）は一体で `PC_BRIDGE_ALLOW_ACTIONS` 必須（`false` 時はいずれも Fail-Closed で拒否）とし、`cwd` / `add_dirs` は許可ルート内に制限する（`cwd` 省略時の既定 `/tmp` も `PC_BRIDGE_ALLOWED_ROOTS` 内に含まれる場合のみ許可）。同時実行数（既定10、`PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS` で1〜32）・出力容量（ストリームあたり256KiB）・タイムアウト（最大1800秒）を強制し、`danger-full-access` は既定拒否（Fail-Closed）で `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` / `1` の場合のみ許可する。
 - 監査ログ（`audit.jsonl`）の書き込み失敗は握り潰さず、`stderr` への `WARN:` 出力と失敗カウンタ（`pc.system_status` の `audit_log_failures`）で可視化する。
 - **子プロセス環境変数契約**: すべての本番サブプロセス起動は `security::scrubbed_command` を経由し、ブリッジ秘密変数（`PC_BRIDGE_TOKEN` / `PC_BRIDGE_TOKEN_FILE` / `PC_BRIDGE_HA_TOKEN_FILE` / `PC_BRIDGE_NTFY_TOPIC_FILE` / `NTFY_TOPIC` / `PC_CLI_TOKEN` および `PC_BRIDGE_*_{TOKEN,SECRET,KEY,PASSWORD}`、大文字小文字不問）のみを `env::vars_os()` ベースで除去する。非秘密設定（`PC_BRIDGE_ALLOWED_ROOTS` / `PC_BRIDGE_BIND` 等）および DSH/ユーザー環境変数（`DSH_*` / プロバイダ鍵 / `SSH_AUTH_SOCK` / `PATH` 等）は温存する。
-- **応答マスク境界**: ツール成功出力（`mcp.rs` の `Ok` 境界および `dsh_run_status` の `stdout` / `stderr`）は既知秘密のみを置換し、コード差分や設定例を破壊しない。`PC_BRIDGE_TOKEN` は起動時に 8 文字以上を強制（Fail-Closed）し常にマスクする。`NTFY_TOPIC` は URL 形式（`https://ntfy.sh/<topic>`）を長さ問わず常にマスクするが、裸文字列置換は一般語句の誤破壊を避けるため 8 文字以上のみ適用する（8 文字未満では裸文字列置換をスキップし起動時 `WARN:` を出すため、運用上は 8 文字以上のランダムなトピック名を使用する）。エラー応答には汎用パターン（`Bearer ` / `api_key=` / `token=` 等）も含む `redact_secrets` を適用する。
+- **応答マスク境界**: ツール成功出力（`mcp.rs` の `Ok` 境界および `dsh_run_status` の `stdout` / `stderr`）は既知秘密のみを置換し、コード差分や設定例を破壊しない。`PC_BRIDGE_TOKEN` は起動時に 8 文字以上を強制（Fail-Closed）し常にマスクする。`NTFY_TOPIC` は URL 形式（`https://ntfy.sh/<topic>`）を長さ問わず常にマスクするが、裸文字列置換は一般語句の誤破壊を避けるため 8 文字以上のみ適用する（8 文字未満では裸文字列置換をスキップし起動時 `WARN:` を出すため、運用上は 8 文字以上のランダムなトピック名を使用する）。エラー応答には汎用パターン（`Bearer` / `api_key=` / `token=` 等）も含む `redact_secrets` を適用する。
 - Unix では `pc.dsh_run_*` のジョブを独立プロセスグループ（`pgid == pid`）で起動し、キャンセル・タイムアウト・シャットダウン時にグループ単位で `TERM` → `KILL` を送出する。ただし `setsid` 等で別セッション/別プロセスグループへ明示的に離脱した子孫プロセスは PGID シグナルによる封じ込め対象外であり、サービス停止時は systemd の cgroup 回収（`KillMode=control-group`）に依存する。
 
 ## 運用（デプロイ・ロールバック・ヘルスチェック）
@@ -203,6 +206,18 @@ systemctl --user enable --now dsh-task-queue.timer
 
 - **停止・ロールバック**: `systemctl --user disable --now dsh-task-queue.timer`
 - **状態保持とリカバリ**: 処理済み ID は `~/.local/state/dsh-task-queue/seen.json`（`0600`、上限 500 件・`job_id` と `dispatched_at` のみ保存）に記録される。自動削除（prune）の対象は Google Tasks 側で完了・削除された ID のみとし、未完了タスクが 500 件を超える場合は誤再実行を防ぐため Fail-Closed でエラー停止する（Google Tasks 上で処理済みタスクを完了・削除すれば再開できる）。破損や再投入が必要な場合はタイマー停止後に該当エントリまたは同ファイルを削除して再開する。
+
+### claims.json（クロスハーネス Lease ストア）
+
+`hub.claim_*` の状態は `<hub_root>/state/claims.json` に保存する（`0600`、親ディレクトリ `0700`）。
+
+- **TTL**: 既定 2700 秒、最小 60、最大 14400（`ttl_secs`）。期限切れは読み書き時に破棄
+- **上限**: active 256 件、完了済み冪等履歴 100 件、ファイル 512 KiB
+- **排他**: プロセス内 Mutex + 一時ファイル rename。複数プロセスで同一 store を共有する前提は置かない（単一インスタンス運用）
+- **破損時**: version 不一致・不正レコード・キー不一致は Fail-Closed でエラーになる。`jq . claims.json` で確認し、
+  復旧できない場合はサービス停止後に `mv claims.json claims.json.corrupt-$(date +%Y%m%d%H%M%S)` で退避してから再 acquire する
+  （退避すると active lease は失われるため、`hub.claim_list` の結果を先に記録する）
+- **一時ファイル**: `.claims.json.tmp.*` は 1 時間経過後、次回保存時に回収される
 
 ## 開発
 

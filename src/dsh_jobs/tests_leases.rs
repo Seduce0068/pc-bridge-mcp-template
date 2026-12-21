@@ -825,3 +825,45 @@ fn test_dsh_run_start_rejects_disallowed_model() {
     .unwrap_err();
     assert!(err.contains("not in DSH catalog"), "got {err}");
 }
+
+#[test]
+fn test_in_flight_spawn_reservation_blocks_overlapping_cwd_and_add_dirs() {
+    let reg = Mutex::new(JobRegistry::new());
+    let base = env::temp_dir().join(format!("pc-bridge-inflight-spawn-{}", std::process::id()));
+    let sub = base.join("sub");
+    let extra = env::temp_dir().join(format!("pc-bridge-inflight-extra-{}", std::process::id()));
+    let unrelated =
+        env::temp_dir().join(format!("pc-bridge-inflight-other-{}", std::process::id()));
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::create_dir_all(&unrelated).unwrap();
+
+    // Hold a Phase-1 reservation simulating an in-flight spawn with cwd + add_dir.
+    let reservation = reserve_slot(&reg, 4, &[base.clone(), extra.clone()])
+        .expect("initial reservation must succeed");
+
+    let err_cwd = reserve_slot(&reg, 4, std::slice::from_ref(&sub))
+        .err()
+        .expect("overlapping sub-cwd must conflict with in-flight spawn");
+    assert!(err_cwd.contains("in-flight-spawn"), "got {err_cwd}");
+
+    let err_add_dir = reserve_slot(&reg, 4, &[unrelated.clone(), extra.clone()])
+        .err()
+        .expect("overlapping add_dir must conflict with in-flight spawn");
+    assert!(err_add_dir.contains("in-flight-spawn"), "got {err_add_dir}");
+
+    // Unrelated directory must still be reservable concurrently.
+    let ok_other = reserve_slot(&reg, 4, std::slice::from_ref(&unrelated))
+        .expect("non-overlapping directory must not conflict");
+    drop(ok_other);
+
+    // Once the in-flight reservation drops, the same paths can be reserved again.
+    drop(reservation);
+    let after = reserve_slot(&reg, 4, &[base.clone(), extra.clone()])
+        .expect("reservation after drop must succeed");
+    drop(after);
+
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&extra);
+    let _ = std::fs::remove_dir_all(&unrelated);
+}

@@ -212,12 +212,17 @@ systemctl --user enable --now dsh-task-queue.timer
 `hub.claim_*` の状態は `<hub_root>/state/claims.json` に保存する（`0600`、親ディレクトリ `0700`）。
 
 - **TTL**: 既定 2700 秒、最小 60、最大 14400（`ttl_secs`）。期限切れは読み書き時に破棄
-- **上限**: active 256 件、完了済み冪等履歴 100 件、ファイル 512 KiB
-- **排他**: プロセス内 Mutex + 一時ファイル rename。複数プロセスで同一 store を共有する前提は置かない（単一インスタンス運用）
-- **破損時**: version 不一致・不正レコード・キー不一致は Fail-Closed でエラーになる。`jq . claims.json` で確認し、
+- **上限**: active 256 件、履歴（完了済み冪等レコードおよび `aborted` tombstone）最大 100 件、ファイル 512 KiB（読み書き双方で検証）
+- **冪等性・監査**:
+  - `already_completed` 判定は `(resource_key, idempotency_key)` かつ `outcome == "completed"` にスコープされる（直近 100 件の履歴内）。`aborted` tombstone は監査履歴に残るが再 acquire をブロックしない
+  - `hub.claim_release` で `force: true` を指定した場合、解放者（`released_by`）と `forced: true` を履歴と応答に記録する
+  - 同一 `holder` による再 acquire 時は、省略したメタデータ（`idempotency_key` / `base_sha` / `worktree` / `ref`）を既存 lease から継承する
+  - `hub.claim_list` は `limit`（既定 100、1〜256）で `active` / `completed` それぞれの返却件数を制限し、`*_total` / `*_truncated` を返す
+- **排他**: プロセス内 `Mutex` + OS アドバイザリファイルロック（`<hub_root>/state/.claims.lock`、`0600`、symlink 拒否）+ 一時ファイル `sync_all` & 原子 `rename` により跨プロセス排他を実現する（lock-free CAS ではない）
+- **破損時**: version 不一致（`version == 1` 必須）・不正レコード・型不一致・キー不一致は Fail-Closed でエラーになる。`jq . claims.json` で確認し、
   復旧できない場合はサービス停止後に `mv claims.json claims.json.corrupt-$(date +%Y%m%d%H%M%S)` で退避してから再 acquire する
   （退避すると active lease は失われるため、`hub.claim_list` の結果を先に記録する）
-- **一時ファイル**: `.claims.json.tmp.*` は 1 時間経過後、次回保存時に回収される
+- **一時ファイル**: `.claims.json.tmp.*` は 1 時間経過後、起動時および次回保存時に回収される
 
 ## 開発
 

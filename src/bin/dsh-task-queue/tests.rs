@@ -26,11 +26,13 @@ fn extracts_only_open_prefixed_unassigned_tasks_and_next_page_token() {
 
 #[test]
 fn parses_valid_dispatch_spec_defaults_to_read_only_and_gates_write() {
-    let body = "```json\n{\"cwd\":\"/home/user/work\",\"prompt\":\"check\",\"timeout_secs\":300}\n```";
+    let body =
+        "```json\n{\"cwd\":\"/home/user/work\",\"prompt\":\"check\",\"timeout_secs\":300}\n```";
     let spec = parse_dispatch_spec(body, false).unwrap();
     assert_eq!(spec.permission_mode, "read-only");
 
-    let write_body = r#"{"cwd":"/home/user/work","permission_mode":"workspace-write","prompt":"edit"}"#;
+    let write_body =
+        r#"{"cwd":"/home/user/work","permission_mode":"workspace-write","prompt":"edit"}"#;
     assert!(parse_dispatch_spec(write_body, false).is_err());
     assert_eq!(
         parse_dispatch_spec(write_body, true)

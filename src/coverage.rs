@@ -207,7 +207,7 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         read_only_hint: false,
         destructive_hint: false,
         open_world_hint: false,
-        boundary_controls: "allow_actions gate; atomic rename CAS lease; bounded TTL/entries",
+        boundary_controls: "allow_actions gate; file-locked atomic rename lease; bounded TTL/entries",
     },
     ToolCoverageSpec {
         name: "hub.claim_renew",
@@ -252,7 +252,7 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         read_only_hint: false,
         destructive_hint: true,
         open_world_hint: true,
-        boundary_controls: "allow_actions gate; danger-full-access fail-closed default; PC_BRIDGE_ALLOWED_ROOTS; cwd/add_dirs CAS lease; scrubbed env; downstream DSH workspace-write & policy-guard",
+        boundary_controls: "allow_actions gate; danger-full-access fail-closed default; PC_BRIDGE_ALLOWED_ROOTS; cwd/add_dirs file-locked lease; scrubbed env; downstream DSH workspace-write & policy-guard",
     },
     ToolCoverageSpec {
         name: "pc.dsh_run_status",
@@ -280,7 +280,7 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         read_only_hint: false,
         destructive_hint: true,
         open_world_hint: true,
-        boundary_controls: "allow_actions + allow_agy_auto fail-closed gates; configurable concurrency cap (default 10); model allowlist; PC_BRIDGE_ALLOWED_ROOTS; cwd CAS lease; scrubbed env; downstream agy-policy-hook (policy-guard)",
+        boundary_controls: "allow_actions + allow_agy_auto fail-closed gates; configurable concurrency cap (default 10); model allowlist; PC_BRIDGE_ALLOWED_ROOTS; cwd file-locked lease; scrubbed env; downstream agy-policy-hook (policy-guard)",
     },
     ToolCoverageSpec {
         name: "pc.agy_run_status",

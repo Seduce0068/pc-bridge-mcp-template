@@ -26,6 +26,8 @@ fn main() {
         }
     };
 
+    claims::sweep_stale_tmp_on_startup(&config);
+
     if let Err(err) = http::serve(config) {
         eprintln!("pc-bridge-mcp server error: {err}");
         process::exit(1);

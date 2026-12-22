@@ -15,13 +15,13 @@ concurrency:
 
 jobs:
   gates:
-    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@667414117310831c2bafe5c94dad04e42a36e2cb # v1
+    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@ebbd5615178288be31bd05eeee7e087804ca999e # v1
     with:
       locked: true
       warn_rs_bytes: 45000
       max_rs_bytes: 49999
   lint-gates:
     if: github.event_name == 'pull_request'
-    uses: Seduce0068/workflows/.github/workflows/lint-gates.yml@667414117310831c2bafe5c94dad04e42a36e2cb # v1
+    uses: Seduce0068/workflows/.github/workflows/lint-gates.yml@ebbd5615178288be31bd05eeee7e087804ca999e # v1
     with:
       mode: diff

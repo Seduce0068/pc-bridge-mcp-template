@@ -6,7 +6,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const TIMEOUT_PIPE_REAP_GRACE: Duration = Duration::from_millis(200);
+// Upper bound on how long a reaped command waits for its pipe readers. A
+// grandchild that inherited stdout/stderr can keep them open forever.
+const PIPE_REAP_GRACE: Duration = Duration::from_millis(200);
+
+type StreamResult = (String, bool);
+type DrainedStreams = (Option<StreamResult>, Option<StreamResult>);
 
 #[derive(Debug)]
 pub struct CmdOutput {
@@ -105,10 +110,11 @@ pub fn run_command_with_timeout(
 
     let reap_pipes_bounded = |t_in: Option<(thread::JoinHandle<()>, mpsc::Receiver<()>)>,
                               t_out: thread::JoinHandle<()>,
-                              rx_out: mpsc::Receiver<(String, bool)>,
+                              rx_out: &mpsc::Receiver<(String, bool)>,
                               t_err: thread::JoinHandle<()>,
-                              rx_err: mpsc::Receiver<(String, bool)>| {
-        let deadline = Instant::now() + TIMEOUT_PIPE_REAP_GRACE;
+                              rx_err: &mpsc::Receiver<(String, bool)>|
+     -> DrainedStreams {
+        let deadline = Instant::now() + PIPE_REAP_GRACE;
         if let Some((handle, rx_in)) = t_in {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rx_in.recv_timeout(rem).is_ok() {
@@ -116,13 +122,16 @@ pub fn run_command_with_timeout(
             }
         }
         let rem = deadline.saturating_duration_since(Instant::now());
-        if rx_out.recv_timeout(rem).is_ok() {
+        let out = rx_out.recv_timeout(rem).ok();
+        if out.is_some() {
             let _ = t_out.join();
         }
         let rem = deadline.saturating_duration_since(Instant::now());
-        if rx_err.recv_timeout(rem).is_ok() {
+        let err = rx_err.recv_timeout(rem).ok();
+        if err.is_some() {
             let _ = t_err.join();
         }
+        (out, err)
     };
 
     let started = Instant::now();
@@ -133,7 +142,7 @@ pub fn run_command_with_timeout(
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    reap_pipes_bounded(t_in, t_out, rx_out, t_err, rx_err);
+                    reap_pipes_bounded(t_in, t_out, &rx_out, t_err, &rx_err);
                     let label = if timeout.as_secs() > 0 {
                         format!("{}s", timeout.as_secs())
                     } else {
@@ -146,19 +155,17 @@ pub fn run_command_with_timeout(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                reap_pipes_bounded(t_in, t_out, rx_out, t_err, rx_err);
+                reap_pipes_bounded(t_in, t_out, &rx_out, t_err, &rx_err);
                 return Err(format!("wait failed for {prog}: {e}"));
             }
         }
     };
 
-    if let Some((handle, _rx_in)) = t_in {
-        let _ = handle.join();
-    }
-    let _ = t_out.join();
-    let _ = t_err.join();
-    let (stdout, stdout_truncated) = rx_out.try_recv().unwrap_or_else(|_| (String::new(), false));
-    let (stderr, _) = rx_err.try_recv().unwrap_or_else(|_| (String::new(), false));
+    // Reap first, then drain with a deadline: a grandchild holding the pipes
+    // must not block the caller after the command itself has exited.
+    let (stdout, stderr) = reap_pipes_bounded(t_in, t_out, &rx_out, t_err, &rx_err);
+    let (stdout, stdout_truncated) = stdout.unwrap_or_else(|| (String::new(), false));
+    let (stderr, _) = stderr.unwrap_or_else(|| (String::new(), false));
 
     Ok(CmdOutput {
         status_code: status.code().unwrap_or(-1),
@@ -308,6 +315,44 @@ mod tests {
             started.elapsed() < Duration::from_millis(1200),
             "timeout hung waiting on grandchild pipe: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_run_command_does_not_hang_when_grandchild_holds_pipe_after_exit() {
+        let dir = std::env::temp_dir().join(format!("pc-bridge-proc-drain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > {}; exit 0", pidfile.display());
+
+        let started = Instant::now();
+        let out = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", &script],
+            Some(&dir),
+            None,
+            Duration::from_secs(10),
+            1024,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        if let Ok(pid) = std::fs::read_to_string(&pidfile)
+            .unwrap_or_default()
+            .trim()
+            .parse::<u32>()
+        {
+            let _ = std::process::Command::new("/bin/kill")
+                .args(["-9", "--", &pid.to_string()])
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(out.status_code, 0);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "normal exit hung waiting on grandchild pipe: {elapsed:?}"
         );
     }
 }

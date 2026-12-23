@@ -10,9 +10,13 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// Upper bound on how long a reaped job waits for its stdout/stderr readers to
+// hit EOF. A grandchild that inherited the pipes can keep them open forever.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 pub const AGY_ALLOWED_MODELS_SUMMARY: &[&str] = &[
     "gemini-4-neon-{low,medium,high,xhigh}",
@@ -558,8 +562,16 @@ pub(super) fn spawn_job_in_registry_full(
         record.timeout_secs
     );
 
-    let t_out = thread::spawn(move || read_stream_into(stdout_pipe, stdout));
-    let t_err = thread::spawn(move || read_stream_into(stderr_pipe, stderr));
+    let (tx_out, rx_out) = mpsc::channel();
+    let t_out = thread::spawn(move || {
+        read_stream_into(stdout_pipe, stdout);
+        let _ = tx_out.send(());
+    });
+    let (tx_err, rx_err) = mpsc::channel();
+    let t_err = thread::spawn(move || {
+        read_stream_into(stderr_pipe, stderr);
+        let _ = tx_err.send(());
+    });
 
     let health_stdout = Arc::clone(&record.stdout);
     let health_stderr = Arc::clone(&record.stderr);
@@ -623,8 +635,11 @@ pub(super) fn spawn_job_in_registry_full(
         }
         drop(temp_patch);
 
-        // On normal exit, drain pipes before marking terminal so callers see full output.
-        // On cancel/timeout, mark terminal immediately so grandchild-held pipes cannot stall status.
+        // Mark terminal as soon as the child is reaped. A grandchild that inherited
+        // stdout/stderr keeps the pipes open past EOF, so an unbounded join here would
+        // leave the job running forever and pin its concurrency slot. The drain below
+        // is bounded; on expiry the readers are detached and keep appending output
+        // until they reach EOF.
         let update_state = || {
             let elapsed = started_at.elapsed().as_secs();
             if let Ok(mut st) = state.lock() {
@@ -639,13 +654,14 @@ pub(super) fn spawn_job_in_registry_full(
             );
         };
 
-        if matches!(final_status, JobStatus::Completed | JobStatus::Failed) {
+        update_state();
+        let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
+        let rem = drain_deadline.saturating_duration_since(Instant::now());
+        if rx_out.recv_timeout(rem).is_ok() {
             let _ = t_out.join();
-            let _ = t_err.join();
-            update_state();
-        } else {
-            update_state();
-            let _ = t_out.join();
+        }
+        let rem = drain_deadline.saturating_duration_since(Instant::now());
+        if rx_err.recv_timeout(rem).is_ok() {
             let _ = t_err.join();
         }
 

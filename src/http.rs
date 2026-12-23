@@ -248,6 +248,29 @@ fn read_line_limited<R: BufRead>(
         .map_err(|_| (400, "invalid utf-8 in headers"))
 }
 
+fn read_exact_deadline<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), (u16, &'static str)> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        if Instant::now() > deadline {
+            return Err((408, "request timeout"));
+        }
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => return Err((400, "incomplete body")),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return Err((408, "request timeout"));
+            }
+            Err(_) => return Err((400, "incomplete body")),
+        }
+    }
+    Ok(())
+}
+
 fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static str)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -344,17 +367,8 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
         if len > MAX_BODY_BYTES {
             return Err((413, "payload too large"));
         }
-        if Instant::now() > deadline {
-            return Err((408, "request timeout"));
-        }
         let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf).map_err(|e| {
-            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
-                (408, "request timeout")
-            } else {
-                (400, "incomplete body")
-            }
-        })?;
+        read_exact_deadline(&mut reader, &mut buf, deadline)?;
         buf
     } else {
         Vec::new()
@@ -895,6 +909,76 @@ mod tests {
         let expired = Instant::now() - Duration::from_secs(1);
         let mut cur_expired = Cursor::new(b"2\r\nhi\r\n0\r\n\r\n".as_slice());
         assert_eq!(read_chunked(&mut cur_expired, expired).unwrap_err().0, 408);
+    }
+
+    struct TrickleReader {
+        remaining: usize,
+        delay: Duration,
+    }
+
+    impl Read for TrickleReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 || buf.is_empty() {
+                return Ok(0);
+            }
+            thread::sleep(self.delay);
+            self.remaining -= 1;
+            buf[0] = b'x';
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn test_read_exact_deadline_aborts_slow_trickle() {
+        // A client that keeps sending one byte at a time must not be able to
+        // extend a Content-Length body read past the request deadline.
+        let mut reader = TrickleReader {
+            remaining: 1024,
+            delay: Duration::from_millis(5),
+        };
+        let mut buf = vec![0u8; 1024];
+        let deadline = Instant::now() + Duration::from_millis(20);
+        assert_eq!(
+            read_exact_deadline(&mut reader, &mut buf, deadline)
+                .unwrap_err()
+                .0,
+            408
+        );
+        assert!(reader.remaining > 0, "read continued past the deadline");
+    }
+
+    #[test]
+    fn test_read_exact_deadline_complete_short_and_expired() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut cur = Cursor::new(b"hello".as_slice());
+        let mut buf = [0u8; 5];
+        read_exact_deadline(&mut cur, &mut buf, deadline).unwrap();
+        assert_eq!(&buf, b"hello");
+
+        // EOF before the advertised length is an incomplete body (400).
+        let mut short = Cursor::new(b"hi".as_slice());
+        let mut buf = [0u8; 5];
+        assert_eq!(
+            read_exact_deadline(&mut short, &mut buf, deadline)
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        // An already expired deadline returns 408 without reading.
+        let mut pending = TrickleReader {
+            remaining: 1,
+            delay: Duration::ZERO,
+        };
+        let mut buf = [0u8; 1];
+        let expired = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            read_exact_deadline(&mut pending, &mut buf, expired)
+                .unwrap_err()
+                .0,
+            408
+        );
+        assert_eq!(pending.remaining, 1);
     }
 
     #[test]

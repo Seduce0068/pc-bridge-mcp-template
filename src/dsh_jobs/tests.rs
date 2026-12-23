@@ -544,6 +544,53 @@ fn test_shutdown_stops_all_running_jobs_and_grandchildren() {
     assert!(dead, "grandchild {grandchild_pid} survived shutdown");
 }
 
+// A normal child exit must not wait forever on stdout/stderr held open by a
+// grandchild: the job has to become terminal (and free its slot) right after
+// the reap, while the readers drain with a bounded deadline.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_normal_exit_releases_slot_when_grandchild_holds_pipe() {
+    let registry = Mutex::new(JobRegistry::new());
+    let dir = grandchild_test_dir("drain");
+    let pidfile = dir.join("grandchild.pid");
+    let script = format!("sleep 30 & echo $! > {}; exit 0", pidfile.display());
+
+    let started = Instant::now();
+    let record = spawn_job_in_registry(
+        &registry,
+        SpawnSpec {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            cwd: dir.clone(),
+            stdin_data: Vec::new(),
+            permission_mode: "read-only".to_string(),
+            timeout_secs: 30,
+            set_node_options: false,
+            notify_config: None,
+            lease_config: None,
+        },
+        10,
+    )
+    .unwrap();
+    let grandchild_pid = wait_for_grandchild_pid(&pidfile);
+
+    let status = wait_until_terminal(&registry, &record.id);
+    let elapsed = started.elapsed();
+    let running = registry.lock().unwrap().running_count();
+
+    let _ = std::process::Command::new("/bin/kill")
+        .args(["-9", "--", &grandchild_pid.to_string()])
+        .status();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(status["status"], "completed", "status={status}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "normal exit stalled on grandchild pipe: {elapsed:?}"
+    );
+    assert_eq!(running, 0, "concurrency slot was not released");
+}
+
 #[test]
 fn test_spawn_failure_releases_reserved_slot() {
     let registry = Mutex::new(JobRegistry::new());

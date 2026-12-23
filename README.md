@@ -17,7 +17,7 @@ Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
 | `src/jobs_ui.rs` | 非同期ジョブ監視 Web UI / PWA アセット |
 | `src/dsh_jobs.rs` | 非同期 DSH ヘッドレスジョブ管理（開始・状態確認・キャンセル） |
 | `src/proc.rs` | 外部コマンド実行（タイムアウト・出力上限つき） |
-| `src/bin/dsh-task-queue.rs` | 読み取り専用 `gwscli tasks list_tasks` → ローカル `pc.dsh_run_start` ポーラー |
+| `src/bin/dsh-task-queue/main.rs`（+ `state.rs`） | 読み取り専用 `gwscli tasks list_tasks` → ローカル `pc.dsh_run_start` ポーラー |
 
 ## 起動
 

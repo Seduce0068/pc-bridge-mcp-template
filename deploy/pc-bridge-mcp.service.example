@@ -2,6 +2,9 @@
 Description=pc-bridge-mcp (local PC & Android MCP bridge)
 After=network-online.target
 Wants=network-online.target
+# Optional: uncomment after creating a failure-notifier template unit (e.g. ~/.config/systemd/user/notify-failure@.service).
+# Fires if the service enters the failed state (for example after exhausting restart attempts).
+# OnFailure=notify-failure@%n.service
 
 [Service]
 Type=simple

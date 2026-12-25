@@ -94,6 +94,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 ## 運用（デプロイ・ロールバック・ヘルスチェック）
 
 - systemd user unit 雛形: `deploy/pc-bridge-mcp.service.example`（環境変数ファイルは `.env.example` を `~/.config/pc-bridge-mcp/env` にコピーして `chmod 600`）
+- 失敗通知（任意）: `deploy/pc-bridge-mcp.service.example` と `deploy/dsh-task-queue.service.example` の `[Unit]` に `# OnFailure=notify-failure@%n.service` の例を記載している。通知を有効化する場合は `~/.config/systemd/user/notify-failure@.service`（`%i` で失敗ユニット名を受け取り、`journalctl --user -u %i -n 20` 等を任意の通知手段へ送るテンプレートユニット）を作成したうえで該当行のコメントを外し、`systemctl --user daemon-reload` を実行する。
 - `GET /healthz`: プロセス生存確認（`200 {"ok":true}`）
 - `GET /readyz`: シャットダウン状態・`PC_BRIDGE_ALLOWED_ROOTS` 全ディレクトリ到達性・`version`・`git_sha`・`audit_log_failures`・`running_jobs`・`active_connections`・`uptime_secs` を返却（正常時 `200 {"ready":true,...}`、不可/終了中 `503 {"ready":false,"reason":"...",...}`）
 - 起動時に非秘密の設定サマリ 1 行（バージョン・`git_sha`・bind・許可ルート数・各種フラグ）を `stderr` へ出力する。

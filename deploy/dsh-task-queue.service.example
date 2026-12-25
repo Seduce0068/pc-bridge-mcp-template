@@ -2,6 +2,9 @@
 Description=Poll Google Tasks [DSH-QUEUE] via read-only gwscli and dispatch to local pc-bridge-mcp
 After=pc-bridge-mcp.service
 Wants=pc-bridge-mcp.service
+# Optional: uncomment after creating a failure-notifier template unit (e.g. ~/.config/systemd/user/notify-failure@.service).
+# Fires when a scheduled oneshot poll exits with a non-zero status (e.g. auth/config error or seen.json cap reached).
+# OnFailure=notify-failure@%n.service
 
 [Service]
 Type=oneshot

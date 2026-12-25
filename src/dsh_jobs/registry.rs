@@ -1,4 +1,5 @@
-use super::spawn::{PermissionMode, terminate_child_group};
+use super::spawn::PermissionMode;
+use crate::proc::terminate_child_group;
 use crate::security::{Config, trim_incomplete_utf8_tail};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -10,15 +11,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const MAX_PROMPT_CHARS: usize = 8000;
 pub(super) const MIN_TIMEOUT_SECS: u64 = 30;
-pub(super) const DEFAULT_TIMEOUT_SECS: u64 = 600;
-pub(super) const MAX_TIMEOUT_SECS: u64 = 1800;
 pub(super) const MAX_ADD_DIRS: usize = 4;
 pub(super) const MAX_RETAINED_JOBS: usize = 32;
 pub(super) const MAX_JOB_OUTPUT_BYTES: usize = 256 * 1024;
 pub(super) const MIN_TAIL_BYTES: usize = 256;
 pub(super) const DEFAULT_TAIL_BYTES: usize = 16 * 1024;
 pub(super) const MAX_TAIL_BYTES: usize = 64 * 1024;
-pub(super) const GROUP_TERM_GRACE: Duration = Duration::from_millis(500);
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,10 +105,13 @@ pub(super) struct JobState {
     pub(super) exit_code: Option<i32>,
     pub(super) finished_elapsed_secs: Option<u64>,
     pub(super) error: Option<String>,
+    pub(super) failure_category: Option<String>,
+    pub(super) failure_detail: Option<String>,
 }
 
 pub(super) struct JobRecord {
     pub(super) id: String,
+    pub(super) harness: &'static str,
     pub(super) cwd: PathBuf,
     pub(super) permission_mode: String,
     pub(super) timeout_secs: u64,
@@ -123,6 +124,8 @@ pub(super) struct JobRecord {
     pub(super) stdout: Arc<Mutex<StreamBuf>>,
     pub(super) stderr: Arc<Mutex<StreamBuf>>,
     pub(super) cancel_requested: Arc<AtomicBool>,
+    pub(super) cleanup_done: Arc<AtomicBool>,
+    pub(super) agy_consult: Arc<Mutex<super::agy_consult::AgyConsultState>>,
 }
 
 impl JobRecord {
@@ -130,6 +133,17 @@ impl JobRecord {
         state
             .finished_elapsed_secs
             .unwrap_or_else(|| self.started_at.elapsed().as_secs())
+    }
+
+    pub(super) fn is_terminal(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.status.is_terminal())
+            .unwrap_or(true)
+    }
+
+    pub(super) fn is_finished(&self) -> bool {
+        self.is_terminal() && self.cleanup_done.load(Ordering::Acquire)
     }
 }
 
@@ -285,6 +299,7 @@ pub(super) struct SpawnSpec {
     pub(super) set_node_options: bool,
     pub(super) notify_config: Option<Config>,
     pub(super) lease_config: Option<Config>,
+    pub(super) email_notify: Option<crate::dsh_jobs::email_notify::EmailNotifyConfig>,
 }
 
 #[derive(Debug)]
@@ -300,6 +315,7 @@ pub(super) struct AutoLeaseGuard {
     pub(super) resource_key: String,
     pub(super) holder: String,
     pub(super) active: bool,
+    pub(super) renew_failures: u64,
 }
 
 impl AutoLeaseGuard {
@@ -372,10 +388,9 @@ pub(super) fn reserve_slot<'a>(
     if reg.shutting_down {
         return Err("server is shutting down; cannot start new dsh jobs".to_string());
     }
-    let limit = max_concurrent_jobs.max(1);
-    if reg.occupied_slots() >= limit {
+    if max_concurrent_jobs > 0 && reg.occupied_slots() >= max_concurrent_jobs {
         return Err(format!(
-            "too many concurrent dsh jobs (max {limit}); wait or cancel an active job"
+            "too many concurrent dsh jobs (max {max_concurrent_jobs}); wait or cancel an active job"
         ));
     }
     if !write_paths.is_empty()
@@ -448,27 +463,19 @@ pub(super) fn shutdown_jobs_in_registry(
         reg.shutting_down = true;
         reg.jobs
             .iter()
-            .filter(|job| {
-                job.state
-                    .lock()
-                    .map(|s| !s.status.is_terminal())
-                    .unwrap_or(false)
-            })
+            .filter(|job| !job.is_finished())
             .cloned()
             .collect()
     };
     let requested = running.len();
     for job in &running {
-        job.cancel_requested.store(true, Ordering::Relaxed);
+        if !job.is_terminal() {
+            job.cancel_requested.store(true, Ordering::Relaxed);
+        }
     }
     let deadline = Instant::now() + grace;
     loop {
-        let any_running = running.iter().any(|job| {
-            job.state
-                .lock()
-                .map(|s| !s.status.is_terminal())
-                .unwrap_or(false)
-        });
+        let any_running = running.iter().any(|job| !job.is_finished());
         let in_flight = match registry.lock() {
             Ok(reg) => reg.reserved_slots,
             Err(poisoned) => poisoned.into_inner().reserved_slots,
@@ -480,12 +487,7 @@ pub(super) fn shutdown_jobs_in_registry(
     }
     let still_running: Vec<String> = running
         .iter()
-        .filter(|job| {
-            job.state
-                .lock()
-                .map(|s| !s.status.is_terminal())
-                .unwrap_or(false)
-        })
+        .filter(|job| !job.is_finished())
         .map(|job| job.id.clone())
         .collect();
     let stopped = requested.saturating_sub(still_running.len());

@@ -297,7 +297,7 @@ mod tests {
         match handle_payload(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &cfg) {
             McpOutcome::Json(v) => {
                 let tools = v["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 15);
+                assert_eq!(tools.len(), 16);
             }
             McpOutcome::AcceptedEmpty => panic!("expected json"),
         }
@@ -416,7 +416,7 @@ mod tests {
         ) {
             McpOutcome::Json(v) => {
                 let tools = v["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 24);
+                assert_eq!(tools.len(), 26);
                 let start_tool = tools
                     .iter()
                     .find(|t| t["name"] == "pc.dsh_run_start")
@@ -660,7 +660,7 @@ mod tests {
         ) {
             McpOutcome::Json(v) => {
                 let tools = v["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 27);
+                assert_eq!(tools.len(), 29);
                 assert!(tools.iter().any(|t| t["name"] == "pc.agy_run_start"));
                 assert!(tools.iter().any(|t| t["name"] == "pc.agy_run_status"));
                 assert!(tools.iter().any(|t| t["name"] == "pc.agy_run_cancel"));

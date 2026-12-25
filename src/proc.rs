@@ -1,17 +1,18 @@
 use crate::security::{scrubbed_command, trim_incomplete_utf8_tail};
 use std::io::{ErrorKind, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Upper bound on how long a reaped command waits for its pipe readers. A
-// grandchild that inherited stdout/stderr can keep them open forever.
-const PIPE_REAP_GRACE: Duration = Duration::from_millis(200);
+const TIMEOUT_PIPE_REAP_GRACE: Duration = Duration::from_millis(200);
+const GROUP_TERM_GRACE: Duration = Duration::from_millis(500);
 
-type StreamResult = (String, bool);
-type DrainedStreams = (Option<StreamResult>, Option<StreamResult>);
+type Captured = (String, bool);
+type StdinWriter = (thread::JoinHandle<()>, mpsc::Receiver<()>);
 
 #[derive(Debug)]
 pub struct CmdOutput {
@@ -19,6 +20,7 @@ pub struct CmdOutput {
     pub stdout: String,
     pub stderr: String,
     pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> (String, bool) {
@@ -51,6 +53,84 @@ fn read_capped<R: Read>(mut reader: R, max_bytes: usize) -> (String, bool) {
     (String::from_utf8_lossy(slice).into_owned(), truncated)
 }
 
+// INVARIANT: child processes are spawned with process_group(0) on Unix, so the
+// child pid is also its process-group id. Signalling `-pgid` therefore reaches
+// the leader and every descendant that stayed in the group (grandchildren).
+// Descendants that explicitly detach into a new session/group (e.g. `setsid`)
+// are outside PGID containment and rely on systemd cgroup cleanup on stop.
+// `unsafe` is forbidden in this crate, so group signalling goes through the
+// external `kill` utility (procps-ng) instead of libc `killpg`.
+#[cfg(unix)]
+fn signal_process_group(pgid: i32, signal: &str) -> bool {
+    if pgid <= 1 {
+        return false;
+    }
+    for program in ["/bin/kill", "/usr/bin/kill"] {
+        match scrubbed_command(program)
+            .arg(format!("-{signal}"))
+            .arg("--")
+            .arg(format!("-{pgid}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => return status.success(),
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                if signal != "0" {
+                    eprintln!(
+                        "WARN: pc-bridge-mcp failed to invoke {program} -{signal} -- -{pgid}: {e}; falling back to leader-only kill"
+                    );
+                }
+                return false;
+            }
+        }
+    }
+    if signal != "0" {
+        eprintln!(
+            "WARN: pc-bridge-mcp could not find /bin/kill or /usr/bin/kill for -{signal} -- -{pgid}; falling back to leader-only kill"
+        );
+    }
+    false
+}
+
+#[cfg(unix)]
+fn process_group_alive(pgid: i32) -> bool {
+    signal_process_group(pgid, "0")
+}
+
+pub(crate) fn terminate_child_group(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = i32::try_from(child.id()).unwrap_or(-1);
+        if pgid > 1 && signal_process_group(pgid, "TERM") {
+            let deadline = Instant::now() + GROUP_TERM_GRACE;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+            // The leader may have died from TERM while a grandchild ignored
+            // it, or the leader itself ignored TERM. Escalate the whole
+            // group to KILL if anything in it is still alive.
+            if process_group_alive(pgid) {
+                let _ = signal_process_group(pgid, "KILL");
+            }
+            let _ = child.wait();
+            return;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 pub fn run_command_with_timeout(
     prog: &str,
     args: &[&str],
@@ -59,8 +139,41 @@ pub fn run_command_with_timeout(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<CmdOutput, String> {
+    run_command_with_timeout_env(prog, args, cwd, stdin_data, timeout, max_bytes, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_command_with_timeout_env(
+    prog: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    max_bytes: usize,
+    envs: &[(&str, &str)],
+) -> Result<CmdOutput, String> {
+    run_command_with_timeout_env_policy(prog, args, cwd, stdin_data, timeout, max_bytes, envs, &[])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_command_with_timeout_env_policy(
+    prog: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    max_bytes: usize,
+    envs: &[(&str, &str)],
+    remove_envs: &[&str],
+) -> Result<CmdOutput, String> {
     let mut cmd = scrubbed_command(prog);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for key in remove_envs {
+        cmd.env_remove(key);
+    }
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -69,6 +182,8 @@ pub fn run_command_with_timeout(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd
         .spawn()
@@ -108,13 +223,13 @@ pub fn run_command_with_timeout(
         None
     };
 
-    let reap_pipes_bounded = |t_in: Option<(thread::JoinHandle<()>, mpsc::Receiver<()>)>,
+    let reap_pipes_bounded = |t_in: Option<StdinWriter>,
                               t_out: thread::JoinHandle<()>,
-                              rx_out: &mpsc::Receiver<(String, bool)>,
+                              rx_out: mpsc::Receiver<Captured>,
                               t_err: thread::JoinHandle<()>,
-                              rx_err: &mpsc::Receiver<(String, bool)>|
-     -> DrainedStreams {
-        let deadline = Instant::now() + PIPE_REAP_GRACE;
+                              rx_err: mpsc::Receiver<Captured>|
+     -> (Option<Captured>, Option<Captured>) {
+        let deadline = Instant::now() + TIMEOUT_PIPE_REAP_GRACE;
         if let Some((handle, rx_in)) = t_in {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rx_in.recv_timeout(rem).is_ok() {
@@ -140,9 +255,8 @@ pub fn run_command_with_timeout(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    reap_pipes_bounded(t_in, t_out, &rx_out, t_err, &rx_err);
+                    terminate_child_group(&mut child);
+                    let _ = reap_pipes_bounded(t_in, t_out, rx_out, t_err, rx_err);
                     let label = if timeout.as_secs() > 0 {
                         format!("{}s", timeout.as_secs())
                     } else {
@@ -153,25 +267,26 @@ pub fn run_command_with_timeout(
                 thread::sleep(Duration::from_millis(15));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                reap_pipes_bounded(t_in, t_out, &rx_out, t_err, &rx_err);
+                terminate_child_group(&mut child);
+                let _ = reap_pipes_bounded(t_in, t_out, rx_out, t_err, rx_err);
                 return Err(format!("wait failed for {prog}: {e}"));
             }
         }
     };
 
-    // Reap first, then drain with a deadline: a grandchild holding the pipes
-    // must not block the caller after the command itself has exited.
-    let (stdout, stderr) = reap_pipes_bounded(t_in, t_out, &rx_out, t_err, &rx_err);
-    let (stdout, stdout_truncated) = stdout.unwrap_or_else(|| (String::new(), false));
-    let (stderr, _) = stderr.unwrap_or_else(|| (String::new(), false));
+    // The leader has exited: remaining group members are orphans that may
+    // still hold the pipe ends, so reap the group before collecting output.
+    terminate_child_group(&mut child);
+    let (out, err) = reap_pipes_bounded(t_in, t_out, rx_out, t_err, rx_err);
+    let (stdout, stdout_truncated) = out.unwrap_or_default();
+    let (stderr, stderr_truncated) = err.unwrap_or_default();
 
     Ok(CmdOutput {
         status_code: status.code().unwrap_or(-1),
         stdout,
         stderr,
         stdout_truncated,
+        stderr_truncated,
     })
 }
 
@@ -214,6 +329,22 @@ mod tests {
         assert_eq!(out.stdout, "こんにちは");
         assert_eq!(out.stderr.trim(), "err");
         assert!(!out.stdout_truncated);
+    }
+
+    #[test]
+    fn test_run_command_with_timeout_env_passes_explicit_variables() {
+        let out = run_command_with_timeout_env(
+            "/bin/sh",
+            &["-c", "printf '%s' \"$GOOGLE_LOGTOSTDERR\""],
+            None,
+            None,
+            Duration::from_secs(5),
+            1024,
+            &[("GOOGLE_LOGTOSTDERR", "1")],
+        )
+        .unwrap();
+        assert_eq!(out.status_code, 0);
+        assert_eq!(out.stdout, "1");
     }
 
     #[test]
@@ -318,9 +449,24 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    fn pid_alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 1..)) else {
+            return false;
+        };
+        let Some(state) = after_comm.split_whitespace().next() else {
+            return false;
+        };
+        !matches!(state, "Z" | "X" | "x")
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
-    fn test_run_command_does_not_hang_when_grandchild_holds_pipe_after_exit() {
-        let dir = std::env::temp_dir().join(format!("pc-bridge-proc-drain-{}", std::process::id()));
+    fn test_success_path_reaps_grandchild_holding_pipe() {
+        let dir = std::env::temp_dir().join(format!("pc-bridge-proc-pipe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pidfile = dir.join("grandchild.pid");
@@ -330,29 +476,52 @@ mod tests {
         let out = run_command_with_timeout(
             "/bin/sh",
             &["-c", &script],
-            Some(&dir),
             None,
-            Duration::from_secs(10),
+            None,
+            Duration::from_secs(5),
             1024,
         )
         .unwrap();
-        let elapsed = started.elapsed();
-
-        if let Ok(pid) = std::fs::read_to_string(&pidfile)
-            .unwrap_or_default()
-            .trim()
-            .parse::<u32>()
-        {
-            let _ = std::process::Command::new("/bin/kill")
-                .args(["-9", "--", &pid.to_string()])
-                .status();
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-
         assert_eq!(out.status_code, 0);
         assert!(
-            elapsed < Duration::from_secs(2),
-            "normal exit hung waiting on grandchild pipe: {elapsed:?}"
+            started.elapsed() < Duration::from_millis(1200),
+            "success path hung waiting on grandchild pipe: {:?}",
+            started.elapsed()
         );
+
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_alive(pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        let dead = !pid_alive(pid);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dead, "grandchild {pid} survived the sync run");
+    }
+
+    #[test]
+    fn test_run_command_with_timeout_env_policy_removes_env_and_tracks_stderr_truncation() {
+        let out = run_command_with_timeout_env_policy(
+            "/bin/sh",
+            &[
+                "-c",
+                "printf 'path=%s proxy=%s' \"$PATH\" \"${HTTP_PROXY:-unset}\"; printf '0123456789abcdef' >&2",
+            ],
+            None,
+            None,
+            Duration::from_secs(5),
+            8,
+            &[("PATH", "/usr/bin:/bin")],
+            &["HTTP_PROXY", "http_proxy"],
+        )
+        .unwrap();
+        assert_eq!(out.status_code, 0);
+        assert!(out.stdout_truncated);
+        assert!(out.stderr_truncated);
+        assert_eq!(out.stderr, "01234567");
     }
 }

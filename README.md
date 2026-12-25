@@ -17,7 +17,7 @@ Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
 | `src/jobs_ui.rs` | 非同期ジョブ監視 Web UI / PWA アセット |
 | `src/dsh_jobs.rs` | 非同期 DSH ヘッドレスジョブ管理（開始・状態確認・キャンセル） |
 | `src/proc.rs` | 外部コマンド実行（タイムアウト・出力上限つき） |
-| `src/bin/dsh-task-queue/main.rs`（+ `state.rs`） | 読み取り専用 `gwscli tasks list_tasks` → ローカル `pc.dsh_run_start` ポーラー |
+| `src/bin/dsh-task-queue.rs` | 読み取り専用 `gwscli tasks list_tasks` → ローカル `pc.dsh_run_start` ポーラー |
 
 ## 起動
 
@@ -34,12 +34,16 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - `PC_BRIDGE_ALLOW_NON_LOOPBACK_BIND`（既定 `false`。TLS 終端プロキシと接続元制限の背後で非ループバック bind を明示許可する場合のみ `true` / `1`。有効時は起動時に `WARN:` を出力）
 - `PC_BRIDGE_TOKEN_FILE` または `PC_BRIDGE_TOKEN`（既定ファイル `~/.config/cloudflare/pc-bridge-token`）
 - `PC_BRIDGE_ALLOWED_ROOTS`（**必須**・コロン区切りの許可ディレクトリ）
+- `PC_BRIDGE_ALLOW_WIDE_READ`（既定 `false`。`true` / `1` で `pc.list_dir` / `pc.read_file` / `pc.git_status` / `pc.git_diff` / `pc.run_readonly_cmd` に対し、機微パス以外の `PC_BRIDGE_ALLOWED_ROOTS` 外読み取りを許可する。`pc.dsh_ask` / `pc.dsh_run_start` の `cwd` / `add_dirs` には適用せず常に許可ルート内へ制限する）
 - `PC_BRIDGE_ALLOW_ACTIONS`（書き込み・実行系ツールを有効にする場合のみ `true` / `1`）
+- `PC_BRIDGE_ATOMIC_INSTALL_ALLOWLIST`（任意・カンマまたはコロン区切り。`pc.atomic_install_binary` で `~/.local/bin/<name>` への配置を許可するバイナリ名を追加する。先頭に `=` を付けると既定リストを置換する。不正エントリは `WARN:` を出して無視し、有効リストは起動バナーへ出力する）
 - `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS`（既定 `false`。`pc.dsh_run_start` の `permission_mode: "danger-full-access"` を明示許可する場合のみ `true` / `1`）
 - `PC_BRIDGE_ALLOW_AGY_AUTO`（既定 `false`。`pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` の公開（`PC_BRIDGE_ALLOW_ACTIONS=true` も必要）と `pc.quota_status` の `agy usage` 取得を有効化する場合のみ `true` / `1`）
-- `PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS`（非同期 DSH ジョブの同時実行上限。既定 `10`、許容範囲 `1`〜`32`）
+- `PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS`（非同期 DSH ジョブの同時実行上限。既定 `10`、許容範囲 `1`〜`32`、`0` または `unlimited` で無制限）
+- `PC_BRIDGE_MAX_DSH_TIMEOUT_SECS`（非同期 DSH / agy ジョブのタイムアウト上限秒数。既定 `0`（無制限・上限なし）。`30` 以上の整数を指定すると正値の上限および `timeout_secs` 省略時の既定値になる。`timeout_secs: 0` は常に無制限）
 - `PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS`（非同期 agy ジョブの同時実行上限。既定 `10`、許容範囲 `1`〜`32`）
 - `PC_BRIDGE_NOTIFY_ON_JOB_FINISH`（既定 `true`。非同期 DSH ジョブ終了時のスマホ通知を無効化する場合は `false` / `0`）
+- `PC_BRIDGE_DSH_DONE_EMAIL_ENABLED`（既定 `false`。非同期 DSH / agy ジョブ完了時の `[DSH-DONE]` メール通知（`gwscli gmail send_message`）を有効化する場合のみ `true` / `1`。`pc.dsh_run_start` / `pc.agy_run_start` に任意パラメータ `notify_route` を渡すと件名末尾へ `[ROUTE:<TAG>]` を付与。モデル障害分類時のみ件名末尾へ `[MODEL:<TAG>]` を追加し、本文末尾へ `model:` / `failure_category:` / `failure_detail:` の 3 行を追記する（通常時は従来の 6 行）。補助 CLI `pc-done-notify` は `pc-done` / `ci-watch` / `merge-watch` と `--route <TAG>` をサポート。`PC_BRIDGE_DSH_DONE_EMAIL_TO` 未設定または不正メール形式では無効）・`PC_BRIDGE_DSH_DONE_EMAIL_TO`・`PC_BRIDGE_DSH_DONE_GWSCLI_PATH`（未設定時は `$HOME/.local/bin/gwscli`、未存在なら `gwscli`）・`PC_BRIDGE_DSH_DONE_EMAIL_TIMEOUT_SECS`（既定 `15`、`1`〜`60` にクランプ。capacity 16 の直列キュー、ジョブ単位の重複送信防止、3 連続失敗で 600 秒 Open のサーキットブレーカー付き）
 - `PC_BRIDGE_ADB_MODEL`（任意・優先する Android 端末モデル名。未指定時は最初に見つかった実機を選択）
 - `PC_BRIDGE_HA_URL`・`PC_BRIDGE_HA_TOKEN_FILE`・`PC_BRIDGE_NTFY_TOPIC_FILE`
 - `PC_BRIDGE_HUB_ROOT`（agent-hub のローカルパス。既定 `~/agent-hub`）
@@ -51,9 +55,10 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | ツール | 内容 |
 | --- | --- |
 | `pc.system_status` | PC の状態 |
-| `pc.list_dir` / `pc.read_file` | 許可ルート内の一覧・読み取り |
-| `pc.git_status` / `pc.git_diff` | git 状態・差分 |
-| `pc.dsh_models` | DSH モデルカタログとクールダウン健全性状態 |
+| `pc.list_dir` / `pc.read_file` | 許可ルート内（`PC_BRIDGE_ALLOW_WIDE_READ=true` 時は機微パス以外の任意パス）の一覧・読み取り |
+| `pc.git_status` / `pc.git_diff` | git 状態・差分（`PC_BRIDGE_ALLOW_WIDE_READ=true` 時は機微パス以外の任意リポジトリ可） |
+| `pc.run_readonly_cmd` | シェルなしの許可リスト診断コマンド（`systemctl --user` / `journalctl --user` / `readlink` / `ls` / `stat` / `sha256sum` / `ss` / `ps` / `df` / `free` / `curl http://127.0.0.1` のみ。`/usr/bin`・`/bin` 絶対パス＋固定 `PATH=/usr/bin:/bin`、正のフラグ許可リスト、32KB/ストリーム上限） |
+| `pc.dsh_models` | DSH モデルカタログとクールダウン／`blocked` 健全性状態（`health_file` パスを含む） |
 | `pc.quota_status` | `agy usage`（120秒 TTL キャッシュ・15秒スロットル・single-flight・stderr 破棄）と `pc.dsh_models` 健全性状態を統合返却する読み取り専用ツール（`agy` 取得は `PC_BRIDGE_ALLOW_AGY_AUTO` でゲート） |
 | `phone.status` / `phone.list_files` | Android の状態・ファイル一覧 |
 
@@ -73,8 +78,9 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | `hub.log_event` / `hub.memory_upsert` | agent-hub への追記・メモリ更新（秘密/PII/絶対パス拒否） |
 | `hub.claim_acquire` / `hub.claim_renew` / `hub.claim_release` | タスク/PR/レビューの lease 取得・TTL 更新・解放（ハーネス間の重複作業防止） |
 | `phone.open_url` | スマホで URL を開く（https のみ・1024 文字以内） |
-| `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` | DSH ヘッドレスの非同期実行・ポーリング・キャンセル（`read-only` / `workspace-write`、および `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` の場合のみ `danger-full-access`、同時実行上限は既定10件・環境変数で1〜32件、30〜1800秒） |
-| `pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` | 単発 `agy -p` の非同期実行・ポーリング・キャンセル（`PC_BRIDGE_ALLOW_ACTIONS` と `PC_BRIDGE_ALLOW_AGY_AUTO` の両方が `true` の場合のみ公開。同時実行上限は既定10件（`PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS` で1〜32件）、モデルは `gemini-4-neon-{low,medium,high,xhigh}` / `gemini-4-carbon-{low,medium,high,xhigh}` / `claude-opus-5-5-high` / `claude-sonnet-5-5-*` のみ許可、30〜1800秒） |
+| `pc.atomic_install_binary` | `PC_BRIDGE_ALLOWED_ROOTS` 内の通常ファイルを `~/.local/bin/<name>` へ原子的に配置（src/dest とも `O_NOFOLLOW\|O_NONBLOCK`＋`fstat` 検証、128MiB 上限、インプロセス SHA-256 検証、`~/.local/share/pc-bridge-mcp/backups/<name>.prev-<nanos>-<seq>` へ退避＋`fsync`、`rename(2)`＋ディレクトリ `fsync`） |
+| `pc.dsh_run_start` / `pc.dsh_run_status` / `pc.dsh_run_cancel` | DSH ヘッドレスの非同期実行・ポーリング・キャンセル（`read-only` / `workspace-write`、および `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` の場合のみ `danger-full-access`、同時実行上限は既定10件・`PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS` で1〜32件または`0`/`unlimited`、`timeout_secs` は既定 `0`＝無制限・正値は30秒以上（1〜29秒は30秒へクランプ、`PC_BRIDGE_MAX_DSH_TIMEOUT_SECS` に正値設定時のみ上限適用）・負数は拒否。無制限・4時間超ジョブは auto-lease を1時間ごとに自動更新） |
+| `pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` | 単発 agy の非同期実行・ポーリング・キャンセル（プロンプトは argv ではなく stdin 経由。`PC_BRIDGE_ALLOW_ACTIONS` と `PC_BRIDGE_ALLOW_AGY_AUTO` の両方が `true` の場合のみ公開。同時実行上限は既定10件（`PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS` で1〜32件）、モデルは `gemini-4-neon-{low,medium,high,xhigh}` / `gemini-4-carbon-{low,medium,high,xhigh}` / `claude-opus-5-5-high` / `claude-sonnet-5-5-*` のみ許可、`timeout_secs` は既定 `0`＝無制限・正値は30秒以上（`PC_BRIDGE_MAX_DSH_TIMEOUT_SECS` に正値設定時のみ上限適用）） |
 
 ## 安全方針
 
@@ -85,10 +91,10 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - トークンは環境変数またはファイルから読み、ログ・応答に出さない。
 - `hub.*` の書き込みは `PC_BRIDGE_ALLOW_ACTIONS` 必須で、秘密値・PII・`/home/` 等の絶対パスを拒否する。
   `hub.memory_search` / `hub.get_state` も Tier 2 相当のパス・行を返さない。
-- `pc.dsh_run_*`（`start` / `status` / `cancel`）は一体で `PC_BRIDGE_ALLOW_ACTIONS` 必須（`false` 時はいずれも Fail-Closed で拒否）とし、`cwd` / `add_dirs` は許可ルート内に制限する（`cwd` 省略時の既定 `/tmp` も `PC_BRIDGE_ALLOWED_ROOTS` 内に含まれる場合のみ許可）。同時実行数（既定10、`PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS` で1〜32）・出力容量（ストリームあたり256KiB）・タイムアウト（最大1800秒）を強制し、`danger-full-access` は既定拒否（Fail-Closed）で `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` / `1` の場合のみ許可する。
+- `pc.dsh_run_*`（`start` / `status` / `cancel`）は一体で `PC_BRIDGE_ALLOW_ACTIONS` 必須（`false` 時はいずれも Fail-Closed で拒否）とし、`cwd` / `add_dirs` は許可ルート内に制限する（`cwd` 省略時の既定 `/tmp` も `PC_BRIDGE_ALLOWED_ROOTS` 内に含まれる場合のみ許可）。同時実行数（既定10、`PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS` で1〜32または`0`/`unlimited`）・出力容量（ストリームあたり256KiB）・タイムアウト（既定 `0`＝無制限。`PC_BRIDGE_MAX_DSH_TIMEOUT_SECS` に `30` 以上を指定した場合のみ省略時既定・正値上限が適用され、`timeout_secs: 0` は常に無制限・負数は拒否）を強制し、`danger-full-access` は既定拒否（Fail-Closed）で `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` / `1` の場合のみ許可する。
 - 監査ログ（`audit.jsonl`）の書き込み失敗は握り潰さず、`stderr` への `WARN:` 出力と失敗カウンタ（`pc.system_status` の `audit_log_failures`）で可視化する。
 - **子プロセス環境変数契約**: すべての本番サブプロセス起動は `security::scrubbed_command` を経由し、ブリッジ秘密変数（`PC_BRIDGE_TOKEN` / `PC_BRIDGE_TOKEN_FILE` / `PC_BRIDGE_HA_TOKEN_FILE` / `PC_BRIDGE_NTFY_TOPIC_FILE` / `NTFY_TOPIC` / `PC_CLI_TOKEN` および `PC_BRIDGE_*_{TOKEN,SECRET,KEY,PASSWORD}`、大文字小文字不問）のみを `env::vars_os()` ベースで除去する。非秘密設定（`PC_BRIDGE_ALLOWED_ROOTS` / `PC_BRIDGE_BIND` 等）および DSH/ユーザー環境変数（`DSH_*` / プロバイダ鍵 / `SSH_AUTH_SOCK` / `PATH` 等）は温存する。
-- **応答マスク境界**: ツール成功出力（`mcp.rs` の `Ok` 境界および `dsh_run_status` の `stdout` / `stderr`）は既知秘密のみを置換し、コード差分や設定例を破壊しない。`PC_BRIDGE_TOKEN` は起動時に 8 文字以上を強制（Fail-Closed）し常にマスクする。`NTFY_TOPIC` は URL 形式（`https://ntfy.sh/<topic>`）を長さ問わず常にマスクするが、裸文字列置換は一般語句の誤破壊を避けるため 8 文字以上のみ適用する（8 文字未満では裸文字列置換をスキップし起動時 `WARN:` を出すため、運用上は 8 文字以上のランダムなトピック名を使用する）。エラー応答には汎用パターン（`Bearer` / `api_key=` / `token=` 等）も含む `redact_secrets` を適用する。
+- **応答マスク境界**: ツール成功出力（`mcp.rs` の `Ok` 境界および `dsh_run_status` の `stdout` / `stderr`）は既知秘密のみを置換し、コード差分や設定例を破壊しない。`PC_BRIDGE_TOKEN` は起動時に 8 文字以上を強制（Fail-Closed）し常にマスクする。`NTFY_TOPIC` は URL 形式（`https://ntfy.sh/<topic>`）を長さ問わず常にマスクするが、裸文字列置換は一般語句の誤破壊を避けるため 8 文字以上のみ適用する（8 文字未満では裸文字列置換をスキップし起動時 `WARN:` を出すため、運用上は 8 文字以上のランダムなトピック名を使用する）。エラー応答には汎用パターン（`Bearer` / `api_key=` / `token=` 等）および裸のプロバイダ鍵（`sk-...` / `AIza...` / `ghp_...` 等）を含む `redact_secrets` を適用する。DSH 障害理由の永続化時は `http://` / `https://`（大文字小文字不問）を `[REDACTED_URL]` に置換する。
 - Unix では `pc.dsh_run_*` のジョブを独立プロセスグループ（`pgid == pid`）で起動し、キャンセル・タイムアウト・シャットダウン時にグループ単位で `TERM` → `KILL` を送出する。ただし `setsid` 等で別セッション/別プロセスグループへ明示的に離脱した子孫プロセスは PGID シグナルによる封じ込め対象外であり、サービス停止時は systemd の cgroup 回収（`KillMode=control-group`）に依存する。
 
 ## 運用（デプロイ・ロールバック・ヘルスチェック）
@@ -97,6 +103,14 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - `GET /healthz`: プロセス生存確認（`200 {"ok":true}`）
 - `GET /readyz`: シャットダウン状態・`PC_BRIDGE_ALLOWED_ROOTS` 全ディレクトリ到達性・`version`・`git_sha`・`audit_log_failures`・`running_jobs`・`active_connections`・`uptime_secs` を返却（正常時 `200 {"ready":true,...}`、不可/終了中 `503 {"ready":false,"reason":"...",...}`）
 - 起動時に非秘密の設定サマリ 1 行（バージョン・`git_sha`・bind・許可ルート数・各種フラグ）を `stderr` へ出力する。
+
+### DSH モデル障害分類・`blocked`・通知フォーマット
+
+- **分類対象**: 信頼できる DSH／プロバイダのエラー出力（ジョブの `stderr` および同期 `pc.dsh_ask` の `stderr`）のみを対象にする。`stdout` の任意コード・テスト出力は分類しない。判定は行頭アンカー／構造化形式（`HTTP <status>`、`HTTP/1.1 <status>`、`status code: <status>`、`{"status":<status>}`、`dsh:`／`Error:` 前置き行、行頭のプロバイダエラーコード）に限定し、裸の `contains("410")` / `contains("429")` は使わない。
+- **`blocked`（恒久停止）**: `402` 課金（`BillingRequired`）、`401`/`403` 認証（`AuthError`）、`410`／モデル廃止（`ModelUnavailable`）は `dsh-model-health.json`（既定 `~/.config/pc-bridge-mcp/dsh-model-health.json`、`PC_BRIDGE_DSH_MODEL_HEALTH_FILE` で変更可）へ `status: "blocked"` として永続化する。`blocked` は `apply_success` や後続の過渡的失敗（`429`／クォータ）では上書きされず、古い実行中ジョブの完了が新しい課金／認証ブロックを解除しない。`pc.dsh_models` の `health_file` に状態ファイルパス、`requires_manual_reset` にリセット要否を返す。
+- **手動リセット**: サーバ停止後または稼働中に `pc-bridge-mcp --reset-blocked-models [MODEL_ID]` を実行する（`MODEL_ID` 省略時は `blocked` の全モデルを `healthy` へ戻す。`PC_BRIDGE_DSH_MODEL_HEALTH_FILE` を尊重）。分類・`blocked` 遷移・無視された古い結果・手動リセットは `stderr` へ構造化ログ（`model=... category=... detail=...`）で出力し、非同期ジョブの `pc.dsh_run_status` には `failure_category` / `failure_detail` を追加する。
+- **スキーマ互換性**: 健康状態ファイルは `version: 2` で保存する（`version: 1` は後方互換で読込）。未知の `status` は `Healthy` へ fail-open せず `blocked`（`last_failure_category: "unknown_status"`）として扱い、未対応の `version` は Fail-Closed でエラーにする。旧バイナリへロールバックすると `version: 2` の `blocked` を解釈できず healthy 扱いになるため、ロールバック時は状態ファイルのバックアップ／手動確認を行う。
+- **通知ワイヤ形式**: メール件名は従来の `[DSH-DONE] <HARNESS> <status> <job_id> (<repo>)`（`notify_route` 時は末尾に `[ROUTE:<TAG>]`）を維持し、モデル障害時のみ末尾へ `[MODEL:<TAG>]` を追加する。本文は通常 6 行の末尾に `model:` / `failure_category:` / `failure_detail:` を追記（計 9 行）。スマホ通知はタイトル `"<LABEL> <status> [<TAG>] (<cwd>)"`（100 文字上限に収まるよう `cwd` を `...` で切り詰め）、本文は従来の `"<job_id> | <elapsed>s exit=<code>"` を維持しモデル障害時のみ末尾へ `" | model=<id> detail=<detail>"` を追加する。
 
 ### デプロイ（systemd user service・失敗時自動ロールバック付き）
 
@@ -185,6 +199,19 @@ install -m 755 target/release/pc-bridge-mcp.prev target/release/pc-bridge-mcp
 systemctl --user start pc-bridge-mcp.service
 systemctl --user is-active pc-bridge-mcp.service
 curl -fsS --connect-timeout 2 --max-time 5 "http://${PC_BRIDGE_BIND:-127.0.0.1:8088}/readyz"
+```
+
+### `pc.atomic_install_binary` のロールバック手順
+
+`pc.atomic_install_binary` で `~/.local/bin/<name>` を更新した場合、旧バイナリは `~/.local/share/pc-bridge-mcp/backups/<name>.prev-<nanos>-<seq>` へ退避される。切り戻す場合は最新の退避ファイルを確認して原子的に戻す:
+
+```bash
+set -euo pipefail
+NAME="policy-guard"
+BACKUP="$(ls -1t "$HOME/.local/share/pc-bridge-mcp/backups/${NAME}.prev-"* | head -n 1)"
+test -f "$BACKUP"
+install -m 755 "$BACKUP" "$HOME/.local/bin/.${NAME}.rollback.$$"
+mv -f "$HOME/.local/bin/.${NAME}.rollback.$$" "$HOME/.local/bin/${NAME}"
 ```
 
 ### dsh-task-queue（Google Tasks ポーラー）

@@ -1,22 +1,86 @@
 use super::registry::*;
-use crate::security::{
-    Config, DangerFullAccessPolicy, redact_secrets, resolve_allowed_path, scrubbed_command,
-};
+use crate::dsh_models::FailureClassification;
+use crate::proc::terminate_child_group;
+use crate::security::{Config, DangerFullAccessPolicy, redact_secrets, scrubbed_command};
 use serde_json::{Value, json};
 use std::env;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// Upper bound on how long a reaped job waits for its stdout/stderr readers to
-// hit EOF. A grandchild that inherited the pipes can keep them open forever.
-const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+const PIPE_REAP_GRACE: Duration = Duration::from_millis(200);
+const AUTO_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(3600);
+const MAX_PHONE_TITLE_CHARS: usize = 100;
+
+fn truncate_notification_field(value: &str, max_chars: usize) -> String {
+    let count = value.chars().count();
+    if count <= max_chars {
+        return value.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars <= 3 {
+        return value.chars().take(max_chars).collect();
+    }
+    let mut out: String = value.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+pub(super) fn format_phone_title(
+    label: &str,
+    status: &str,
+    model_tag: Option<&str>,
+    cwd_name: &str,
+) -> String {
+    let head = match model_tag {
+        Some(tag) if !tag.is_empty() => format!("{label} {status} [{tag}]"),
+        _ => format!("{label} {status}"),
+    };
+    let full = format!("{head} ({cwd_name})");
+    if full.chars().count() <= MAX_PHONE_TITLE_CHARS {
+        return full;
+    }
+    let fixed = head.chars().count() + 3;
+    if fixed >= MAX_PHONE_TITLE_CHARS {
+        return truncate_notification_field(&head, MAX_PHONE_TITLE_CHARS);
+    }
+    let available = MAX_PHONE_TITLE_CHARS - fixed;
+    let cwd = truncate_notification_field(cwd_name, available);
+    format!("{head} ({cwd})")
+}
+
+pub(super) fn format_finish_phone_notification(
+    label: &str,
+    status: &str,
+    cwd_name: &str,
+    job_id: &str,
+    elapsed_secs: u64,
+    exit_code: Option<i32>,
+    failure: Option<(Option<&str>, FailureClassification)>,
+) -> (String, String) {
+    let (tag, failure_detail) = match failure {
+        Some((model, cls)) => (
+            Some(cls.category.tag()),
+            Some((model.unwrap_or("unknown"), cls.safe_detail())),
+        ),
+        None => (None, None),
+    };
+    let title = format_phone_title(label, status, tag, cwd_name);
+    let exit_part = exit_code.map(|c| format!(" exit={c}")).unwrap_or_default();
+    let mut body = format!("{job_id} | {elapsed_secs}s{exit_part}");
+    if let Some((model, detail)) = failure_detail {
+        body.push_str(&format!(" | model={model} detail={detail}"));
+    }
+    (title, body)
+}
 
 pub const AGY_ALLOWED_MODELS_SUMMARY: &[&str] = &[
     "gemini-4-neon-{low,medium,high,xhigh}",
@@ -146,26 +210,57 @@ pub(super) fn require_actions_enabled(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn resolve_dsh_cwd(args: &Value, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+fn format_allowed_roots_hint(allowed_roots: &[PathBuf]) -> String {
+    if allowed_roots.is_empty() {
+        return "(none)".to_string();
+    }
+    allowed_roots
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn resolve_dsh_cwd_for_mode(
+    args: &Value,
+    allowed_roots: &[PathBuf],
+    allow_wide_read: bool,
+) -> Result<PathBuf, String> {
+    let hint = format_allowed_roots_hint(allowed_roots);
     match args.get("cwd").and_then(|v| v.as_str()) {
         Some(raw) if !raw.trim().is_empty() => {
-            let resolved = resolve_allowed_path(raw, allowed_roots)?;
+            let resolved =
+                crate::security::resolve_readable_path(raw, allowed_roots, allow_wide_read)
+                    .map_err(|err| {
+                        if err == "access denied: path outside allowed roots" {
+                            format!("{err}; pass a cwd inside PC_BRIDGE_ALLOWED_ROOTS ({hint})")
+                        } else {
+                            err
+                        }
+                    })?;
             if !resolved.is_dir() {
                 return Err("cwd must be a directory".to_string());
             }
             Ok(resolved)
         }
         _ => {
-            let resolved = resolve_allowed_path("/tmp", allowed_roots).map_err(|_| {
-                "default cwd '/tmp' is outside allowed roots; pass an explicit cwd inside PC_BRIDGE_ALLOWED_ROOTS"
-                    .to_string()
-            })?;
+            let resolved =
+                crate::security::resolve_readable_path("/tmp", allowed_roots, allow_wide_read)
+                    .map_err(|_| {
+                        format!(
+                            "default cwd '/tmp' is outside allowed roots; pass an explicit cwd inside PC_BRIDGE_ALLOWED_ROOTS ({hint})"
+                        )
+                    })?;
             if !resolved.is_dir() {
                 return Err("cwd must be a directory".to_string());
             }
             Ok(resolved)
         }
     }
+}
+
+pub(crate) fn resolve_dsh_cwd(args: &Value, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    resolve_dsh_cwd_for_mode(args, allowed_roots, false)
 }
 
 pub const DANGER_FULL_ACCESS_DISABLED_ERROR: &str = "permission_mode 'danger-full-access' is disabled (set PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true to enable)";
@@ -231,18 +326,28 @@ pub(super) fn validate_permission_mode(
     PermissionMode::parse(raw, policy).map(PermissionMode::as_str)
 }
 
-pub(super) fn parse_timeout_secs(args: &Value) -> Result<u64, String> {
+pub(super) fn parse_dsh_timeout_secs(args: &Value, max_timeout_secs: u64) -> Result<u64, String> {
     match args.get("timeout_secs") {
-        None | Some(Value::Null) => Ok(DEFAULT_TIMEOUT_SECS),
+        None | Some(Value::Null) => Ok(max_timeout_secs),
         Some(v) => {
             let raw = if let Some(n) = v.as_u64() {
                 n
             } else if let Some(n) = v.as_i64() {
-                n.max(0) as u64
+                if n < 0 {
+                    return Err("timeout_secs must be >= 0".to_string());
+                }
+                n as u64
             } else {
                 return Err("timeout_secs must be an integer".to_string());
             };
-            Ok(raw.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS))
+            if raw == 0 {
+                return Ok(0);
+            }
+            if max_timeout_secs == 0 {
+                Ok(raw.max(MIN_TIMEOUT_SECS))
+            } else {
+                Ok(raw.clamp(MIN_TIMEOUT_SECS, max_timeout_secs))
+            }
         }
     }
 }
@@ -278,6 +383,20 @@ pub(super) fn read_stream_into(mut reader: impl Read, target: Arc<Mutex<StreamBu
     }
 }
 
+// Joins a pipe-reader thread only if its completion signal arrives before the
+// deadline. A grandchild that inherited the pipe end must not keep the job
+// (or its caller) waiting forever, so an unfinished thread is detached.
+fn join_stream_bounded(
+    handle: thread::JoinHandle<()>,
+    done: mpsc::Receiver<()>,
+    deadline: Instant,
+) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if done.recv_timeout(remaining).is_ok() {
+        let _ = handle.join();
+    }
+}
+
 pub(super) fn build_node_options() -> Option<String> {
     let current = env::var("NODE_OPTIONS").unwrap_or_default();
     if current.contains("--dns-result-order=") {
@@ -288,84 +407,6 @@ pub(super) fn build_node_options() -> Option<String> {
     } else {
         Some(format!("{current} --dns-result-order=ipv6first"))
     }
-}
-
-// INVARIANT: jobs are spawned with process_group(0) on Unix, so the child
-// pid is also its process-group id. Signalling `-pgid` therefore reaches the
-// leader and every descendant that stayed in the group (grandchildren).
-// Descendants that explicitly detach into a new session/group (e.g. `setsid`)
-// are outside PGID containment and rely on systemd cgroup cleanup on stop.
-// `unsafe` is forbidden in this crate, so group signalling goes through the
-// external `kill` utility (procps-ng) instead of libc `killpg`.
-#[cfg(unix)]
-pub(super) fn signal_process_group(pgid: i32, signal: &str) -> bool {
-    if pgid <= 1 {
-        return false;
-    }
-    for program in ["/bin/kill", "/usr/bin/kill"] {
-        match scrubbed_command(program)
-            .arg(format!("-{signal}"))
-            .arg("--")
-            .arg(format!("-{pgid}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            Ok(status) => return status.success(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                if signal != "0" {
-                    eprintln!(
-                        "WARN: pc-bridge-mcp failed to invoke {program} -{signal} -- -{pgid}: {e}; falling back to leader-only kill"
-                    );
-                }
-                return false;
-            }
-        }
-    }
-    if signal != "0" {
-        eprintln!(
-            "WARN: pc-bridge-mcp could not find /bin/kill or /usr/bin/kill for -{signal} -- -{pgid}; falling back to leader-only kill"
-        );
-    }
-    false
-}
-
-#[cfg(unix)]
-pub(super) fn process_group_alive(pgid: i32) -> bool {
-    signal_process_group(pgid, "0")
-}
-
-pub(super) fn terminate_child_group(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pgid = i32::try_from(child.id()).unwrap_or(-1);
-        if pgid > 1 && signal_process_group(pgid, "TERM") {
-            let deadline = Instant::now() + GROUP_TERM_GRACE;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) => {
-                        if Instant::now() >= deadline {
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                }
-            }
-            // The leader may have died from TERM while a grandchild ignored
-            // it, or the leader itself ignored TERM. Escalate the whole
-            // group to KILL if anything in it is still alive.
-            if process_group_alive(pgid) {
-                let _ = signal_process_group(pgid, "KILL");
-            }
-            let _ = child.wait();
-            return;
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 pub(super) fn prompt_summary_from_stdin(data: &[u8]) -> String {
@@ -415,6 +456,29 @@ pub(super) fn spawn_job_in_registry_with_meta(
         lease_ref_override,
         None,
         None,
+        None,
+        None,
+    )
+}
+
+pub(super) fn spawn_agy_consult_job(
+    registry: &Mutex<JobRegistry>,
+    spec: SpawnSpec,
+    max_concurrent_jobs: usize,
+    borrow_lease_holder: String,
+    lease_ref: String,
+) -> Result<Arc<JobRecord>, String> {
+    spawn_job_in_registry_full(
+        registry,
+        spec,
+        max_concurrent_jobs,
+        "agy",
+        None,
+        Some(lease_ref),
+        None,
+        None,
+        None,
+        Some(borrow_lease_holder),
     )
 }
 
@@ -428,6 +492,8 @@ pub(super) fn spawn_job_in_registry_full(
     lease_ref_override: Option<String>,
     temp_patch: Option<TempFileGuard>,
     model_health: Option<ModelHealthHook>,
+    agy_consult: Option<(String, String)>,
+    borrowed_lease_holder: Option<String>,
 ) -> Result<Arc<JobRecord>, String> {
     // Phase 1 (short lock): reserve a slot, then release the registry lock
     // before spawning so a slow spawn/stdin write cannot block other jobs.
@@ -453,28 +519,57 @@ pub(super) fn spawn_job_in_registry_full(
     if !write_paths.is_empty()
         && let Some(ref cfg) = spec.lease_config
     {
-        let holder = format!("{job_prefix}:{job_id}");
-        let reference = lease_ref_override
-            .unwrap_or_else(|| format!("{job_prefix}_run_start ({})", spec.permission_mode));
-        let ttl = spec.timeout_secs.saturating_add(60);
-        let mut seen_keys = Vec::new();
-        for dir in &write_paths {
-            let key = crate::claims::workspace_resource_key(dir);
-            if seen_keys.iter().any(|existing| existing == &key) {
-                continue;
-            }
-            seen_keys.push(key.clone());
-            let acquired = crate::claims::acquire_auto_lease(cfg, &key, &holder, ttl, &reference)?;
-            if acquired {
-                if lease_resource_key.is_none() {
-                    lease_resource_key = Some(key.clone());
+        if let Some(parent_holder) = borrowed_lease_holder.as_deref() {
+            let mut seen_keys = Vec::new();
+            for dir in &write_paths {
+                let key = crate::claims::workspace_resource_key(dir);
+                if seen_keys.iter().any(|existing| existing == &key) {
+                    continue;
                 }
-                auto_leases.push(AutoLeaseGuard {
-                    config: cfg.clone(),
-                    resource_key: key,
-                    holder: holder.clone(),
-                    active: true,
-                });
+                seen_keys.push(key.clone());
+                let held = crate::claims::auto_lease_held_by(cfg, &key, parent_holder)
+                    .map_err(|e| format!("failed to verify parent workspace lease: {e}"))?;
+                if !held {
+                    return Err(format!(
+                        "parent workspace lease is no longer held for '{key}'; refusing agy consult"
+                    ));
+                }
+                if lease_resource_key.is_none() {
+                    lease_resource_key = Some(key);
+                }
+            }
+        } else {
+            let holder = format!("{job_prefix}:{job_id}");
+            let reference = lease_ref_override
+                .unwrap_or_else(|| format!("{job_prefix}_run_start ({})", spec.permission_mode));
+            let ttl = if spec.timeout_secs == 0 {
+                crate::claims::MAX_TTL_SECS
+            } else {
+                spec.timeout_secs
+                    .saturating_add(60)
+                    .min(crate::claims::MAX_TTL_SECS)
+            };
+            let mut seen_keys = Vec::new();
+            for dir in &write_paths {
+                let key = crate::claims::workspace_resource_key(dir);
+                if seen_keys.iter().any(|existing| existing == &key) {
+                    continue;
+                }
+                seen_keys.push(key.clone());
+                let acquired =
+                    crate::claims::acquire_auto_lease(cfg, &key, &holder, ttl, &reference)?;
+                if acquired {
+                    if lease_resource_key.is_none() {
+                        lease_resource_key = Some(key.clone());
+                    }
+                    auto_leases.push(AutoLeaseGuard {
+                        config: cfg.clone(),
+                        resource_key: key,
+                        holder: holder.clone(),
+                        active: true,
+                        renew_failures: 0,
+                    });
+                }
             }
         }
     }
@@ -487,6 +582,11 @@ pub(super) fn spawn_job_in_registry_full(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // INVARIANT: agy children must never receive consult relay credentials so
+    // they cannot recursively call back into /internal/agy-consult.
+    cmd.env_remove("PC_BRIDGE_AGY_CONSULT_URL")
+        .env_remove("PC_BRIDGE_AGY_CONSULT_TOKEN")
+        .env_remove("PC_BRIDGE_AGY_CONSULT_AUTH_FILE");
     #[cfg(unix)]
     cmd.process_group(0);
     if spec.set_node_options
@@ -494,6 +594,27 @@ pub(super) fn spawn_job_in_registry_full(
     {
         cmd.env("NODE_OPTIONS", node_opts);
     }
+    let (consult_token, consult_auth_file) = if is_write_permission_mode(&spec.permission_mode)
+        && let Some((url, token)) = agy_consult
+    {
+        let auth_file = match super::agy_consult::ConsultAuthFileGuard::create(&job_id, &token) {
+            Ok(guard) => {
+                cmd.env("PC_BRIDGE_AGY_CONSULT_AUTH_FILE", guard.path());
+                Some(guard)
+            }
+            Err(e) => {
+                eprintln!(
+                    "WARN: pc-bridge-mcp {job_prefix} job {job_id} failed to create consult auth file: {e}"
+                );
+                None
+            }
+        };
+        cmd.env("PC_BRIDGE_AGY_CONSULT_URL", url)
+            .env("PC_BRIDGE_AGY_CONSULT_TOKEN", &token);
+        (Some(token), auth_file)
+    } else {
+        (None, None)
+    };
 
     let started_at = Instant::now();
     let started_at_unix_secs = current_unix_secs();
@@ -527,15 +648,19 @@ pub(super) fn spawn_job_in_registry_full(
         exit_code: None,
         finished_elapsed_secs: None,
         error: None,
+        failure_category: None,
+        failure_detail: None,
     }));
     let stdout = Arc::new(Mutex::new(StreamBuf::new()));
     let stderr = Arc::new(Mutex::new(StreamBuf::new()));
     let cancel_requested = Arc::new(AtomicBool::new(false));
+    let cleanup_done = Arc::new(AtomicBool::new(false));
 
     let record_prompt_summary =
         prompt_summary_override.unwrap_or_else(|| prompt_summary_from_stdin(&spec.stdin_data));
     let record = Arc::new(JobRecord {
         id: job_id.clone(),
+        harness: job_prefix,
         cwd: spec.cwd,
         permission_mode: spec.permission_mode,
         timeout_secs: spec.timeout_secs,
@@ -548,6 +673,10 @@ pub(super) fn spawn_job_in_registry_full(
         stdout: Arc::clone(&stdout),
         stderr: Arc::clone(&stderr),
         cancel_requested: Arc::clone(&cancel_requested),
+        cleanup_done: Arc::clone(&cleanup_done),
+        agy_consult: Arc::new(Mutex::new(super::agy_consult::AgyConsultState::with_token(
+            consult_token,
+        ))),
     });
 
     // Phase 3 (short lock): publish the job and convert the reservation in
@@ -562,28 +691,39 @@ pub(super) fn spawn_job_in_registry_full(
         record.timeout_secs
     );
 
-    let (tx_out, rx_out) = mpsc::channel();
+    let (tx_out_done, rx_out_done) = mpsc::channel();
     let t_out = thread::spawn(move || {
         read_stream_into(stdout_pipe, stdout);
-        let _ = tx_out.send(());
+        let _ = tx_out_done.send(());
     });
-    let (tx_err, rx_err) = mpsc::channel();
+    let (tx_err_done, rx_err_done) = mpsc::channel();
     let t_err = thread::spawn(move || {
         read_stream_into(stderr_pipe, stderr);
-        let _ = tx_err.send(());
+        let _ = tx_err_done.send(());
     });
 
-    let health_stdout = Arc::clone(&record.stdout);
     let health_stderr = Arc::clone(&record.stderr);
     let notify_config = spec.notify_config;
     let notify_job_id = record.id.clone();
+    let email_notify = spec.email_notify;
+    let email_job_id = record.id.clone();
+    let email_summary = record.prompt_summary.clone();
+    let (email_target_repo, email_target_pr) = if email_notify.is_some() {
+        crate::dsh_jobs::email_notify::extract_repo_and_pr_from_text(&String::from_utf8_lossy(
+            &spec.stdin_data,
+        ))
+    } else {
+        (None, None)
+    };
+    let email_guard = crate::dsh_jobs::email_notify::EmailOnceGuard::new();
     let notify_cwd_name = record
         .cwd
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "workspace".to_string());
-    let timeout = Duration::from_secs(spec.timeout_secs.max(1));
+    let timeout = (spec.timeout_secs > 0).then(|| Duration::from_secs(spec.timeout_secs));
     thread::spawn(move || {
+        let mut last_lease_renew = Instant::now();
         let (final_status, exit_code, err_msg) = loop {
             if cancel_requested.load(Ordering::Relaxed) {
                 terminate_child_group(&mut child);
@@ -600,16 +740,24 @@ pub(super) fn spawn_job_in_registry_full(
                     break (status, Some(code), None);
                 }
                 Ok(None) => {
-                    if started_at.elapsed() >= timeout {
+                    if let Some(limit) = timeout
+                        && started_at.elapsed() >= limit
+                    {
+                        cancel_requested.store(true, Ordering::Relaxed);
                         terminate_child_group(&mut child);
                         break (
                             JobStatus::TimedOut,
                             None,
-                            Some(format!(
-                                "{job_prefix} timed out after {}s",
-                                timeout.as_secs()
-                            )),
+                            Some(format!("{job_prefix} timed out after {}s", limit.as_secs())),
                         );
+                    }
+                    if !auto_leases.is_empty()
+                        && (spec.timeout_secs == 0
+                            || spec.timeout_secs > crate::claims::MAX_TTL_SECS.saturating_sub(60))
+                        && last_lease_renew.elapsed() >= AUTO_LEASE_RENEW_INTERVAL
+                    {
+                        renew_auto_leases_once(&mut auto_leases, &job_id);
+                        last_lease_renew = Instant::now();
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -634,12 +782,8 @@ pub(super) fn spawn_job_in_registry_full(
             lease.release();
         }
         drop(temp_patch);
+        drop(consult_auth_file);
 
-        // Mark terminal as soon as the child is reaped. A grandchild that inherited
-        // stdout/stderr keeps the pipes open past EOF, so an unbounded join here would
-        // leave the job running forever and pin its concurrency slot. The drain below
-        // is bounded; on expiry the readers are detached and keep appending output
-        // until they reach EOF.
         let update_state = || {
             let elapsed = started_at.elapsed().as_secs();
             if let Ok(mut st) = state.lock() {
@@ -654,59 +798,140 @@ pub(super) fn spawn_job_in_registry_full(
             );
         };
 
+        // Mark the job terminal before touching the pipes: a grandchild that
+        // inherited the pipe ends must never keep the job Running (and its
+        // concurrency slot pinned).
         update_state();
-        let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
-        let rem = drain_deadline.saturating_duration_since(Instant::now());
-        if rx_out.recv_timeout(rem).is_ok() {
-            let _ = t_out.join();
-        }
-        let rem = drain_deadline.saturating_duration_since(Instant::now());
-        if rx_err.recv_timeout(rem).is_ok() {
-            let _ = t_err.join();
-        }
 
-        if let Some(mut hook) = model_health {
+        // The job owns its process group, so once the leader has exited for
+        // any terminal status, every remaining member is an orphan that may
+        // still hold the pipe ends. Reap the group (TERM then KILL) and join
+        // the readers with a deadline instead of joining them unboundedly.
+        terminate_child_group(&mut child);
+        let deadline = Instant::now() + PIPE_REAP_GRACE;
+        join_stream_bounded(t_out, rx_out_done, deadline);
+        join_stream_bounded(t_err, rx_err_done, deadline);
+
+        let (failure_classification, outcome_model_id) = if let Some(mut hook) = model_health {
             let succeeded = final_status == JobStatus::Completed && exit_code == Some(0);
-            let mut combined = String::new();
-            if !succeeded {
-                if let Ok(err_buf) = health_stderr.lock() {
-                    combined.push_str(&String::from_utf8_lossy(&err_buf.bytes));
-                }
-                if let Ok(out_buf) = health_stdout.lock() {
-                    if !combined.is_empty() {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&String::from_utf8_lossy(&out_buf.bytes));
-                }
+            let mut trusted_error_output = String::new();
+            if !succeeded && let Ok(err_buf) = health_stderr.lock() {
+                trusted_error_output.push_str(&String::from_utf8_lossy(&err_buf.bytes));
             }
             let was_probe = hook.probe_guard.is_some();
             if let Some(ref mut g) = hook.probe_guard {
                 g.disarm();
             }
-            let safe_combined = redact_secrets(&combined, &hook.redact_config);
-            crate::dsh_models::record_outcome(
+            let safe_stderr = redact_secrets(&trusted_error_output, &hook.redact_config);
+            let cls = crate::dsh_models::record_outcome(
                 &hook.health_path,
                 &hook.model_id,
                 succeeded,
-                &safe_combined,
+                &safe_stderr,
                 was_probe,
                 crate::dsh_models::current_unix_secs(),
             );
-        }
+            if let Some(cls) = cls {
+                if let Ok(mut st) = state.lock() {
+                    st.failure_category = Some(cls.category.as_str().to_string());
+                    st.failure_detail = Some(cls.safe_detail());
+                }
+                eprintln!(
+                    "INFO: pc-bridge-mcp {job_prefix} job {job_id} failure classified (category={}, detail={})",
+                    cls.category.as_str(),
+                    cls.safe_detail()
+                );
+            }
+            (cls, Some(hook.model_id))
+        } else {
+            (None, None)
+        };
+        cleanup_done.store(true, Ordering::Release);
 
         if let Some(cfg) = notify_config {
             let elapsed = started_at.elapsed().as_secs();
             let label = job_prefix.to_ascii_uppercase();
-            let title = format!("{label} {} ({})", final_status.as_str(), notify_cwd_name);
-            let exit_part = exit_code.map(|c| format!(" exit={c}")).unwrap_or_default();
-            let body = format!("{notify_job_id} | {elapsed}s{exit_part}");
+            let failure = failure_classification.map(|cls| (outcome_model_id.as_deref(), cls));
+            let (title, body) = format_finish_phone_notification(
+                &label,
+                final_status.as_str(),
+                &notify_cwd_name,
+                &notify_job_id,
+                elapsed,
+                exit_code,
+                failure,
+            );
             thread::spawn(move || {
                 if let Err(e) = crate::tools::send_phone_notification(&cfg, &title, &body) {
                     eprintln!("WARN: pc-bridge-mcp finish notify failed for {notify_job_id}: {e}");
                 }
             });
         }
+
+        if let Some(email_cfg) = email_notify {
+            let fields = crate::dsh_jobs::email_notify::DoneEmailFields {
+                harness: job_prefix.to_string(),
+                status: final_status.as_str().to_string(),
+                job_id: email_job_id,
+                exit_code,
+                repo: email_target_repo.unwrap_or(notify_cwd_name),
+                pr: email_target_pr,
+                summary: email_summary,
+                failure: failure_classification.map(|classification| {
+                    crate::dsh_jobs::email_notify::DoneFailureMeta {
+                        model: outcome_model_id
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        classification,
+                    }
+                }),
+            };
+            let _ = crate::dsh_jobs::email_notify::notify_job_done_once(
+                &email_cfg,
+                &email_guard,
+                &fields,
+            );
+        }
     });
 
     Ok(record)
+}
+
+pub(super) fn renew_auto_leases_once(leases: &mut [AutoLeaseGuard], job_id: &str) -> u64 {
+    let mut failed = 0u64;
+    for lease in leases.iter_mut() {
+        match crate::claims::renew_auto_lease(
+            &lease.config,
+            &lease.resource_key,
+            &lease.holder,
+            crate::claims::MAX_TTL_SECS,
+        ) {
+            Ok(true) => {
+                if lease.renew_failures > 0 {
+                    eprintln!(
+                        "INFO: pc-bridge-mcp auto-lease renew recovered (job_id={job_id}, resource={}, holder={}, previous_failures={})",
+                        lease.resource_key, lease.holder, lease.renew_failures
+                    );
+                }
+                lease.renew_failures = 0;
+            }
+            Ok(false) => {
+                failed += 1;
+                lease.renew_failures = lease.renew_failures.saturating_add(1);
+                eprintln!(
+                    "WARN: pc-bridge-mcp auto-lease renew failed (reason=lease_not_held, job_id={job_id}, resource={}, holder={}, consecutive_failures={})",
+                    lease.resource_key, lease.holder, lease.renew_failures
+                );
+            }
+            Err(e) => {
+                failed += 1;
+                lease.renew_failures = lease.renew_failures.saturating_add(1);
+                eprintln!(
+                    "WARN: pc-bridge-mcp auto-lease renew failed (reason=store_error, job_id={job_id}, resource={}, holder={}, consecutive_failures={}, error={e})",
+                    lease.resource_key, lease.holder, lease.renew_failures
+                );
+            }
+        }
+    }
+    failed
 }

@@ -6,10 +6,14 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::allowed_roots::canonicalize_allowed_roots;
+
 pub const DEFAULT_MAX_CONCURRENT_DSH_JOBS: usize = 10;
 pub const DEFAULT_MAX_CONCURRENT_AGY_JOBS: usize = 10;
 pub const MIN_MAX_CONCURRENT_DSH_JOBS: usize = 1;
 pub const MAX_MAX_CONCURRENT_DSH_JOBS: usize = 32;
+pub const MIN_MAX_DSH_TIMEOUT_SECS: u64 = 30;
+pub const DEFAULT_MAX_DSH_TIMEOUT_SECS: u64 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DangerFullAccessPolicy {
@@ -55,7 +59,10 @@ pub struct Config {
     pub allow_actions: bool,
     pub allow_danger_full_access: bool,
     pub allow_agy_auto: bool,
+    pub allow_wide_read: bool,
+    pub atomic_install_allowlist: Vec<String>,
     pub max_concurrent_dsh_jobs: usize,
+    pub max_dsh_timeout_secs: u64,
     pub max_concurrent_agy_jobs: usize,
     pub notify_on_job_finish: bool,
     pub adb_model: String,
@@ -76,14 +83,38 @@ pub fn parse_max_concurrent_dsh_jobs(raw: Option<&str>) -> Result<usize, String>
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(DEFAULT_MAX_CONCURRENT_DSH_JOBS);
     };
+    if raw.eq_ignore_ascii_case("unlimited") {
+        return Ok(0);
+    }
     let parsed = raw.parse::<usize>().map_err(|_| {
         format!(
-            "PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS must be an integer between {MIN_MAX_CONCURRENT_DSH_JOBS} and {MAX_MAX_CONCURRENT_DSH_JOBS}"
+            "PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS must be 0/unlimited or an integer between {MIN_MAX_CONCURRENT_DSH_JOBS} and {MAX_MAX_CONCURRENT_DSH_JOBS}"
         )
     })?;
-    if !(MIN_MAX_CONCURRENT_DSH_JOBS..=MAX_MAX_CONCURRENT_DSH_JOBS).contains(&parsed) {
+    if parsed != 0 && !(MIN_MAX_CONCURRENT_DSH_JOBS..=MAX_MAX_CONCURRENT_DSH_JOBS).contains(&parsed)
+    {
         return Err(format!(
-            "PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS must be between {MIN_MAX_CONCURRENT_DSH_JOBS} and {MAX_MAX_CONCURRENT_DSH_JOBS}"
+            "PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS must be 0 (unlimited) or between {MIN_MAX_CONCURRENT_DSH_JOBS} and {MAX_MAX_CONCURRENT_DSH_JOBS}"
+        ));
+    }
+    Ok(parsed)
+}
+
+pub fn parse_max_dsh_timeout_secs(raw: Option<&str>) -> Result<u64, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_MAX_DSH_TIMEOUT_SECS);
+    };
+    if raw.eq_ignore_ascii_case("unlimited") {
+        return Ok(0);
+    }
+    let parsed = raw.parse::<u64>().map_err(|_| {
+        format!(
+            "PC_BRIDGE_MAX_DSH_TIMEOUT_SECS must be 0/unlimited or an integer >= {MIN_MAX_DSH_TIMEOUT_SECS}"
+        )
+    })?;
+    if parsed != 0 && parsed < MIN_MAX_DSH_TIMEOUT_SECS {
+        return Err(format!(
+            "PC_BRIDGE_MAX_DSH_TIMEOUT_SECS must be 0 (unlimited) or >= {MIN_MAX_DSH_TIMEOUT_SECS}"
         ));
     }
     Ok(parsed)
@@ -161,19 +192,17 @@ impl Config {
             }
         };
 
-        let mut allowed_roots = Vec::new();
-        for root in raw_roots {
-            if let Ok(canon) = fs::canonicalize(&root) {
-                allowed_roots.push(canon);
-            }
-        }
-        if allowed_roots.is_empty() {
-            return Err("no existing allowed roots could be canonicalized".to_string());
-        }
+        let allowed_roots = canonicalize_allowed_roots(&raw_roots, |msg| eprintln!("WARN: {msg}"))?;
 
         let allow_actions = parse_bool_env("PC_BRIDGE_ALLOW_ACTIONS");
         let allow_danger_full_access = parse_bool_env("PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS");
         let allow_agy_auto = parse_bool_env("PC_BRIDGE_ALLOW_AGY_AUTO");
+        let allow_wide_read = parse_bool_env("PC_BRIDGE_ALLOW_WIDE_READ");
+        let atomic_install_allowlist = parse_atomic_install_allowlist(
+            env::var("PC_BRIDGE_ATOMIC_INSTALL_ALLOWLIST")
+                .ok()
+                .as_deref(),
+        );
         let notify_on_job_finish = env::var("PC_BRIDGE_NOTIFY_ON_JOB_FINISH")
             .ok()
             .map(|v| {
@@ -188,6 +217,8 @@ impl Config {
                 .ok()
                 .as_deref(),
         )?;
+        let max_dsh_timeout_secs =
+            parse_max_dsh_timeout_secs(env::var("PC_BRIDGE_MAX_DSH_TIMEOUT_SECS").ok().as_deref())?;
         let max_concurrent_agy_jobs = parse_max_concurrent_agy_jobs(
             env::var("PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS")
                 .ok()
@@ -231,10 +262,7 @@ impl Config {
             Ok(p) if !p.trim().is_empty() => expand_tilde(p.trim(), &home),
             _ => home.join(".config/pc-bridge-mcp/dsh-models.json"),
         };
-        let dsh_model_health_file = match env::var("PC_BRIDGE_DSH_MODEL_HEALTH_FILE") {
-            Ok(p) if !p.trim().is_empty() => expand_tilde(p.trim(), &home),
-            _ => home.join(".config/pc-bridge-mcp/dsh-model-health.json"),
-        };
+        let dsh_model_health_file = dsh_model_health_file_with_home(&home);
 
         Ok(Self {
             bind,
@@ -243,7 +271,10 @@ impl Config {
             allow_actions,
             allow_danger_full_access,
             allow_agy_auto,
+            allow_wide_read,
+            atomic_install_allowlist,
             max_concurrent_dsh_jobs,
+            max_dsh_timeout_secs,
             max_concurrent_agy_jobs,
             notify_on_job_finish,
             adb_model,
@@ -272,7 +303,7 @@ impl Config {
     /// Non-secret single-line startup summary for operational logs.
     pub fn startup_banner(&self) -> String {
         format!(
-            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, max_concurrent_dsh_jobs={}, max_concurrent_agy_jobs={}, ntfy_configured={})",
+            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, allow_wide_read={}, atomic_install_allowlist=[{}], max_concurrent_dsh_jobs={}, max_concurrent_agy_jobs={}, ntfy_configured={})",
             env!("CARGO_PKG_VERSION"),
             env!("PC_BRIDGE_GIT_SHA"),
             self.bind,
@@ -280,6 +311,8 @@ impl Config {
             self.allow_actions,
             self.allow_danger_full_access,
             self.allow_agy_auto,
+            self.allow_wide_read,
+            self.atomic_install_allowlist.join(","),
             self.max_concurrent_dsh_jobs,
             self.max_concurrent_agy_jobs,
             self.ntfy_topic.is_some(),
@@ -305,7 +338,10 @@ impl Config {
             allow_actions: false,
             allow_danger_full_access: false,
             allow_agy_auto: false,
+            allow_wide_read: false,
+            atomic_install_allowlist: default_atomic_install_allowlist(),
             max_concurrent_dsh_jobs: DEFAULT_MAX_CONCURRENT_DSH_JOBS,
+            max_dsh_timeout_secs: DEFAULT_MAX_DSH_TIMEOUT_SECS,
             max_concurrent_agy_jobs: DEFAULT_MAX_CONCURRENT_AGY_JOBS,
             notify_on_job_finish: false,
             adb_model: "TEST-MODEL".to_string(),
@@ -338,6 +374,20 @@ pub fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     } else {
         PathBuf::from(raw)
     }
+}
+
+fn dsh_model_health_file_with_home(home: &Path) -> PathBuf {
+    match env::var("PC_BRIDGE_DSH_MODEL_HEALTH_FILE") {
+        Ok(p) if !p.trim().is_empty() => expand_tilde(p.trim(), home),
+        _ => home.join(".config/pc-bridge-mcp/dsh-model-health.json"),
+    }
+}
+
+/// Resolve the DSH model health file path for standalone CLI commands without
+/// requiring the full server configuration (token, allowed roots, etc.).
+pub fn dsh_model_health_file_from_env() -> Result<PathBuf, String> {
+    let home = home_dir()?;
+    Ok(dsh_model_health_file_with_home(&home))
 }
 
 #[inline(never)]
@@ -554,6 +604,47 @@ pub fn redact_secrets(input: &str, config: &Config) -> String {
     ] {
         out = redact_ascii_prefix_values(&out, prefix);
     }
+    redact_bare_provider_keys(&out)
+}
+
+/// Redact bare provider API keys (`sk-...`, `AIza...`, `ghp_...`, etc.) while
+/// preserving surrounding text. A boundary check avoids matching inside words
+/// such as `risk-assessment`.
+pub(crate) fn redact_bare_provider_keys(input: &str) -> String {
+    const PREFIXES: &[&str] = &["sk-", "AIza", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_"];
+    fn is_key_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !is_key_char(bytes[i - 1]);
+        let matched_end = if at_boundary {
+            PREFIXES.iter().find_map(|prefix| {
+                let p = prefix.as_bytes();
+                if i + p.len() <= bytes.len() && &bytes[i..i + p.len()] == p {
+                    let mut end = i + p.len();
+                    while end < bytes.len() && is_key_char(bytes[end]) {
+                        end += 1;
+                    }
+                    ((end - (i + p.len())) >= 8).then_some(end)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        if let Some(end) = matched_end {
+            out.push_str("[REDACTED]");
+            i = end;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
     out
 }
 
@@ -625,7 +716,62 @@ pub fn is_sensitive_path(path: &Path) -> bool {
         "/.config/cloudflare",
         "/.config/fnox",
         "/.config/homeassistant",
+        "/.config/gh",
+        "/.config/gcloud",
+        "/.config/opencode",
+        "/.config/pc-bridge-mcp",
+        "/.config/pc-bridge",
+        "/.config/rclone",
+        "/.mozilla",
+        "/.config/google-chrome",
+        "/.config/chromium",
+        "/.config/microsoft-edge",
+        "/.config/edge-profile",
+        "/.config/brave-browser",
+        "/.config/bravesoftware",
+        "/.config/vivaldi",
+        "/.config/opera",
+        "/.config/librewolf",
+        "/.librewolf",
+        "/.waterfox",
+        "/.config/zen",
+        "/.zen",
+        "/.config/thorium",
+        "/.config/floorp",
+        "/.floorp",
+        "/.var/app/com.google.chrome",
+        "/.var/app/org.chromium.chromium",
+        "/.var/app/com.brave.browser",
+        "/.var/app/com.opera.opera",
+        "/.var/app/com.vivaldi.vivaldi",
+        "/.var/app/org.mozilla.firefox",
+        "/.var/app/io.gitlab.librewolf-community",
+        "/.password-store",
+        "/.config/code",
+        "/.claude",
+        "/.config/bitwarden",
+        "/.var/app/com.bitwarden.desktop",
+        "/.aws",
+        "/.gemini",
+        "/.kube",
+        "/.docker",
+        "/.gnupg",
+        "/.local/share/keyrings",
         "/.dsh/.credentials.yaml",
+        "/.bash_history",
+        "/.zsh_history",
+        "/.python_history",
+        "/.node_repl_history",
+        "/.mysql_history",
+        "/.psql_history",
+        "/.sqlite_history",
+        "/.lesshst",
+        "/.npmrc",
+        "/.pypirc",
+        "/.git-credentials",
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/proc/",
     ] {
         if normalized.contains(blocked_substr) {
             return true;
@@ -644,6 +790,13 @@ pub fn is_sensitive_path(path: &Path) -> bool {
                 || name.contains("token")
                 || name.contains("credential")
                 || name == "auth.json"
+                || name == "oauth_creds.json"
+                || name == ".envc"
+                || name.ends_with(".envc")
+                || name == "hosts.yml"
+                || name == "credentials.json"
+                || name == "environ"
+                || name.contains("wallet")
                 || name.ends_with(".pem")
                 || name.ends_with(".key")
                 || name.ends_with(".p12")
@@ -655,6 +808,13 @@ pub fn is_sensitive_path(path: &Path) -> bool {
                 || name == ".netrc"
                 || name == ".pgpass"
                 || name.ends_with(".kdbx")
+                || name == "login data"
+                || name == "login data for account"
+                || name == "web data"
+                || name == "cookies"
+                || name == "logins.json"
+                || name == "key4.db"
+                || name == "cookies.sqlite"
             {
                 return true;
             }
@@ -663,7 +823,60 @@ pub fn is_sensitive_path(path: &Path) -> bool {
     false
 }
 
-pub fn resolve_allowed_path(raw: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+pub fn default_atomic_install_allowlist() -> Vec<String> {
+    [
+        "pc-bridge-mcp",
+        "pc-done-notify",
+        "policy-guard",
+        "policy-guard-lean",
+        "gpui-task-manager",
+        "gpui-file-explorer",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+pub fn is_valid_binary_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+pub fn parse_atomic_install_allowlist(raw: Option<&str>) -> Vec<String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_atomic_install_allowlist();
+    };
+    let (mut list, entries) = if let Some(override_raw) = raw.strip_prefix('=') {
+        (Vec::new(), override_raw)
+    } else {
+        (default_atomic_install_allowlist(), raw)
+    };
+    for item in entries.split([',', ':']) {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !is_valid_binary_name(trimmed) {
+            eprintln!("WARN: ignoring invalid PC_BRIDGE_ATOMIC_INSTALL_ALLOWLIST entry: {trimmed}");
+            continue;
+        }
+        if !list.iter().any(|v| v == trimmed) {
+            list.push(trimmed.to_string());
+        }
+    }
+    list
+}
+
+pub fn resolve_readable_path(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+    allow_wide_read: bool,
+) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err("path must not be empty".to_string());
     }
@@ -688,11 +901,15 @@ pub fn resolve_allowed_path(raw: &str, allowed_roots: &[PathBuf]) -> Result<Path
         return Err("access denied: sensitive path".to_string());
     }
 
-    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+    if !allow_wide_read && !allowed_roots.iter().any(|root| canon.starts_with(root)) {
         return Err("access denied: path outside allowed roots".to_string());
     }
 
     Ok(canon)
+}
+
+pub fn resolve_allowed_path(raw: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, String> {
+    resolve_readable_path(raw, allowed_roots, false)
 }
 
 static AUDIT_LOG_FAILURE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -787,430 +1004,5 @@ fn format_utc_now() -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn home_dir_from_rejects_empty_and_missing() {
-        assert!(super::home_dir_from(None).is_err());
-        assert!(super::home_dir_from(Some(std::ffi::OsString::new())).is_err());
-        assert_eq!(
-            super::home_dir_from(Some(std::ffi::OsString::from("/home/tester"))).unwrap(),
-            std::path::PathBuf::from("/home/tester")
-        );
-    }
-
-    use super::*;
-    use std::os::unix::fs::symlink;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    fn unique_temp_dir(prefix: &str) -> PathBuf {
-        let uniq = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        env::temp_dir().join(format!("{prefix}-{uniq}-{seq}"))
-    }
-
-    #[test]
-    fn test_is_bridge_secret_env_key() {
-        assert!(is_bridge_secret_env_key("PC_BRIDGE_TOKEN"));
-        assert!(is_bridge_secret_env_key("pc_bridge_token"));
-        assert!(is_bridge_secret_env_key("PC_BRIDGE_TOKEN_FILE"));
-        assert!(is_bridge_secret_env_key("PC_BRIDGE_HA_TOKEN_FILE"));
-        assert!(is_bridge_secret_env_key("PC_BRIDGE_NTFY_TOPIC_FILE"));
-        assert!(is_bridge_secret_env_key("PC_BRIDGE_CUSTOM_SECRET"));
-        assert!(is_bridge_secret_env_key("pc_bridge_custom_secret"));
-        assert!(is_bridge_secret_env_key("NTFY_TOPIC"));
-        assert!(is_bridge_secret_env_key("ntfy_topic"));
-        assert!(is_bridge_secret_env_key("PC_CLI_TOKEN"));
-        assert!(is_bridge_secret_env_key("pc_cli_token"));
-        // Non-secret bridge config and user/DSH env vars must be preserved.
-        assert!(!is_bridge_secret_env_key("PC_BRIDGE_ALLOWED_ROOTS"));
-        assert!(!is_bridge_secret_env_key("PC_BRIDGE_BIND"));
-        assert!(!is_bridge_secret_env_key(
-            "PC_BRIDGE_ALLOW_NON_LOOPBACK_BIND"
-        ));
-        assert!(!is_bridge_secret_env_key("PC_BRIDGE_ALLOW_ACTIONS"));
-        assert!(!is_bridge_secret_env_key("DSH_HOME"));
-        assert!(!is_bridge_secret_env_key("SSH_AUTH_SOCK"));
-        assert!(!is_bridge_secret_env_key("PATH"));
-    }
-
-    #[test]
-    fn test_scrub_bridge_env_end_to_end_child_process() {
-        use std::ffi::OsStr;
-
-        let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg("-c").arg(
-            r#"printf 'tok=%s|ntfy=%s|roots=%s|dsh=%s|ssh=%s|path_nonempty=%s' "$PC_BRIDGE_TOKEN" "$NTFY_TOPIC" "$PC_BRIDGE_ALLOWED_ROOTS" "$DSH_HOME" "$SSH_AUTH_SOCK" "${PATH:+yes}""#,
-        );
-        cmd.env("PC_BRIDGE_TOKEN", "should-be-scrubbed")
-            .env("NTFY_TOPIC", "secret-topic")
-            .env("PC_BRIDGE_ALLOWED_ROOTS", "/tmp")
-            .env("DSH_HOME", "/tmp/dsh-home")
-            .env("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock");
-        scrub_bridge_env_keys(
-            &mut cmd,
-            [
-                OsStr::new("PC_BRIDGE_TOKEN"),
-                OsStr::new("NTFY_TOPIC"),
-                OsStr::new("PC_BRIDGE_ALLOWED_ROOTS"),
-                OsStr::new("DSH_HOME"),
-                OsStr::new("SSH_AUTH_SOCK"),
-                OsStr::new("PATH"),
-            ],
-        );
-
-        let out = cmd.output().expect("spawn /bin/sh");
-        assert!(out.status.success());
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(
-            stdout,
-            "tok=|ntfy=|roots=/tmp|dsh=/tmp/dsh-home|ssh=/tmp/ssh-agent.sock|path_nonempty=yes"
-        );
-    }
-
-    #[test]
-    fn test_redact_known_secrets_preserves_code_examples() {
-        let mut cfg = Config::test_default();
-        cfg.token = "super-secret-bridge-token".to_string();
-        cfg.ntfy_topic = Some("my-ntfy-topic".to_string());
-
-        let sample = "diff: api_key=example_placeholder token=foo bridge=super-secret-bridge-token topic=my-ntfy-topic";
-        let known_only = redact_known_secrets(sample, &cfg);
-        assert!(known_only.contains("api_key=example_placeholder"));
-        assert!(known_only.contains("token=foo"));
-        assert!(!known_only.contains(&cfg.token));
-        assert!(!known_only.contains("my-ntfy-topic"));
-    }
-
-    #[test]
-    fn test_short_ntfy_topic_redacts_url_without_overmasking_bare_words() {
-        let mut cfg = Config::test_default();
-        cfg.ntfy_topic = Some("dev1".to_string());
-        assert!(cfg.has_short_ntfy_topic());
-
-        let sample = "push https://ntfy.sh/dev1 succeeded on device dev1";
-        let masked = redact_known_secrets(sample, &cfg);
-        assert!(masked.contains("https://ntfy.sh/[REDACTED]"));
-        assert!(
-            masked.contains("on device dev1"),
-            "short bare topic should not over-mask ordinary text: {masked}"
-        );
-    }
-
-    #[test]
-    fn test_resolve_token_file_path_expands_tilde() {
-        let home = Path::new("/home/tester");
-        assert_eq!(
-            resolve_token_file_path(" ~/.config/pc-bridge/token ", home),
-            PathBuf::from("/home/tester/.config/pc-bridge/token")
-        );
-        assert_eq!(
-            resolve_token_file_path("/etc/pc-bridge/token", home),
-            PathBuf::from("/etc/pc-bridge/token")
-        );
-    }
-
-    #[test]
-    fn test_validate_bridge_token_enforces_min_length() {
-        assert!(validate_bridge_token("").is_err());
-        assert!(validate_bridge_token("short77").is_err());
-        assert!(validate_bridge_token("eight888").is_ok());
-    }
-
-    #[test]
-    fn test_validate_bind_addr_enforces_loopback_by_default() {
-        assert!(validate_bind_addr("127.0.0.1:8088", false).unwrap());
-        assert!(validate_bind_addr("127.0.0.2:8088", false).unwrap());
-        assert!(validate_bind_addr("[::1]:8088", false).unwrap());
-        assert!(validate_bind_addr("localhost:8088", false).unwrap());
-        assert!(validate_bind_addr("LOCALHOST:8088", false).unwrap());
-
-        // Non-loopback addresses are rejected by default (fail-closed).
-        assert!(validate_bind_addr("0.0.0.0:8088", false).is_err());
-        assert!(validate_bind_addr("[::]:8088", false).is_err());
-        assert!(validate_bind_addr("192.168.1.10:8088", false).is_err());
-        assert!(validate_bind_addr("10.0.0.5:8088", false).is_err());
-        assert!(validate_bind_addr("example.com:8088", false).is_err());
-        assert!(validate_bind_addr("[::ffff:127.0.0.1]:8088", false).is_err());
-
-        // Explicit opt-in permits non-loopback addresses and reports is_loopback == false.
-        assert!(!validate_bind_addr("0.0.0.0:8088", true).unwrap());
-        assert!(!validate_bind_addr("[::]:8088", true).unwrap());
-        assert!(!validate_bind_addr("192.168.1.10:8088", true).unwrap());
-        assert!(!validate_bind_addr("example.com:8088", true).unwrap());
-
-        // Malformed inputs are rejected even when non-loopback is allowed.
-        assert!(validate_bind_addr("", false).is_err());
-        assert!(validate_bind_addr("   ", true).is_err());
-        assert!(validate_bind_addr("127.0.0.1", false).is_err());
-        assert!(validate_bind_addr("127.0.0.1:notaport", true).is_err());
-        assert!(validate_bind_addr("bad host:8088", true).is_err());
-        assert!(validate_bind_addr(":8088", true).is_err());
-
-        let mut cfg = Config::test_default();
-        assert!(!cfg.is_non_loopback_bind());
-        cfg.bind = "0.0.0.0:8088".to_string();
-        assert!(cfg.is_non_loopback_bind());
-    }
-
-    #[test]
-    fn test_startup_banner_omits_secrets() {
-        let mut cfg = Config::test_default();
-        cfg.token = "super-secret-bridge-token-999".to_string();
-        cfg.ntfy_topic = Some("private-ntfy-topic-999".to_string());
-        let banner = cfg.startup_banner();
-        assert!(banner.contains(env!("CARGO_PKG_VERSION")));
-        assert!(banner.contains(&format!("sha={}", env!("PC_BRIDGE_GIT_SHA"))));
-        assert!(banner.contains("allow_actions=false"));
-        assert!(banner.contains("allow_danger_full_access=false"));
-        assert!(banner.contains("ntfy_configured=true"));
-        assert!(!banner.contains(&cfg.token));
-        assert!(!banner.contains("private-ntfy-topic-999"));
-    }
-
-    #[test]
-    fn test_constant_time_eq() {
-        assert!(constant_time_eq(b"abc123", b"abc123"));
-        assert!(!constant_time_eq(b"abc123", b"abc124"));
-        assert!(!constant_time_eq(b"abc123", b"abc12"));
-        assert!(!constant_time_eq(b"", b"a"));
-        assert!(constant_time_eq(b"", b""));
-    }
-
-    #[test]
-    fn test_sensitive_path_detection() {
-        assert!(is_sensitive_path(Path::new(
-            "/home/tester/.cloudflared/token"
-        )));
-        assert!(is_sensitive_path(Path::new("/home/tester/proj/.env")));
-        assert!(is_sensitive_path(Path::new("/home/tester/proj/.env.local")));
-        assert!(is_sensitive_path(Path::new(
-            "/home/tester/.config/opencode/secrets/gemini.key"
-        )));
-        assert!(is_sensitive_path(Path::new(
-            "/home/tester/.dsh/.credentials.yaml"
-        )));
-        assert!(!is_sensitive_path(Path::new(
-            "/home/tester/workspace/README.md"
-        )));
-    }
-
-    #[test]
-    fn test_resolve_allowed_path_guards() {
-        let base = unique_temp_dir("pc-bridge-test");
-        let allowed = base.join("allowed");
-        let sibling_prefix = base.join("allowed2");
-        let outside = base.join("outside");
-        fs::create_dir_all(&allowed).unwrap();
-        fs::create_dir_all(&sibling_prefix).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(allowed.join("ok.txt"), "hello").unwrap();
-        fs::write(allowed.join(".env"), "SECRET=1").unwrap();
-        fs::write(sibling_prefix.join("sibling.txt"), "sibling").unwrap();
-        fs::write(outside.join("nope.txt"), "nope").unwrap();
-
-        // Symlink inside allowed root pointing outside, and pointing to a sensitive file.
-        symlink(outside.join("nope.txt"), allowed.join("escape-link.txt")).unwrap();
-        symlink(allowed.join(".env"), allowed.join("secret-link.txt")).unwrap();
-        symlink(allowed.join("ok.txt"), allowed.join("safe-link.txt")).unwrap();
-
-        let roots = vec![fs::canonicalize(&allowed).unwrap()];
-        assert!(resolve_allowed_path(&allowed.to_string_lossy(), &roots).is_ok());
-        assert!(resolve_allowed_path(&allowed.join("ok.txt").to_string_lossy(), &roots).is_ok());
-        assert!(
-            resolve_allowed_path(&allowed.join("safe-link.txt").to_string_lossy(), &roots).is_ok()
-        );
-        assert!(resolve_allowed_path(&allowed.join(".env").to_string_lossy(), &roots).is_err());
-        assert!(resolve_allowed_path(&outside.join("nope.txt").to_string_lossy(), &roots).is_err());
-        assert!(
-            resolve_allowed_path(
-                &sibling_prefix.join("sibling.txt").to_string_lossy(),
-                &roots
-            )
-            .is_err()
-        );
-        assert!(
-            resolve_allowed_path(&allowed.join("escape-link.txt").to_string_lossy(), &roots)
-                .is_err()
-        );
-        assert!(
-            resolve_allowed_path(&allowed.join("secret-link.txt").to_string_lossy(), &roots)
-                .is_err()
-        );
-        assert!(resolve_allowed_path("", &roots).is_err());
-        assert!(resolve_allowed_path("   ", &roots).is_err());
-        assert!(resolve_allowed_path("/tmp/foo\0bar", &roots).is_err());
-        assert!(
-            resolve_allowed_path(
-                &format!("{}/../outside/nope.txt", allowed.display()),
-                &roots
-            )
-            .is_err()
-        );
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_trim_incomplete_utf8_tail() {
-        let s = "aあ😀";
-        let bytes = s.as_bytes();
-        // 'a' (1) + 'あ' (3) + '😀' (4) = 8 bytes
-        assert_eq!(trim_incomplete_utf8_tail(&bytes[..0]), b"");
-        assert_eq!(trim_incomplete_utf8_tail(&bytes[..1]), b"a");
-        assert_eq!(trim_incomplete_utf8_tail(&bytes[..2]), b"a");
-        assert_eq!(trim_incomplete_utf8_tail(&bytes[..3]), b"a");
-        assert_eq!(trim_incomplete_utf8_tail(&bytes[..4]), "aあ".as_bytes());
-        assert_eq!(trim_incomplete_utf8_tail(&bytes[..5]), "aあ".as_bytes());
-        assert_eq!(trim_incomplete_utf8_tail(&bytes[..6]), "aあ".as_bytes());
-        assert_eq!(trim_incomplete_utf8_tail(&bytes[..7]), "aあ".as_bytes());
-        assert_eq!(trim_incomplete_utf8_tail(bytes), bytes);
-    }
-
-    #[test]
-    fn test_redact_secrets() {
-        let cfg = Config {
-            token: "bridge-tok-99999999".to_string(),
-            ntfy_topic: Some("private-topic-xyz".to_string()),
-            audit_log_path: PathBuf::from("/tmp/audit.jsonl"),
-            hub_root: PathBuf::from("/tmp/hub"),
-            dsh_models_file: PathBuf::from("/tmp/pc-bridge-mcp-test-dsh-models.json"),
-            dsh_model_health_file: PathBuf::from("/tmp/pc-bridge-mcp-test-dsh-model-health.json"),
-            ..Config::test_default()
-        };
-
-        let raw = "failed: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9 token=abc123 \
-                   X-Bridge-Token: bridge-tok-99999999 https://ntfy.sh/private-topic-xyz \
-                   api_key=k_live_123 password=pw! 日本語メッセージ";
-        let masked = redact_secrets(raw, &cfg);
-        assert!(!masked.contains("eyJhbGciOiJIUzI1NiJ9"));
-        assert!(!masked.contains("abc123"));
-        assert!(!masked.contains("bridge-tok-99999999"));
-        assert!(!masked.contains("private-topic-xyz"));
-        assert!(!masked.contains("k_live_123"));
-        assert!(!masked.contains("pw!"));
-        assert!(masked.contains("[REDACTED]"));
-        assert!(masked.contains("日本語メッセージ"));
-    }
-
-    #[test]
-    fn test_expand_tilde() {
-        let home = Path::new("/home/tester");
-        assert_eq!(expand_tilde("~", home), PathBuf::from("/home/tester"));
-        assert_eq!(
-            expand_tilde("~/docs/a.txt", home),
-            PathBuf::from("/home/tester/docs/a.txt")
-        );
-        assert_eq!(
-            expand_tilde("~other/docs", home),
-            PathBuf::from("~other/docs")
-        );
-        assert_eq!(expand_tilde("/tmp/x", home), PathBuf::from("/tmp/x"));
-    }
-
-    #[test]
-    fn test_audit_log_failure_visibility() {
-        let base = unique_temp_dir("pc-bridge-audit");
-        fs::create_dir_all(&base).unwrap();
-        let good_path = base.join("sub").join("audit.jsonl");
-        try_write_audit_log(&good_path, "pc.system_status", &[], true, 12).unwrap();
-        let content = fs::read_to_string(&good_path).unwrap();
-        assert!(content.contains("\"tool\":\"pc.system_status\""));
-
-        // Passing an existing directory as the audit log file path must fail visibly.
-        let before = audit_log_failure_count();
-        assert!(try_write_audit_log(&base, "pc.system_status", &[], false, 5).is_err());
-        write_audit_log(&base, "pc.system_status", &[], false, 5);
-        assert!(audit_log_failure_count() > before);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_parse_max_concurrent_dsh_jobs() {
-        assert_eq!(
-            parse_max_concurrent_dsh_jobs(None).unwrap(),
-            DEFAULT_MAX_CONCURRENT_DSH_JOBS
-        );
-        assert_eq!(
-            parse_max_concurrent_dsh_jobs(Some("  ")).unwrap(),
-            DEFAULT_MAX_CONCURRENT_DSH_JOBS
-        );
-        assert_eq!(parse_max_concurrent_dsh_jobs(Some("1")).unwrap(), 1);
-        assert_eq!(parse_max_concurrent_dsh_jobs(Some("6")).unwrap(), 6);
-        assert_eq!(parse_max_concurrent_dsh_jobs(Some("10")).unwrap(), 10);
-        assert_eq!(parse_max_concurrent_dsh_jobs(Some("32")).unwrap(), 32);
-        assert!(parse_max_concurrent_dsh_jobs(Some("0")).is_err());
-        assert!(parse_max_concurrent_dsh_jobs(Some("33")).is_err());
-        assert!(parse_max_concurrent_dsh_jobs(Some("abc")).is_err());
-    }
-
-    #[test]
-    fn test_parse_max_concurrent_agy_jobs() {
-        assert_eq!(
-            parse_max_concurrent_agy_jobs(None).unwrap(),
-            DEFAULT_MAX_CONCURRENT_AGY_JOBS
-        );
-        assert_eq!(DEFAULT_MAX_CONCURRENT_AGY_JOBS, 10);
-        assert_eq!(parse_max_concurrent_agy_jobs(Some("1")).unwrap(), 1);
-        assert_eq!(parse_max_concurrent_agy_jobs(Some("10")).unwrap(), 10);
-        assert_eq!(parse_max_concurrent_agy_jobs(Some("32")).unwrap(), 32);
-        assert!(parse_max_concurrent_agy_jobs(Some("0")).is_err());
-        assert!(parse_max_concurrent_agy_jobs(Some("33")).is_err());
-        assert!(parse_max_concurrent_agy_jobs(Some("abc")).is_err());
-    }
-
-    #[test]
-    fn test_redact_secrets_handles_quoted_values() {
-        let cfg = Config::test_default();
-        let raw = r#"err: token="super-secret-1" api_key='live-key-2' password="pw 3" ok=1"#;
-        let masked = redact_secrets(raw, &cfg);
-        assert!(!masked.contains("super-secret-1"), "masked={masked}");
-        assert!(!masked.contains("live-key-2"), "masked={masked}");
-        assert!(!masked.contains("pw 3"), "masked={masked}");
-        assert!(masked.contains(r#"token="[REDACTED]""#), "masked={masked}");
-        assert!(masked.contains("api_key='[REDACTED]'"), "masked={masked}");
-        assert!(masked.contains("ok=1"), "masked={masked}");
-    }
-
-    #[test]
-    fn test_sensitive_path_blocks_ed25519_netrc_and_pgpass() {
-        assert!(is_sensitive_path(Path::new("/home/tester/id_ed25519")));
-        assert!(is_sensitive_path(Path::new("/home/tester/.netrc")));
-        assert!(is_sensitive_path(Path::new("/home/tester/.pgpass")));
-        assert!(is_sensitive_path(Path::new("/home/tester/client.p12")));
-    }
-
-    #[test]
-    fn test_try_write_audit_log_rejects_symlink() {
-        let base = unique_temp_dir("pc-bridge-audit-symlink");
-        fs::create_dir_all(&base).unwrap();
-        let target = base.join("target.txt");
-        let link = base.join("audit.jsonl");
-        fs::write(&target, "keep").unwrap();
-        symlink(&target, &link).unwrap();
-
-        let err = try_write_audit_log(&link, "pc.system_status", &[], true, 1).unwrap_err();
-        assert!(err.contains("symlink"), "err={err}");
-        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_redact_secrets_masks_basic_auth_and_x_api_key() {
-        let cfg = Config::test_default();
-        let raw =
-            "upstream 401: Authorization: Basic dXNlcjpzZWNyZXQ= X-API-Key: sk-live-secret-99";
-        let masked = redact_secrets(raw, &cfg);
-        assert!(!masked.contains("dXNlcjpzZWNyZXQ="), "masked={masked}");
-        assert!(!masked.contains("sk-live-secret-99"), "masked={masked}");
-        assert!(masked.contains("Basic [REDACTED]"), "masked={masked}");
-        assert!(masked.contains("X-API-Key: [REDACTED]"), "masked={masked}");
-    }
-}
+#[path = "security_tests.rs"]
+mod tests;

@@ -12,7 +12,9 @@
 //! - Deduplicates processed Google Task IDs locally in an atomic `0600` JSON state
 //!   file (`~/.local/state/dsh-task-queue/seen.json` by default), storing only
 //!   `job_id` and `dispatched_at` (no raw Workspace text/title persisted) and
-//!   capping retained entries to the newest 500.
+//!   capping retained entries to the newest 500. A `dispatching` marker is
+//!   persisted before the bridge call and finalized with the real `job_id` only
+//!   after it succeeds, so a failed state write can never cause a second dispatch.
 //! - Validates `[DSH-QUEUE]` title prefix, JSON payload in `description`/`notes`,
 //!   and `permission_mode` (defaults to `read-only`; `workspace-write` requires
 //!   `DSH_TASK_QUEUE_ALLOW_WRITE=true`; `danger-full-access` is always rejected).
@@ -31,7 +33,7 @@ mod tests;
 
 use serde_json::{Map, Value, json};
 use state::*;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -39,6 +41,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const MIN_DISPATCH_TIMEOUT_SECS: u64 = 30;
 
 fn parse_tasks_page(
     raw_json: &str,
@@ -193,10 +197,14 @@ fn parse_dispatch_spec(body: &str, allow_write: bool) -> Result<DispatchSpec, St
     let timeout_secs = match obj.get("timeout_secs") {
         None | Some(Value::Null) => None,
         Some(v) => {
-            let n = v
-                .as_u64()
-                .filter(|&n| (30..=1800).contains(&n))
-                .ok_or_else(|| "timeout_secs must be between 30 and 1800".to_string())?;
+            let n = v.as_u64().ok_or_else(|| {
+                "timeout_secs must be 0 (unlimited) or a non-negative integer".to_string()
+            })?;
+            let n = if n == 0 {
+                0
+            } else {
+                n.max(MIN_DISPATCH_TIMEOUT_SECS)
+            };
             Some(n)
         }
     };
@@ -498,6 +506,146 @@ fn post_dsh_run_start(bind: &str, token: &str, spec: &DispatchSpec) -> Result<St
     extract_job_id_from_mcp_response(&parsed).map_err(|e| sanitize_log(&e, Some(&tok)))
 }
 
+const DISPATCHING_JOB_ID: &str = "dispatching";
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DispatchOutcome {
+    dispatched: usize,
+    skipped: usize,
+    failures: usize,
+}
+
+/// Dispatch every not-yet-seen task exactly once.
+///
+/// A `dispatching` marker is persisted *before* the side-effecting dispatch and
+/// finalized with the real job id afterwards. If the final write fails, the
+/// marker stays on disk and the task is skipped on the next run (at-most-once)
+/// instead of being dispatched twice.
+fn dispatch_pending_tasks(
+    tasks: Vec<QueueTask>,
+    seen: &mut BTreeMap<String, SeenEntry>,
+    state_path: &Path,
+    token: Option<&str>,
+    allow_write: bool,
+    dry_run: bool,
+    mut dispatch: impl FnMut(&DispatchSpec) -> Result<String, String>,
+) -> Result<DispatchOutcome, String> {
+    let mut outcome = DispatchOutcome::default();
+    let active_ids: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
+
+    for task in tasks {
+        if let Some(entry) = seen.get(&task.id) {
+            if entry.job_id == DISPATCHING_JOB_ID {
+                eprintln!(
+                    "dsh-task-queue: skipping task {}: previous dispatch is unconfirmed (dispatching marker from {}); verify the job and complete the Google Task or remove the state entry",
+                    sanitize_log(&task.id, token),
+                    entry.dispatched_at
+                );
+            }
+            outcome.skipped += 1;
+            continue;
+        }
+        let spec = match parse_dispatch_spec(&task.body, allow_write) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!(
+                    "dsh-task-queue: skipping invalid task {}: {}",
+                    sanitize_log(&task.id, token),
+                    sanitize_log(&err, token)
+                );
+                outcome.failures += 1;
+                continue;
+            }
+        };
+
+        if dry_run {
+            println!(
+                "dry-run: would dispatch task {} -> cwd={} mode={}",
+                sanitize_log(&task.id, None),
+                sanitize_log(&spec.cwd, None),
+                spec.permission_mode
+            );
+            outcome.dispatched += 1;
+            continue;
+        }
+
+        // Fail-closed BEFORE dispatching if recording this task would exceed MAX_SEEN_ENTRIES
+        // even after pruning inactive (completed/deleted) entries.
+        if seen.len() >= MAX_SEEN_ENTRIES {
+            prune_seen(seen, &active_ids, MAX_SEEN_ENTRIES.saturating_sub(1))?;
+        }
+
+        // Phase 1: persist the marker first. Refuse to dispatch if that fails,
+        // otherwise a later write error would leave no trace of the dispatch.
+        seen.insert(
+            task.id.clone(),
+            SeenEntry {
+                job_id: DISPATCHING_JOB_ID.to_string(),
+                dispatched_at: now_unix_secs(),
+            },
+        );
+        if let Err(err) = save_seen(state_path, seen, &active_ids) {
+            seen.remove(&task.id);
+            eprintln!(
+                "dsh-task-queue: refusing to dispatch task {}: failed to persist dispatching marker: {}",
+                sanitize_log(&task.id, token),
+                sanitize_log(&err, token)
+            );
+            outcome.failures += 1;
+            continue;
+        }
+
+        match dispatch(&spec) {
+            Ok(job_id) => {
+                println!(
+                    "dsh-task-queue: dispatched task {} -> job_id={}",
+                    sanitize_log(&task.id, token),
+                    sanitize_log(&job_id, token)
+                );
+                // Phase 2: finalize the marker. A failure here keeps the marker,
+                // so the next run skips the task instead of dispatching it again.
+                seen.insert(
+                    task.id.clone(),
+                    SeenEntry {
+                        job_id: job_id.clone(),
+                        dispatched_at: now_unix_secs(),
+                    },
+                );
+                match save_seen(state_path, seen, &active_ids) {
+                    Ok(()) => outcome.dispatched += 1,
+                    Err(err) => {
+                        eprintln!(
+                            "dsh-task-queue: dispatched task {} -> job_id={} but failed to persist final state (dispatching marker kept, no re-dispatch): {}",
+                            sanitize_log(&task.id, token),
+                            sanitize_log(&job_id, token),
+                            sanitize_log(&err, token)
+                        );
+                        outcome.failures += 1;
+                    }
+                }
+            }
+            Err(err) => {
+                seen.remove(&task.id);
+                if let Err(save_err) = save_seen(state_path, seen, &active_ids) {
+                    eprintln!(
+                        "dsh-task-queue: dispatch failed for task {} and the dispatching marker could not be cleared (task stays skipped): {}",
+                        sanitize_log(&task.id, token),
+                        sanitize_log(&save_err, token)
+                    );
+                }
+                eprintln!(
+                    "dsh-task-queue: dispatch failed for task {}: {}",
+                    sanitize_log(&task.id, token),
+                    sanitize_log(&err, token)
+                );
+                outcome.failures += 1;
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
 fn run_once(dry_run: bool) -> Result<(), String> {
     let required_list_id = env::var("DSH_TASK_QUEUE_TASK_LIST_ID")
         .ok()
@@ -523,85 +671,31 @@ fn run_once(dry_run: bool) -> Result<(), String> {
     let active_ids: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
     prune_seen(&mut seen, &active_ids, MAX_SEEN_ENTRIES)?;
 
-    let mut dispatched = 0usize;
-    let mut skipped = 0usize;
-    let mut failures = 0usize;
-
     let token = if dry_run || tasks.iter().all(|t| seen.contains_key(&t.id)) {
         None
     } else {
         Some(load_token()?)
     };
 
-    for task in tasks {
-        if seen.contains_key(&task.id) {
-            skipped += 1;
-            continue;
-        }
-        let spec = match parse_dispatch_spec(&task.body, allow_write) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!(
-                    "dsh-task-queue: skipping invalid task {}: {}",
-                    sanitize_log(&task.id, token.as_deref()),
-                    sanitize_log(&err, token.as_deref())
-                );
-                failures += 1;
-                continue;
-            }
-        };
+    let tok = token.as_deref().unwrap_or("");
+    let outcome = dispatch_pending_tasks(
+        tasks,
+        &mut seen,
+        &state_path,
+        token.as_deref(),
+        allow_write,
+        dry_run,
+        |spec| post_dsh_run_start(&bind, tok, spec),
+    )?;
 
-        if dry_run {
-            println!(
-                "dry-run: would dispatch task {} -> cwd={} mode={}",
-                sanitize_log(&task.id, None),
-                sanitize_log(&spec.cwd, None),
-                spec.permission_mode
-            );
-            dispatched += 1;
-            continue;
-        }
-
-        // Fail-closed BEFORE dispatching if recording this task would exceed MAX_SEEN_ENTRIES
-        // even after pruning inactive (completed/deleted) entries.
-        if seen.len() >= MAX_SEEN_ENTRIES {
-            prune_seen(&mut seen, &active_ids, MAX_SEEN_ENTRIES.saturating_sub(1))?;
-        }
-
-        let tok = token.as_deref().unwrap_or("");
-        match post_dsh_run_start(&bind, tok, &spec) {
-            Ok(job_id) => {
-                println!(
-                    "dsh-task-queue: dispatched task {} -> job_id={}",
-                    sanitize_log(&task.id, Some(tok)),
-                    sanitize_log(&job_id, Some(tok))
-                );
-                seen.insert(
-                    task.id.clone(),
-                    SeenEntry {
-                        job_id,
-                        dispatched_at: now_unix_secs(),
-                    },
-                );
-                save_seen(&state_path, &mut seen, &active_ids)?;
-                dispatched += 1;
-            }
-            Err(err) => {
-                eprintln!(
-                    "dsh-task-queue: dispatch failed for task {}: {}",
-                    sanitize_log(&task.id, Some(tok)),
-                    sanitize_log(&err, Some(tok))
-                );
-                failures += 1;
-            }
-        }
+    if outcome.dispatched > 0 || dry_run {
+        println!(
+            "dsh-task-queue: dispatched={} skipped={} failures={}",
+            outcome.dispatched, outcome.skipped, outcome.failures
+        );
     }
-
-    if dispatched > 0 || dry_run {
-        println!("dsh-task-queue: dispatched={dispatched} skipped={skipped} failures={failures}");
-    }
-    if failures > 0 {
-        return Err(format!("{failures} task(s) failed to dispatch"));
+    if outcome.failures > 0 {
+        return Err(format!("{} task(s) failed to dispatch", outcome.failures));
     }
     Ok(())
 }

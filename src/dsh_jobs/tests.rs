@@ -91,37 +91,131 @@ fn test_dsh_run_start_rejects_danger_full_access_when_disabled() {
 }
 
 #[test]
-fn test_parse_timeout_secs_clamping() {
+fn test_parse_dsh_timeout_secs_unlimited_and_cap() {
+    assert_eq!(parse_dsh_timeout_secs(&json!({}), 0).unwrap(), 0);
     assert_eq!(
-        parse_timeout_secs(&json!({})).unwrap(),
-        DEFAULT_TIMEOUT_SECS
+        parse_dsh_timeout_secs(&json!({ "timeout_secs": null }), 0).unwrap(),
+        0
     );
     assert_eq!(
-        parse_timeout_secs(&json!({ "timeout_secs": null })).unwrap(),
-        DEFAULT_TIMEOUT_SECS
+        parse_dsh_timeout_secs(&json!({ "timeout_secs": 0 }), 0).unwrap(),
+        0
     );
     assert_eq!(
-        parse_timeout_secs(&json!({ "timeout_secs": 0 })).unwrap(),
+        parse_dsh_timeout_secs(&json!({ "timeout_secs": 0 }), 1800).unwrap(),
+        0
+    );
+    assert_eq!(
+        parse_dsh_timeout_secs(&json!({ "timeout_secs": 15 }), 0).unwrap(),
         MIN_TIMEOUT_SECS
     );
     assert_eq!(
-        parse_timeout_secs(&json!({ "timeout_secs": -10 })).unwrap(),
-        MIN_TIMEOUT_SECS
-    );
-    assert_eq!(
-        parse_timeout_secs(&json!({ "timeout_secs": 15 })).unwrap(),
-        MIN_TIMEOUT_SECS
-    );
-    assert_eq!(
-        parse_timeout_secs(&json!({ "timeout_secs": 120 })).unwrap(),
+        parse_dsh_timeout_secs(&json!({ "timeout_secs": 120 }), 0).unwrap(),
         120
     );
     assert_eq!(
-        parse_timeout_secs(&json!({ "timeout_secs": 99999 })).unwrap(),
-        MAX_TIMEOUT_SECS
+        parse_dsh_timeout_secs(&json!({ "timeout_secs": 99999 }), 0).unwrap(),
+        99999
     );
-    assert!(parse_timeout_secs(&json!({ "timeout_secs": "60" })).is_err());
-    assert!(parse_timeout_secs(&json!({ "timeout_secs": 60.5 })).is_err());
+    assert_eq!(
+        parse_dsh_timeout_secs(&json!({ "timeout_secs": 99999 }), 7200).unwrap(),
+        7200
+    );
+    assert_eq!(parse_dsh_timeout_secs(&json!({}), 300).unwrap(), 300);
+    assert_eq!(
+        parse_dsh_timeout_secs(&json!({ "timeout_secs": null }), 300).unwrap(),
+        300
+    );
+    assert!(parse_dsh_timeout_secs(&json!({ "timeout_secs": "0" }), 0).is_err());
+    assert!(parse_dsh_timeout_secs(&json!({ "timeout_secs": 60.5 }), 0).is_err());
+    assert!(parse_dsh_timeout_secs(&json!({ "timeout_secs": -1 }), 1800).is_err());
+    assert!(parse_dsh_timeout_secs(&json!({ "timeout_secs": -10 }), 0).is_err());
+}
+
+#[test]
+fn test_renew_auto_lease_holder_scoped() {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = home.join(format!(".pc-bridge-mcp-renew-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = crate::security::Config::test_default();
+    cfg.hub_root = dir.clone();
+
+    let key = "cwd:test#0123456789abcdef";
+    assert!(crate::claims::acquire_auto_lease(&cfg, key, "dsh:job-1", 60, "test").unwrap());
+    assert_eq!(
+        crate::claims::renew_auto_lease(&cfg, key, "dsh:other", crate::claims::MAX_TTL_SECS),
+        Ok(false)
+    );
+    assert_eq!(
+        crate::claims::renew_auto_lease(&cfg, key, "dsh:job-1", crate::claims::MAX_TTL_SECS),
+        Ok(true)
+    );
+    crate::claims::release_auto_lease(&cfg, key, "dsh:job-1");
+    assert_eq!(
+        crate::claims::renew_auto_lease(&cfg, key, "dsh:job-1", crate::claims::MAX_TTL_SECS),
+        Ok(false)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_auto_lease_renew_failure_warn_continues_and_recovers() {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = home.join(format!(
+        ".pc-bridge-mcp-renew-fail-test-{}",
+        std::process::id()
+    ));
+    let bad_root = home.join(format!(
+        ".pc-bridge-mcp-renew-bad-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&bad_root);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&bad_root).unwrap();
+    std::fs::write(bad_root.join("state"), b"not-a-directory").unwrap();
+
+    let mut cfg = crate::security::Config::test_default();
+    cfg.hub_root = dir.clone();
+    let key = "cwd:test#0123456789abcdef";
+    assert!(crate::claims::acquire_auto_lease(&cfg, key, "dsh:job-9", 60, "test").unwrap());
+    let mut leases = vec![AutoLeaseGuard {
+        config: cfg.clone(),
+        resource_key: key.to_string(),
+        holder: "dsh:job-9".to_string(),
+        active: true,
+        renew_failures: 0,
+    }];
+    assert_eq!(renew_auto_leases_once(&mut leases, "dsh-job-9"), 0);
+    assert_eq!(leases[0].renew_failures, 0);
+
+    crate::claims::release_auto_lease(&cfg, key, "dsh:job-9");
+    assert_eq!(renew_auto_leases_once(&mut leases, "dsh-job-9"), 1);
+    assert_eq!(leases[0].renew_failures, 1);
+    assert_eq!(renew_auto_leases_once(&mut leases, "dsh-job-9"), 1);
+    assert_eq!(leases[0].renew_failures, 2);
+    assert!(
+        leases[0].active,
+        "WARN continuation must keep the guard active"
+    );
+
+    assert!(crate::claims::acquire_auto_lease(&cfg, key, "dsh:job-9", 60, "test").unwrap());
+    assert_eq!(renew_auto_leases_once(&mut leases, "dsh-job-9"), 0);
+    assert_eq!(leases[0].renew_failures, 0);
+
+    leases[0].config.hub_root = bad_root.clone();
+    assert_eq!(renew_auto_leases_once(&mut leases, "dsh-job-9"), 1);
+    assert_eq!(leases[0].renew_failures, 1);
+
+    leases[0].config.hub_root = dir.clone();
+    leases[0].release();
+    let _ = std::fs::remove_dir_all(&bad_root);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -182,6 +276,7 @@ fn test_stream_buf_counts_total_and_dropped_bytes() {
 fn test_format_job_status_reports_total_dropped_and_lease() {
     let record = JobRecord {
         id: next_job_id(),
+        harness: "dsh",
         cwd: PathBuf::from("/tmp"),
         permission_mode: "read-only".to_string(),
         timeout_secs: 30,
@@ -195,6 +290,8 @@ fn test_format_job_status_reports_total_dropped_and_lease() {
             exit_code: None,
             finished_elapsed_secs: None,
             error: None,
+            failure_category: None,
+            failure_detail: None,
         })),
         stdout: Arc::new(Mutex::new({
             let mut b = StreamBuf::new();
@@ -203,6 +300,8 @@ fn test_format_job_status_reports_total_dropped_and_lease() {
         })),
         stderr: Arc::new(Mutex::new(StreamBuf::new())),
         cancel_requested: Arc::new(AtomicBool::new(false)),
+        cleanup_done: Arc::new(AtomicBool::new(true)),
+        agy_consult: Arc::new(Mutex::new(super::agy_consult::AgyConsultState::disabled())),
     };
     let status = format_job_status(&record, 1024, &Config::test_default()).unwrap();
     assert_eq!(status["stdout_bytes"], 4);
@@ -257,6 +356,7 @@ fn test_async_job_completes_with_stdin_and_output() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         2,
     )
@@ -284,6 +384,7 @@ fn test_async_job_cancel() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         2,
     )
@@ -314,6 +415,7 @@ fn test_async_job_timeout() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         2,
     )
@@ -321,7 +423,59 @@ fn test_async_job_timeout() {
 
     let status = wait_until_terminal(&registry, &record.id);
     assert_eq!(status["status"], "timed_out");
+    assert_eq!(status["cancel_requested"], true);
     assert!(status["error"].as_str().unwrap().contains("timed out"));
+}
+
+#[test]
+fn test_read_only_spawn_does_not_inject_consult_token() {
+    let registry = Mutex::new(JobRegistry::new());
+    let record = super::spawn::spawn_job_in_registry_full(
+        &registry,
+        SpawnSpec {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf '%s:%s:%s' \"${PC_BRIDGE_AGY_CONSULT_TOKEN:-none}\" \"${PC_BRIDGE_AGY_CONSULT_URL:-none}\" \"${PC_BRIDGE_AGY_CONSULT_AUTH_FILE:-none}\"".to_string(),
+            ],
+            cwd: PathBuf::from("/tmp"),
+            stdin_data: Vec::new(),
+            permission_mode: "read-only".to_string(),
+            timeout_secs: 5,
+            set_node_options: false,
+            notify_config: None,
+            lease_config: None,
+            email_notify: None,
+        },
+        2,
+        "dsh",
+        None,
+        None,
+        None,
+        None,
+        Some((
+            "http://127.0.0.1:1/internal/agy-consult".to_string(),
+            "read-only-token-must-not-be-injected".to_string(),
+        )),
+        None,
+    )
+    .unwrap();
+    assert!(
+        record.agy_consult.lock().unwrap().token.is_none(),
+        "read-only job must not receive a consult token"
+    );
+    let _ = wait_until_terminal(&registry, &record.id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !record.cleanup_done.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "spawn cleanup did not finish");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let stdout = record
+        .stdout
+        .lock()
+        .map(|b| b.tail_utf8(1024).0)
+        .unwrap_or_default();
+    assert_eq!(stdout, "none:none:none");
 }
 
 #[test]
@@ -339,6 +493,7 @@ fn test_concurrency_limit_enforced() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         2,
     )
@@ -355,6 +510,7 @@ fn test_concurrency_limit_enforced() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         2,
     )
@@ -372,6 +528,7 @@ fn test_concurrency_limit_enforced() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         2,
     )
@@ -400,7 +557,7 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn wait_pid_dead(pid: u32, timeout: Duration) -> bool {
+pub(super) fn wait_pid_dead(pid: u32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if !pid_alive(pid) {
@@ -463,6 +620,7 @@ fn spawn_job_with_term_ignoring_grandchild(
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         10,
     )
@@ -502,6 +660,52 @@ fn test_timeout_kills_grandchild_ignoring_term() {
     assert!(dead, "grandchild {grandchild_pid} survived timeout");
 }
 
+// A grandchild that outlives the leader while holding the stdout/stderr pipe
+// must not pin the job in Running (and its concurrency slot) after the leader
+// exits successfully.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_completed_job_with_pipe_holding_grandchild_settles_and_reaps() {
+    let registry = Mutex::new(JobRegistry::new());
+    let dir = grandchild_test_dir("pipe-holder");
+    let pidfile = dir.join("grandchild.pid");
+    let script = format!("sleep 30 & echo $! > {}; exit 0", pidfile.display());
+
+    let started = Instant::now();
+    let record = spawn_job_in_registry(
+        &registry,
+        SpawnSpec {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            cwd: dir.clone(),
+            stdin_data: Vec::new(),
+            permission_mode: "read-only".to_string(),
+            timeout_secs: 30,
+            set_node_options: false,
+            notify_config: None,
+            lease_config: None,
+            email_notify: None,
+        },
+        10,
+    )
+    .unwrap();
+    let grandchild_pid = wait_for_grandchild_pid(&pidfile);
+
+    let status = wait_until_terminal(&registry, &record.id);
+    assert_eq!(status["status"], "completed");
+    assert_eq!(status["exit_code"], 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "job did not settle promptly: {:?}",
+        started.elapsed()
+    );
+    let running = registry.lock().unwrap().running_count();
+    let dead = wait_pid_dead(grandchild_pid, Duration::from_secs(5));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(running, 0, "concurrency slot was not released");
+    assert!(dead, "grandchild {grandchild_pid} survived job completion");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn test_shutdown_stops_all_running_jobs_and_grandchildren() {
@@ -519,6 +723,7 @@ fn test_shutdown_stops_all_running_jobs_and_grandchildren() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         10,
     )
@@ -544,53 +749,6 @@ fn test_shutdown_stops_all_running_jobs_and_grandchildren() {
     assert!(dead, "grandchild {grandchild_pid} survived shutdown");
 }
 
-// A normal child exit must not wait forever on stdout/stderr held open by a
-// grandchild: the job has to become terminal (and free its slot) right after
-// the reap, while the readers drain with a bounded deadline.
-#[cfg(target_os = "linux")]
-#[test]
-fn test_normal_exit_releases_slot_when_grandchild_holds_pipe() {
-    let registry = Mutex::new(JobRegistry::new());
-    let dir = grandchild_test_dir("drain");
-    let pidfile = dir.join("grandchild.pid");
-    let script = format!("sleep 30 & echo $! > {}; exit 0", pidfile.display());
-
-    let started = Instant::now();
-    let record = spawn_job_in_registry(
-        &registry,
-        SpawnSpec {
-            program: "/bin/sh".to_string(),
-            args: vec!["-c".to_string(), script],
-            cwd: dir.clone(),
-            stdin_data: Vec::new(),
-            permission_mode: "read-only".to_string(),
-            timeout_secs: 30,
-            set_node_options: false,
-            notify_config: None,
-            lease_config: None,
-        },
-        10,
-    )
-    .unwrap();
-    let grandchild_pid = wait_for_grandchild_pid(&pidfile);
-
-    let status = wait_until_terminal(&registry, &record.id);
-    let elapsed = started.elapsed();
-    let running = registry.lock().unwrap().running_count();
-
-    let _ = std::process::Command::new("/bin/kill")
-        .args(["-9", "--", &grandchild_pid.to_string()])
-        .status();
-    let _ = std::fs::remove_dir_all(&dir);
-
-    assert_eq!(status["status"], "completed", "status={status}");
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "normal exit stalled on grandchild pipe: {elapsed:?}"
-    );
-    assert_eq!(running, 0, "concurrency slot was not released");
-}
-
 #[test]
 fn test_spawn_failure_releases_reserved_slot() {
     let registry = Mutex::new(JobRegistry::new());
@@ -607,6 +765,7 @@ fn test_spawn_failure_releases_reserved_slot() {
                 set_node_options: false,
                 notify_config: None,
                 lease_config: None,
+                email_notify: None,
             },
             1,
         )
@@ -633,6 +792,7 @@ fn test_spawn_failure_releases_reserved_slot() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         1,
     )
@@ -660,6 +820,7 @@ fn test_concurrent_spawn_respects_limit() {
                     set_node_options: false,
                     notify_config: None,
                     lease_config: None,
+                    email_notify: None,
                 },
                 2,
             )
@@ -711,6 +872,7 @@ fn test_shutdown_rejects_new_spawns() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         4,
     )
@@ -745,6 +907,7 @@ fn test_shutdown_aborts_and_waits_for_in_flight_spawn() {
 
         let record = Arc::new(JobRecord {
             id: next_job_id(),
+            harness: "dsh",
             cwd: PathBuf::from("/tmp"),
             permission_mode: "read-only".to_string(),
             timeout_secs: 30,
@@ -758,10 +921,14 @@ fn test_shutdown_aborts_and_waits_for_in_flight_spawn() {
                 exit_code: None,
                 finished_elapsed_secs: None,
                 error: None,
+                failure_category: None,
+                failure_detail: None,
             })),
             stdout: Arc::new(Mutex::new(StreamBuf::new())),
             stderr: Arc::new(Mutex::new(StreamBuf::new())),
             cancel_requested: Arc::new(AtomicBool::new(false)),
+            cleanup_done: Arc::new(AtomicBool::new(false)),
+            agy_consult: Arc::new(Mutex::new(super::agy_consult::AgyConsultState::disabled())),
         });
         publish_job_in_registry(&reg_spawn, &record, &mut reservation, &mut child)
     });
@@ -817,6 +984,7 @@ fn test_shutdown_report_tracks_still_running_on_zero_grace() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         4,
     )
@@ -829,4 +997,97 @@ fn test_shutdown_report_tracks_still_running_on_zero_grace() {
 
     let status = wait_until_terminal(&registry, &job.id);
     assert_eq!(status["status"], "cancelled");
+}
+
+#[test]
+fn test_write_mode_job_receives_and_cleans_consult_auth_file() {
+    let registry = Mutex::new(JobRegistry::new());
+    let record = super::spawn::spawn_job_in_registry_full(
+        &registry,
+        SpawnSpec {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "printf '%s\n%s' \"${PC_BRIDGE_AGY_CONSULT_AUTH_FILE:-none}\" \"$(cat \"${PC_BRIDGE_AGY_CONSULT_AUTH_FILE}\")\"".to_string(),
+            ],
+            cwd: PathBuf::from("/tmp"),
+            stdin_data: Vec::new(),
+            permission_mode: "workspace-write".to_string(),
+            timeout_secs: 5,
+            set_node_options: false,
+            notify_config: None,
+            lease_config: None,
+            email_notify: None,
+        },
+        2,
+        "dsh",
+        None,
+        None,
+        None,
+        None,
+        Some((
+            "http://127.0.0.1:1/internal/agy-consult".to_string(),
+            "write-mode-ephemeral-consult-val".to_string(),
+        )),
+        None,
+    )
+    .unwrap();
+    let _ = wait_until_terminal(&registry, &record.id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !record.cleanup_done.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "spawn cleanup did not finish");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let stdout = record
+        .stdout
+        .lock()
+        .map(|b| b.tail_utf8(1024).0)
+        .unwrap_or_default();
+    let mut lines = stdout.lines();
+    let auth_path = lines.next().unwrap_or("");
+    let auth_content = lines.next().unwrap_or("");
+    assert_ne!(auth_path, "none");
+    assert_eq!(auth_content, "write-mode-ephemeral-consult-val");
+    assert!(
+        !std::path::Path::new(auth_path).exists(),
+        "ephemeral consult auth file must be removed on job completion"
+    );
+}
+
+#[test]
+fn test_phone_finish_notification_truncates_title_and_appends_failure_fields() {
+    let long_cwd = "very-long-workspace-name-".repeat(12);
+    let cls = crate::dsh_models::FailureClassification {
+        category: crate::dsh_models::FailureCategory::BillingRequired,
+        http_status: Some(402),
+        code: Some("insufficient_balance"),
+    };
+    let (title, body) = super::spawn::format_finish_phone_notification(
+        "DSH",
+        "failed",
+        &long_cwd,
+        "dsh-123-1",
+        42,
+        Some(1),
+        Some((Some("opendesign-go/deepseek-v4.1-flash-eco-1214"), cls)),
+    );
+    assert!(title.chars().count() <= 100, "title={title}");
+    assert!(title.starts_with("DSH failed [BILLING] ("), "title={title}");
+    assert!(title.ends_with("...)"), "title={title}");
+    assert_eq!(
+        body,
+        "dsh-123-1 | 42s exit=1 | model=opendesign-go/deepseek-v4.1-flash-eco-1214 detail=http=402 code=insufficient_balance"
+    );
+
+    let (title, body) = super::spawn::format_finish_phone_notification(
+        "DSH",
+        "completed",
+        "pc-bridge-mcp",
+        "dsh-123-2",
+        7,
+        Some(0),
+        None,
+    );
+    assert_eq!(title, "DSH completed (pc-bridge-mcp)");
+    assert_eq!(body, "dsh-123-2 | 7s exit=0");
 }

@@ -248,29 +248,6 @@ fn read_line_limited<R: BufRead>(
         .map_err(|_| (400, "invalid utf-8 in headers"))
 }
 
-fn read_exact_deadline<R: Read>(
-    reader: &mut R,
-    buf: &mut [u8],
-    deadline: Instant,
-) -> Result<(), (u16, &'static str)> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        if Instant::now() > deadline {
-            return Err((408, "request timeout"));
-        }
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => return Err((400, "incomplete body")),
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                return Err((408, "request timeout"));
-            }
-            Err(_) => return Err((400, "incomplete body")),
-        }
-    }
-    Ok(())
-}
-
 fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static str)> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -367,8 +344,17 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
         if len > MAX_BODY_BYTES {
             return Err((413, "payload too large"));
         }
+        if Instant::now() > deadline {
+            return Err((408, "request timeout"));
+        }
         let mut buf = vec![0u8; len];
-        read_exact_deadline(&mut reader, &mut buf, deadline)?;
+        reader.read_exact(&mut buf).map_err(|e| {
+            if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                (408, "request timeout")
+            } else {
+                (400, "incomplete body")
+            }
+        })?;
         buf
     } else {
         Vec::new()
@@ -586,8 +572,62 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
         return;
     }
 
+    if req.path == "/internal/agy-consult" {
+        if req.method != "POST" {
+            send_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &[
+                    ("Allow", "POST"),
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("application/json"),
+                br#"{"error":"method not allowed"}"#,
+            );
+            return;
+        }
+        let consult_token = req
+            .headers
+            .get("x-agy-consult-token")
+            .map(String::as_str)
+            .unwrap_or("");
+        let args: serde_json::Value = match serde_json::from_str(&req.body) {
+            Ok(v) => v,
+            Err(_) => {
+                send_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &[
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ],
+                    Some("application/json"),
+                    br#"{"error":"invalid json body"}"#,
+                );
+                return;
+            }
+        };
+        let (status, body) = crate::dsh_jobs::agy_consult_sync(consult_token, &args, config);
+        send_response(
+            &mut stream,
+            status,
+            reason_phrase(status),
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+            Some("application/json"),
+            body.as_bytes(),
+        );
+        return;
+    }
+
     let is_jobs_ui = req.path == "/jobs" || req.path == "/jobs/";
     let is_jobs_api = req.path == "/jobs/api";
+    let is_jobs_ci = req.path == "/jobs/ci";
     let is_jobs_manifest = req.path == "/jobs/manifest.webmanifest";
     let is_jobs_sw = req.path == "/jobs/sw.js";
     let is_jobs_icon_192 = req.path == "/jobs/icon-192.png";
@@ -595,6 +635,7 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
     if req.path != "/mcp"
         && !is_jobs_ui
         && !is_jobs_api
+        && !is_jobs_ci
         && !is_jobs_manifest
         && !is_jobs_sw
         && !is_jobs_icon_192
@@ -682,6 +723,33 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
             return;
         }
         let body = crate::jobs_ui::jobs_api_json(config);
+        send_response(
+            &mut stream,
+            200,
+            "OK",
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+            Some("application/json"),
+            body.as_bytes(),
+        );
+        return;
+    }
+
+    if is_jobs_ci {
+        if req.method != "GET" {
+            send_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "GET")],
+                Some("application/json"),
+                br#"{"error":"method not allowed"}"#,
+            );
+            return;
+        }
+        let body = crate::ci_status::ci_status_json(config);
         send_response(
             &mut stream,
             200,
@@ -911,76 +979,6 @@ mod tests {
         assert_eq!(read_chunked(&mut cur_expired, expired).unwrap_err().0, 408);
     }
 
-    struct TrickleReader {
-        remaining: usize,
-        delay: Duration,
-    }
-
-    impl Read for TrickleReader {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.remaining == 0 || buf.is_empty() {
-                return Ok(0);
-            }
-            thread::sleep(self.delay);
-            self.remaining -= 1;
-            buf[0] = b'x';
-            Ok(1)
-        }
-    }
-
-    #[test]
-    fn test_read_exact_deadline_aborts_slow_trickle() {
-        // A client that keeps sending one byte at a time must not be able to
-        // extend a Content-Length body read past the request deadline.
-        let mut reader = TrickleReader {
-            remaining: 1024,
-            delay: Duration::from_millis(5),
-        };
-        let mut buf = vec![0u8; 1024];
-        let deadline = Instant::now() + Duration::from_millis(20);
-        assert_eq!(
-            read_exact_deadline(&mut reader, &mut buf, deadline)
-                .unwrap_err()
-                .0,
-            408
-        );
-        assert!(reader.remaining > 0, "read continued past the deadline");
-    }
-
-    #[test]
-    fn test_read_exact_deadline_complete_short_and_expired() {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut cur = Cursor::new(b"hello".as_slice());
-        let mut buf = [0u8; 5];
-        read_exact_deadline(&mut cur, &mut buf, deadline).unwrap();
-        assert_eq!(&buf, b"hello");
-
-        // EOF before the advertised length is an incomplete body (400).
-        let mut short = Cursor::new(b"hi".as_slice());
-        let mut buf = [0u8; 5];
-        assert_eq!(
-            read_exact_deadline(&mut short, &mut buf, deadline)
-                .unwrap_err()
-                .0,
-            400
-        );
-
-        // An already expired deadline returns 408 without reading.
-        let mut pending = TrickleReader {
-            remaining: 1,
-            delay: Duration::ZERO,
-        };
-        let mut buf = [0u8; 1];
-        let expired = Instant::now() - Duration::from_secs(1);
-        assert_eq!(
-            read_exact_deadline(&mut pending, &mut buf, expired)
-                .unwrap_err()
-                .0,
-            408
-        );
-        assert_eq!(pending.remaining, 1);
-    }
-
     #[test]
     fn test_read_request_bounds_unterminated_lines() {
         let cfg = test_cfg();
@@ -1187,7 +1185,7 @@ mod tests {
         assert!(ui.contains("Content-Security-Policy:"));
         assert!(ui.contains("Referrer-Policy: no-referrer"));
         assert!(ui.contains("X-Frame-Options: DENY"));
-        assert!(ui.contains("DSH Jobs"));
+        assert!(ui.contains("DSH / Agy Jobs"));
         assert!(ui.contains(r#"fetch("/jobs/api""#));
 
         let api = send_raw_http(

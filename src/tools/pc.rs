@@ -1,6 +1,10 @@
+pub(super) use super::atomic_install::pc_atomic_install_binary;
+#[cfg(test)]
+pub(super) use super::atomic_install::{atomic_install_into_dirs, sha256_hex};
+pub(super) use super::git_sanitize::{sanitize_git_diff, sanitize_git_stat};
 use super::{MAX_OUTPUT_BYTES, req_str};
-use crate::proc::run_command_with_timeout;
-use crate::security::{Config, is_sensitive_path, redact_secrets, resolve_allowed_path};
+use crate::proc::{run_command_with_timeout, run_command_with_timeout_env_policy};
+use crate::security::{Config, is_sensitive_path, redact_secrets, resolve_readable_path};
 use serde_json::{Value, json};
 use std::fs;
 use std::time::{Duration, Instant};
@@ -109,7 +113,11 @@ pub(super) fn pc_list_dir(args: &Value, config: &Config) -> Result<String, Strin
         .unwrap_or(100)
         .clamp(1, 300) as usize;
 
-    let target = resolve_allowed_path(raw_path.unwrap_or_default(), &config.allowed_roots)?;
+    let target = resolve_readable_path(
+        raw_path.unwrap_or_default(),
+        &config.allowed_roots,
+        config.allow_wide_read,
+    )?;
     if !target.is_dir() {
         return Err("target path is not a directory".to_string());
     }
@@ -129,7 +137,8 @@ pub(super) fn pc_list_dir(args: &Value, config: &Config) -> Result<String, Strin
                 continue;
             };
             if is_sensitive_path(&resolved)
-                || !config.allowed_roots.iter().any(|r| resolved.starts_with(r))
+                || (!config.allow_wide_read
+                    && !config.allowed_roots.iter().any(|r| resolved.starts_with(r)))
             {
                 continue;
             }
@@ -165,7 +174,7 @@ pub(super) fn pc_list_dir(args: &Value, config: &Config) -> Result<String, Strin
 
 pub(super) fn pc_read_file(args: &Value, config: &Config) -> Result<String, String> {
     let raw_path = req_str(args, "path")?;
-    let path = resolve_allowed_path(raw_path, &config.allowed_roots)?;
+    let path = resolve_readable_path(raw_path, &config.allowed_roots, config.allow_wide_read)?;
     if !path.is_file() {
         return Err("target path is not a regular file".to_string());
     }
@@ -222,7 +231,7 @@ pub(super) fn pc_read_file(args: &Value, config: &Config) -> Result<String, Stri
 
 pub(super) fn pc_git_status(args: &Value, config: &Config) -> Result<String, String> {
     let raw_path = req_str(args, "repo_path")?;
-    let repo = resolve_allowed_path(raw_path, &config.allowed_roots)?;
+    let repo = resolve_readable_path(raw_path, &config.allowed_roots, config.allow_wide_read)?;
     let repo_s = repo.to_string_lossy().into_owned();
 
     let st = run_command_with_timeout(
@@ -276,7 +285,7 @@ pub(super) fn pc_git_status(args: &Value, config: &Config) -> Result<String, Str
 
 pub(super) fn pc_git_diff(args: &Value, config: &Config) -> Result<String, String> {
     let raw_path = req_str(args, "repo_path")?;
-    let repo = resolve_allowed_path(raw_path, &config.allowed_roots)?;
+    let repo = resolve_readable_path(raw_path, &config.allowed_roots, config.allow_wide_read)?;
     let repo_s = repo.to_string_lossy().into_owned();
     let staged = args
         .get("staged")
@@ -288,7 +297,12 @@ pub(super) fn pc_git_diff(args: &Value, config: &Config) -> Result<String, Strin
         &repo_s,
         "-c",
         "core.fsmonitor=false",
+        "-c",
+        "color.ui=never",
+        "-c",
+        "color.diff=never",
         "diff",
+        "--no-color",
         "--no-ext-diff",
         "--no-textconv",
         "--stat",
@@ -298,7 +312,12 @@ pub(super) fn pc_git_diff(args: &Value, config: &Config) -> Result<String, Strin
         &repo_s,
         "-c",
         "core.fsmonitor=false",
+        "-c",
+        "color.ui=never",
+        "-c",
+        "color.diff=never",
         "diff",
+        "--no-color",
         "--no-ext-diff",
         "--no-textconv",
     ];
@@ -331,9 +350,11 @@ pub(super) fn pc_git_diff(args: &Value, config: &Config) -> Result<String, Strin
         ));
     }
 
-    let mut out = format!("=== stat ===\n{}", stat.stdout);
+    let sanitized_stat = sanitize_git_stat(&repo, &stat.stdout);
+    let sanitized_diff = sanitize_git_diff(&repo, &diff.stdout);
+    let mut out = format!("=== stat ===\n{}", redact_secrets(&sanitized_stat, config));
     out.push_str("\n=== diff ===\n");
-    out.push_str(&diff.stdout);
+    out.push_str(&redact_secrets(&sanitized_diff, config));
     if diff.stdout_truncated {
         out.push_str("\n...(diff truncated at 64KB)");
     }
@@ -447,20 +468,12 @@ pub(super) fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String
             return Err(err);
         }
     };
-    let safe_combined_out = if out.status_code == 0 {
+    // Only provider/DSH stderr is trusted for failure classification; stdout
+    // may contain arbitrary code/test output that merely mentions status text.
+    let safe_stderr = if out.status_code == 0 {
         String::new()
     } else {
-        let mut combined = String::new();
-        if !out.stderr.is_empty() {
-            combined.push_str(&out.stderr);
-        }
-        if !out.stdout.is_empty() {
-            if !combined.is_empty() {
-                combined.push('\n');
-            }
-            combined.push_str(&out.stdout);
-        }
-        redact_secrets(&combined, config)
+        redact_secrets(&out.stderr, config)
     };
     let was_probe = probe_guard.is_some();
     if let Some(ref mut g) = probe_guard {
@@ -470,7 +483,7 @@ pub(super) fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String
         &config.dsh_model_health_file,
         &resolved_model.id,
         out.status_code == 0,
-        &safe_combined_out,
+        &safe_stderr,
         was_probe,
         crate::dsh_models::current_unix_secs(),
     );
@@ -522,4 +535,526 @@ pub(super) fn pc_notify(args: &Value) -> Result<String, String> {
         ));
     }
     Ok("desktop notification sent".to_string())
+}
+
+const MAX_READONLY_ARGS: usize = 16;
+const READONLY_FIXED_PATH: &str = "/usr/bin:/bin";
+const CURL_PROXY_REMOVE_ENVS: &[&str] = &[
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "CURL_HOME",
+];
+
+fn resolve_system_binary(program: &str) -> Result<String, String> {
+    for dir in ["/usr/bin", "/bin"] {
+        let candidate = std::path::Path::new(dir).join(program);
+        if candidate.is_file() {
+            return Ok(candidate.display().to_string());
+        }
+    }
+    Err(format!(
+        "system binary '{program}' not found in /usr/bin or /bin"
+    ))
+}
+
+fn validate_loopback_http_url(url: &str) -> Result<(), String> {
+    if url.contains('@')
+        || url.contains('\\')
+        || url.contains('#')
+        || url.chars().any(char::is_whitespace)
+        || url.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(
+            "curl URL must not contain userinfo, backslash, fragment, control chars, or whitespace"
+                .to_string(),
+        );
+    }
+    let Some(rest) = url.strip_prefix("http://127.0.0.1") else {
+        return Err("curl only allows exact http://127.0.0.1 loopback URLs".to_string());
+    };
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') {
+        return Ok(());
+    }
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        let port_str = after_colon.split(['/', '?']).next().unwrap_or("");
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid loopback port in curl URL: '{port_str}'"));
+        }
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| format!("invalid loopback port in curl URL: '{port_str}'"))?;
+        if port == 0 {
+            return Err("loopback port must be 1..=65535".to_string());
+        }
+        return Ok(());
+    }
+    Err("curl only allows exact http://127.0.0.1 loopback URLs".to_string())
+}
+
+fn is_safe_unit_or_value(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | ':' | '+' | ',')
+        })
+}
+
+fn is_safe_journal_time_value(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | ':' | '.' | '+' | '_' | '/')
+        })
+}
+
+fn validate_journalctl_option_value(flag: &str, val: &str) -> Result<(), String> {
+    match flag {
+        "-n" | "--lines" => {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("journalctl {flag} must be a positive integer"));
+            }
+            let n: u32 = val
+                .parse()
+                .map_err(|_| format!("journalctl {flag} out of range"))?;
+            if n == 0 || n > 1000 {
+                return Err(format!("journalctl {flag} must be between 1 and 1000"));
+            }
+            Ok(())
+        }
+        "--since" | "--until" => {
+            if !is_safe_journal_time_value(val) {
+                return Err(format!("invalid journalctl {flag} value: '{val}'"));
+            }
+            Ok(())
+        }
+        _ => {
+            if !is_safe_unit_or_value(val) {
+                return Err(format!("invalid journalctl {flag} value: '{val}'"));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn require_explicit_path_arg(raw: &str, program: &str) -> Result<(), String> {
+    if raw.starts_with('/') || raw == "~" || raw.starts_with("~/") {
+        Ok(())
+    } else {
+        Err(format!(
+            "{program} requires absolute or '~/' path arguments (relative path rejected: '{raw}')"
+        ))
+    }
+}
+
+pub(super) fn validate_readonly_cmd(
+    program: &str,
+    args: &[String],
+    config: &Config,
+) -> Result<Vec<String>, String> {
+    if program.trim().is_empty() || program.contains('/') || program.contains('\0') {
+        return Err("program must be a bare allowlisted command name".to_string());
+    }
+    if args.len() > MAX_READONLY_ARGS {
+        return Err(format!(
+            "args must contain at most {MAX_READONLY_ARGS} items"
+        ));
+    }
+    for a in args {
+        if a.contains('\0') || a.contains('\n') || a.contains('\r') || a.len() > 512 {
+            return Err("invalid argument (control char or exceeds 512 bytes)".to_string());
+        }
+    }
+
+    match program {
+        "systemctl" => {
+            if args.first().map(String::as_str) != Some("--user") {
+                return Err("systemctl requires exact '--user' as first argument".to_string());
+            }
+            let Some(sub) = args.get(1).map(String::as_str) else {
+                return Err("systemctl --user requires a read-only subcommand".to_string());
+            };
+            if !matches!(
+                sub,
+                "status" | "show" | "is-active" | "is-enabled" | "list-units" | "list-timers"
+            ) {
+                return Err(
+                    "systemctl --user only permits: status, show, is-active, is-enabled, list-units, list-timers"
+                        .to_string(),
+                );
+            }
+            let mut expect_value = false;
+            for a in &args[2..] {
+                if expect_value {
+                    if !is_safe_unit_or_value(a) {
+                        return Err(format!("invalid systemctl option value: '{a}'"));
+                    }
+                    expect_value = false;
+                    continue;
+                }
+                match a.as_str() {
+                    "--no-pager" | "--plain" | "--full" | "--all" | "-a" | "--no-legend"
+                    | "--value" => {}
+                    "-p" => expect_value = true,
+                    s if s.starts_with("--property=") => {
+                        let v = &s["--property=".len()..];
+                        if !is_safe_unit_or_value(v) {
+                            return Err(format!("invalid systemctl --property value: '{v}'"));
+                        }
+                    }
+                    s if s.starts_with('-') => {
+                        return Err(format!("systemctl flag '{s}' is not allowlisted"));
+                    }
+                    s if is_safe_unit_or_value(s) => {}
+                    s => return Err(format!("invalid systemctl argument: '{s}'")),
+                }
+            }
+            if expect_value {
+                return Err("systemctl -p requires a value".to_string());
+            }
+            Ok(args.to_vec())
+        }
+        "journalctl" => {
+            if args.first().map(String::as_str) != Some("--user") {
+                return Err("journalctl requires exact '--user' as first argument".to_string());
+            }
+            let mut expect_val: Option<&str> = None;
+            for a in &args[1..] {
+                if let Some(flag) = expect_val {
+                    validate_journalctl_option_value(flag, a)?;
+                    expect_val = None;
+                    continue;
+                }
+                match a.as_str() {
+                    "--no-pager" | "--show-cursor" | "--utc" | "--reverse" | "-r" | "--boot"
+                    | "-b" => {}
+                    "-u" | "-n" | "-o" | "-p" => expect_val = Some(a.as_str()),
+                    s => {
+                        let matched = [
+                            "--unit=",
+                            "--lines=",
+                            "--output=",
+                            "--priority=",
+                            "--since=",
+                            "--until=",
+                        ]
+                        .into_iter()
+                        .find_map(|prefix| {
+                            s.strip_prefix(prefix)
+                                .map(|val| (prefix.trim_end_matches('='), val))
+                        });
+                        if let Some((flag, val)) = matched {
+                            validate_journalctl_option_value(flag, val)?;
+                        } else {
+                            return Err(format!("journalctl argument '{s}' is not allowlisted"));
+                        }
+                    }
+                }
+            }
+            if let Some(flag) = expect_val {
+                return Err(format!("journalctl {flag} requires a value"));
+            }
+            Ok(args.to_vec())
+        }
+        "readlink" | "ls" | "stat" | "sha256sum" => {
+            let mut normalized = Vec::with_capacity(args.len());
+            let mut after_dd = false;
+            let mut expect_stat_fmt = false;
+            let mut path_count = 0usize;
+            for a in args {
+                if expect_stat_fmt {
+                    normalized.push(a.clone());
+                    expect_stat_fmt = false;
+                    continue;
+                }
+                if !after_dd && a == "--" {
+                    after_dd = true;
+                    normalized.push(a.clone());
+                    continue;
+                }
+                if !after_dd && a.starts_with('-') {
+                    let allowed = match program {
+                        "ls" => matches!(
+                            a.as_str(),
+                            "-l" | "-a"
+                                | "-A"
+                                | "-h"
+                                | "-d"
+                                | "-1"
+                                | "-t"
+                                | "-r"
+                                | "-S"
+                                | "-la"
+                                | "-al"
+                                | "-lh"
+                                | "-lha"
+                                | "-lah"
+                                | "-ld"
+                                | "--color=never"
+                        ),
+                        "readlink" => {
+                            matches!(
+                                a.as_str(),
+                                "-f" | "-e" | "-m" | "-n" | "--canonicalize" | "--no-newline"
+                            )
+                        }
+                        "stat" => {
+                            if a == "-c" {
+                                expect_stat_fmt = true;
+                                true
+                            } else {
+                                matches!(a.as_str(), "-L" | "--dereference" | "-t" | "--terse")
+                                    || a.starts_with("--format=")
+                            }
+                        }
+                        "sha256sum" => matches!(a.as_str(), "-b" | "--binary" | "-t" | "--text"),
+                        _ => false,
+                    };
+                    if !allowed {
+                        return Err(format!("{program} flag '{a}' is not allowlisted"));
+                    }
+                    normalized.push(a.clone());
+                    continue;
+                }
+                require_explicit_path_arg(a, program)?;
+                let resolved =
+                    resolve_readable_path(a, &config.allowed_roots, config.allow_wide_read)?;
+                normalized.push(resolved.display().to_string());
+                path_count += 1;
+            }
+            if expect_stat_fmt {
+                return Err("stat -c requires a format value".to_string());
+            }
+            if path_count == 0 {
+                return Err(format!(
+                    "{program} requires at least one explicit path argument"
+                ));
+            }
+            Ok(normalized)
+        }
+        "ss" => {
+            for a in args {
+                let ok = matches!(
+                    a.as_str(),
+                    "-t" | "-u"
+                        | "-l"
+                        | "-n"
+                        | "-p"
+                        | "-a"
+                        | "-4"
+                        | "-6"
+                        | "-H"
+                        | "--tcp"
+                        | "--udp"
+                        | "--listening"
+                        | "--numeric"
+                        | "--processes"
+                        | "--all"
+                        | "--no-header"
+                ) || (a.starts_with('-')
+                    && a.len() >= 2
+                    && !a.starts_with("--")
+                    && a[1..]
+                        .chars()
+                        .all(|c| matches!(c, 't' | 'u' | 'l' | 'n' | 'p' | 'a' | '4' | '6' | 'H')));
+                if !ok {
+                    return Err(format!("ss argument '{a}' is not allowlisted"));
+                }
+            }
+            Ok(args.to_vec())
+        }
+        "ps" => {
+            let mut expect_val = false;
+            for a in args {
+                if expect_val {
+                    if !is_safe_unit_or_value(a) {
+                        return Err(format!("invalid ps option value: '{a}'"));
+                    }
+                    expect_val = false;
+                    continue;
+                }
+                match a.as_str() {
+                    "-e" | "-f" | "-A" | "-ef" | "--no-headers" => {}
+                    "-u" | "-p" | "-o" => expect_val = true,
+                    s if s.starts_with("--sort=") => {
+                        let v = &s["--sort=".len()..];
+                        let stripped = v.strip_prefix(['+', '-']).unwrap_or(v);
+                        if !is_safe_unit_or_value(stripped) {
+                            return Err(format!("invalid ps --sort value: '{v}'"));
+                        }
+                    }
+                    s => return Err(format!("ps argument '{s}' is not allowlisted")),
+                }
+            }
+            if expect_val {
+                return Err("ps option requires a value".to_string());
+            }
+            Ok(args.to_vec())
+        }
+        "df" => {
+            let mut normalized = Vec::with_capacity(args.len());
+            for a in args {
+                if a.starts_with('-') {
+                    if !matches!(
+                        a.as_str(),
+                        "-h" | "-H"
+                            | "-T"
+                            | "-k"
+                            | "-P"
+                            | "--human-readable"
+                            | "--print-type"
+                            | "--portability"
+                    ) {
+                        return Err(format!("df flag '{a}' is not allowlisted"));
+                    }
+                    normalized.push(a.clone());
+                } else {
+                    require_explicit_path_arg(a, program)?;
+                    let resolved =
+                        resolve_readable_path(a, &config.allowed_roots, config.allow_wide_read)?;
+                    normalized.push(resolved.display().to_string());
+                }
+            }
+            Ok(normalized)
+        }
+        "free" => {
+            for a in args {
+                if !matches!(
+                    a.as_str(),
+                    "-h" | "-b"
+                        | "-k"
+                        | "-m"
+                        | "-g"
+                        | "--human"
+                        | "--bytes"
+                        | "--kilo"
+                        | "--mega"
+                        | "--giga"
+                        | "-t"
+                        | "--total"
+                        | "-w"
+                        | "--wide"
+                ) {
+                    return Err(format!("free argument '{a}' is not allowlisted"));
+                }
+            }
+            Ok(args.to_vec())
+        }
+        "curl" => {
+            let mut url_count = 0usize;
+            let mut expect_max_time = false;
+            // `--disable` must be the very first argument so curl skips ~/.curlrc.
+            let mut normalized = vec![
+                "--disable".to_string(),
+                "--noproxy".to_string(),
+                "*".to_string(),
+            ];
+            for a in args {
+                if expect_max_time {
+                    let parsed = a
+                        .parse::<f64>()
+                        .map_err(|_| "curl --max-time value must be numeric".to_string())?;
+                    if !parsed.is_finite() || parsed <= 0.0 || parsed > 15.0 {
+                        return Err(
+                            "curl --max-time value must be finite and within (0, 15]".to_string()
+                        );
+                    }
+                    normalized.push(a.clone());
+                    expect_max_time = false;
+                    continue;
+                }
+                if matches!(a.as_str(), "-m" | "--max-time") {
+                    expect_max_time = true;
+                    normalized.push(a.clone());
+                    continue;
+                }
+                if matches!(
+                    a.as_str(),
+                    "-s" | "-S" | "-sS" | "-i" | "--silent" | "--show-error" | "--include"
+                ) {
+                    normalized.push(a.clone());
+                    continue;
+                }
+                if a.starts_with("http://") {
+                    validate_loopback_http_url(a)?;
+                    url_count += 1;
+                    normalized.push(a.clone());
+                    continue;
+                }
+                return Err(format!(
+                    "curl only allows loopback GET (http://127.0.0.1) with read-only flags; rejected '{a}'"
+                ));
+            }
+            if expect_max_time {
+                return Err("curl --max-time requires a value".to_string());
+            }
+            if url_count != 1 {
+                return Err("curl requires exactly one http://127.0.0.1 URL".to_string());
+            }
+            Ok(normalized)
+        }
+        _ => Err(format!(
+            "command '{program}' is not in readonly allowlist (allowed: systemctl, journalctl, readlink, ls, stat, sha256sum, ss, ps, df, free, curl)"
+        )),
+    }
+}
+
+pub(super) fn pc_run_readonly_cmd(args: &Value, config: &Config) -> Result<String, String> {
+    let program = req_str(args, "program")?.trim();
+    let cmd_args: Vec<String> = match args.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| "parameter 'args' must be an array of strings".to_string())?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(
+                    item.as_str()
+                        .ok_or_else(|| "parameter 'args' entries must be strings".to_string())?
+                        .to_string(),
+                );
+            }
+            out
+        }
+    };
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10)
+        .clamp(1, 15);
+
+    let normalized_args = validate_readonly_cmd(program, &cmd_args, config)?;
+    let bin_path = resolve_system_binary(program)?;
+    let arg_refs: Vec<&str> = normalized_args.iter().map(String::as_str).collect();
+    let remove_envs: &[&str] = if program == "curl" {
+        CURL_PROXY_REMOVE_ENVS
+    } else {
+        &[]
+    };
+    let out = run_command_with_timeout_env_policy(
+        &bin_path,
+        &arg_refs,
+        Some(std::path::Path::new("/")),
+        None,
+        Duration::from_secs(timeout_secs),
+        MAX_OUTPUT_BYTES / 2,
+        &[("PATH", READONLY_FIXED_PATH)],
+        remove_envs,
+    )?;
+
+    serde_json::to_string_pretty(&json!({
+        "program": program,
+        "exit_code": out.status_code,
+        "stdout": redact_secrets(&out.stdout, config),
+        "stderr": redact_secrets(&out.stderr, config),
+        "stdout_truncated": out.stdout_truncated,
+        "stderr_truncated": out.stderr_truncated,
+    }))
+    .map_err(|e| e.to_string())
 }

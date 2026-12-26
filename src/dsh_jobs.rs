@@ -1,5 +1,9 @@
+mod agy_consult;
+mod email_notify;
 mod registry;
+mod scope;
 mod spawn;
+pub(crate) use agy_consult::agy_consult_sync;
 pub(crate) use spawn::{AGY_ALLOWED_MODELS_SUMMARY, resolve_agy_program};
 
 pub use registry::{AGY_AUTO_DISABLED_ERROR, DEFAULT_AGY_MODEL, JobStatus};
@@ -9,18 +13,30 @@ pub(crate) use registry::{
     SHUTDOWN_GRACE, is_shutting_down, running_all_jobs_count, running_jobs_count,
     shutdown_all_running_jobs,
 };
-pub(crate) use spawn::resolve_dsh_cwd;
 #[cfg(test)]
 pub use spawn::{DANGER_FULL_ACCESS_DISABLED_ERROR, validate_dsh_model};
 pub use spawn::{PermissionMode, validate_agy_model, write_dsh_model_patch};
+pub(crate) use spawn::{resolve_dsh_cwd, resolve_dsh_cwd_for_mode};
 
 use registry::*;
 use spawn::*;
 
-use crate::security::{Config, redact_known_secrets, redact_secrets, resolve_allowed_path};
+use crate::security::{Config, redact_known_secrets, redact_secrets, resolve_readable_path};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+
+fn parse_notify_route(args: &Value) -> Result<Option<String>, String> {
+    match args.get("notify_route") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "parameter 'notify_route' must be a string".to_string())?;
+            email_notify::validate_notify_route(raw).map(Some)
+        }
+    }
+}
 
 pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
     require_actions_enabled(config)?;
@@ -34,14 +50,15 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         return Err(format!("prompt must be 1..={MAX_PROMPT_CHARS} characters"));
     }
 
-    let cwd = resolve_dsh_cwd(args, &config.allowed_roots)?;
-
     let mode_raw = args
         .get("permission_mode")
         .and_then(|v| v.as_str())
         .unwrap_or(PermissionMode::DEFAULT.as_str());
     let permission_mode = validate_permission_mode(mode_raw, config.danger_full_access_policy())?;
-    let timeout_secs = parse_timeout_secs(args)?;
+    let wide_read = false;
+    let cwd = resolve_dsh_cwd_for_mode(args, &config.allowed_roots, wide_read)?;
+    let timeout_secs = parse_dsh_timeout_secs(args, config.max_dsh_timeout_secs)?;
+    let notify_route = parse_notify_route(args)?;
 
     let mut add_dirs = Vec::new();
     if let Some(raw_dirs) = args.get("add_dirs")
@@ -59,7 +76,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
             let raw = item
                 .as_str()
                 .ok_or_else(|| "add_dirs entries must be strings".to_string())?;
-            let resolved = resolve_allowed_path(raw, &config.allowed_roots)?;
+            let resolved = resolve_readable_path(raw, &config.allowed_roots, wide_read)?;
             if !resolved.is_dir() {
                 return Err("add_dirs entries must be directories".to_string());
             }
@@ -119,7 +136,15 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         cmd_args.push(dir.display().to_string());
     }
     cmd_args.push("-".to_string());
+    let done_email =
+        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone());
 
+    let agy_consult = if config.allow_agy_auto && is_write_permission_mode(permission_mode) {
+        agy_consult::generate_consult_token()
+            .map(|token| (agy_consult::loopback_consult_url(&config.bind), token))
+    } else {
+        None
+    };
     let record = spawn_job_in_registry_full(
         global_registry(),
         SpawnSpec {
@@ -132,6 +157,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
             set_node_options: true,
             notify_config: config.notify_on_job_finish.then(|| config.clone()),
             lease_config: is_write_permission_mode(permission_mode).then(|| config.clone()),
+            email_notify: done_email.is_active().then_some(done_email),
         },
         config.max_concurrent_dsh_jobs,
         "dsh",
@@ -139,9 +165,11 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         None,
         temp_patch,
         model_health_hook,
+        agy_consult,
+        None,
     )?;
 
-    Ok(json!({
+    let mut resp = json!({
         "job_id": record.id,
         "status": JobStatus::Running.as_str(),
         "cwd": cwd.display().to_string(),
@@ -149,8 +177,11 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         "permission_mode": permission_mode,
         "timeout_secs": timeout_secs,
         "lease_resource_key": record.lease_resource_key,
-    })
-    .to_string())
+    });
+    if let Some(route) = notify_route {
+        resp["notify_route"] = json!(route);
+    }
+    Ok(resp.to_string())
 }
 
 fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Result<Value, String> {
@@ -181,6 +212,7 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Res
 
     Ok(json!({
         "job_id": job.id,
+        "harness": job.harness,
         "status": st.status.as_str(),
         "cwd": job.cwd.display().to_string(),
         "permission_mode": job.permission_mode,
@@ -190,6 +222,8 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Res
         "cancel_requested": job.cancel_requested.load(Ordering::Relaxed),
         "exit_code": st.exit_code,
         "error": redacted_error,
+        "failure_category": st.failure_category,
+        "failure_detail": st.failure_detail,
         "stdout": redacted_stdout,
         "stderr": redacted_stderr,
         "stdout_bytes": stdout_bytes,
@@ -258,6 +292,7 @@ fn dsh_run_status_in_registry(
             let redacted_error = st.error.as_deref().map(|e| redact_secrets(e, config));
             items.push(json!({
                 "job_id": job.id,
+                "harness": job.harness,
                 "status": st.status.as_str(),
                 "cwd": job.cwd.display().to_string(),
                 "permission_mode": job.permission_mode,
@@ -267,6 +302,8 @@ fn dsh_run_status_in_registry(
                 "cancel_requested": job.cancel_requested.load(Ordering::Relaxed),
                 "exit_code": st.exit_code,
                 "error": redacted_error,
+                "failure_category": st.failure_category,
+                "failure_detail": st.failure_detail,
                 "stdout_bytes": stdout_bytes,
                 "stderr_bytes": stderr_bytes,
                 "stdout_total_bytes": stdout_total,
@@ -296,32 +333,84 @@ fn dsh_run_status_in_registry(
     .to_string())
 }
 
-pub(crate) fn jobs_snapshot_json(config: &Config, tail_bytes: usize) -> String {
-    let (running_count, reserved_slots, occupied_slots, shutting_down, job_refs) = {
-        let Ok(reg) = global_registry().lock() else {
-            return json!({ "jobs": [], "running_count": 0, "reserved_slots": 0 }).to_string();
+struct RegistrySnapshot {
+    running_count: usize,
+    reserved_slots: usize,
+    occupied_slots: usize,
+    shutting_down: bool,
+    jobs: Vec<(u64, String, Value)>,
+}
+
+fn snapshot_registry(
+    registry: &Mutex<JobRegistry>,
+    config: &Config,
+    tail_bytes: usize,
+) -> RegistrySnapshot {
+    let Ok(reg) = registry.lock() else {
+        return RegistrySnapshot {
+            running_count: 0,
+            reserved_slots: 0,
+            occupied_slots: 0,
+            shutting_down: false,
+            jobs: Vec::new(),
         };
-        (
-            reg.running_count(),
-            reg.reserved_slots,
-            reg.occupied_slots(),
-            reg.shutting_down,
-            reg.jobs.iter().rev().cloned().collect::<Vec<_>>(),
-        )
     };
-    let jobs: Vec<Value> = job_refs
+    let running_count = reg.running_count();
+    let reserved_slots = reg.reserved_slots;
+    let occupied_slots = reg.occupied_slots();
+    let shutting_down = reg.shutting_down;
+    let job_refs: Vec<Arc<JobRecord>> = reg.jobs.iter().cloned().collect();
+    drop(reg);
+    let jobs = job_refs
         .iter()
-        .filter_map(|job| format_job_status(job, tail_bytes, config).ok())
+        .filter_map(|job| {
+            format_job_status(job, tail_bytes, config)
+                .ok()
+                .map(|value| (job.started_at_unix_secs, job.id.clone(), value))
+        })
         .collect();
+    RegistrySnapshot {
+        running_count,
+        reserved_slots,
+        occupied_slots,
+        shutting_down,
+        jobs,
+    }
+}
+
+fn jobs_snapshot_json_from_registries(
+    dsh_registry: &Mutex<JobRegistry>,
+    agy_registry: &Mutex<JobRegistry>,
+    config: &Config,
+    tail_bytes: usize,
+) -> String {
+    let dsh = snapshot_registry(dsh_registry, config, tail_bytes);
+    let agy = snapshot_registry(agy_registry, config, tail_bytes);
+    let dsh_running_count = dsh.running_count;
+    let agy_running_count = agy.running_count;
+    let dsh_retained_count = dsh.jobs.len();
+    let agy_retained_count = agy.jobs.len();
+    let mut all_jobs = dsh.jobs;
+    all_jobs.extend(agy.jobs);
+    all_jobs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let jobs: Vec<Value> = all_jobs.into_iter().map(|(_, _, value)| value).collect();
     json!({
-        "running_count": running_count,
-        "reserved_slots": reserved_slots,
-        "occupied_slots": occupied_slots,
+        "running_count": dsh_running_count + agy_running_count,
+        "reserved_slots": dsh.reserved_slots + agy.reserved_slots,
+        "occupied_slots": dsh.occupied_slots + agy.occupied_slots,
         "retained_count": jobs.len(),
-        "shutting_down": shutting_down,
+        "dsh_running_count": dsh_running_count,
+        "agy_running_count": agy_running_count,
+        "dsh_retained_count": dsh_retained_count,
+        "agy_retained_count": agy_retained_count,
+        "shutting_down": dsh.shutting_down || agy.shutting_down,
         "jobs": jobs,
     })
     .to_string()
+}
+
+pub(crate) fn jobs_snapshot_json(config: &Config, tail_bytes: usize) -> String {
+    jobs_snapshot_json_from_registries(global_registry(), agy_registry(), config, tail_bytes)
 }
 
 pub fn dsh_run_status(args: &Value, config: &Config) -> Result<String, String> {
@@ -366,6 +455,7 @@ fn dsh_run_cancel_in_registry(
     }
 
     job.cancel_requested.store(true, Ordering::Relaxed);
+    job.stop_scope_best_effort();
     Ok(json!({
         "job_id": job.id,
         "cancel_requested": true,
@@ -387,6 +477,15 @@ fn require_agy_auto_enabled(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn agy_args_and_stdin(prompt: &str, model: &str) -> (Vec<String>, Vec<u8>) {
+    // INVARIANT: agy reads the prompt from stdin in print mode when no prompt
+    // flag is present; prompt text must never be placed in argv.
+    (
+        vec!["--model".to_string(), model.to_string()],
+        prompt.as_bytes().to_vec(),
+    )
+}
+
 pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
     require_agy_auto_enabled(config)?;
 
@@ -405,15 +504,13 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .unwrap_or(DEFAULT_AGY_MODEL);
     let model = validate_agy_model(model_raw)?;
-    let timeout_secs = parse_timeout_secs(args)?;
+    let timeout_secs = parse_dsh_timeout_secs(args, config.max_dsh_timeout_secs)?;
+    let notify_route = parse_notify_route(args)?;
 
     let summary = prompt_summary_from_stdin(prompt.as_bytes());
-    let cmd_args = vec![
-        "-p".to_string(),
-        prompt.to_string(),
-        "--model".to_string(),
-        model.clone(),
-    ];
+    let done_email =
+        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone());
+    let (cmd_args, stdin_data) = agy_args_and_stdin(prompt, &model);
 
     let record = spawn_job_in_registry_with_meta(
         agy_registry(),
@@ -421,12 +518,13 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
             program: resolve_agy_program(),
             args: cmd_args,
             cwd: cwd.clone(),
-            stdin_data: Vec::new(),
+            stdin_data,
             permission_mode: PermissionMode::DEFAULT.as_str().to_string(),
             timeout_secs,
             set_node_options: false,
             notify_config: config.notify_on_job_finish.then(|| config.clone()),
             lease_config: Some(config.clone()),
+            email_notify: done_email.is_active().then_some(done_email),
         },
         config.max_concurrent_agy_jobs,
         "agy",
@@ -434,15 +532,18 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
         Some(format!("agy_run_start ({model})")),
     )?;
 
-    Ok(json!({
+    let mut resp = json!({
         "job_id": record.id,
         "status": JobStatus::Running.as_str(),
         "cwd": cwd.display().to_string(),
         "model": model,
         "timeout_secs": timeout_secs,
         "lease_resource_key": record.lease_resource_key,
-    })
-    .to_string())
+    });
+    if let Some(route) = notify_route {
+        resp["notify_route"] = json!(route);
+    }
+    Ok(resp.to_string())
 }
 
 pub fn agy_run_status(args: &Value, config: &Config) -> Result<String, String> {
@@ -457,5 +558,7 @@ pub fn agy_run_cancel(args: &Value, config: &Config) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_jobs_ui;
 #[cfg(test)]
 mod tests_leases;

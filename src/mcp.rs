@@ -181,12 +181,19 @@ fn handle_single(msg: Value, config: &Config) -> Option<Value> {
                         name,
                         "pc.agy_run_start" | "pc.agy_run_status" | "pc.agy_run_cancel"
                     );
+                let is_dsbot_tool = !policy.allow_dsbot_auto
+                    && matches!(
+                        name,
+                        "pc.dsbot_run_start" | "pc.dsbot_run_status" | "pc.dsbot_run_cancel"
+                    );
                 let err_msg = if let Some(msg) = removed_tool_migration_message(name) {
                     format!("{name}: {msg}")
                 } else if is_action_tool {
                     "action disabled (Phase 1)".to_string()
                 } else if is_agy_tool {
                     crate::dsh_jobs::AGY_AUTO_DISABLED_ERROR.to_string()
+                } else if is_dsbot_tool {
+                    crate::tools::dsbot::DSBOT_AUTO_DISABLED_ERROR.to_string()
                 } else {
                     format!("tool not allowed: {name}")
                 };
@@ -297,7 +304,7 @@ mod tests {
         match handle_payload(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, &cfg) {
             McpOutcome::Json(v) => {
                 let tools = v["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 15);
+                assert_eq!(tools.len(), 16);
             }
             McpOutcome::AcceptedEmpty => panic!("expected json"),
         }
@@ -323,6 +330,7 @@ mod tests {
             "pc.dsh_run_start",
             "pc.dsh_run_status",
             "pc.dsh_run_cancel",
+            "pc.trigger_sync_unit",
             "hub.log_event",
         ] {
             let payload = json!({
@@ -416,7 +424,8 @@ mod tests {
         ) {
             McpOutcome::Json(v) => {
                 let tools = v["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 24);
+                assert_eq!(tools.len(), 27);
+                assert!(tools.iter().any(|t| t["name"] == "pc.trigger_sync_unit"));
                 let start_tool = tools
                     .iter()
                     .find(|t| t["name"] == "pc.dsh_run_start")
@@ -660,7 +669,7 @@ mod tests {
         ) {
             McpOutcome::Json(v) => {
                 let tools = v["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 27);
+                assert_eq!(tools.len(), 30);
                 assert!(tools.iter().any(|t| t["name"] == "pc.agy_run_start"));
                 assert!(tools.iter().any(|t| t["name"] == "pc.agy_run_status"));
                 assert!(tools.iter().any(|t| t["name"] == "pc.agy_run_cancel"));

@@ -1,4 +1,4 @@
-use super::tests::{dummy_dsh_config, wait_until_terminal};
+use super::tests::{dummy_dsh_config, wait_pid_dead, wait_until_terminal};
 use super::*;
 use crate::security::DangerFullAccessPolicy;
 use std::env;
@@ -26,6 +26,10 @@ fn test_resolve_dsh_cwd_contract() {
 
     let err = resolve_dsh_cwd(&json!({}), &allowed_no_tmp).unwrap_err();
     assert!(err.contains("default cwd '/tmp' is outside allowed roots"));
+    assert!(err.contains(&isolated_canon.display().to_string()));
+    let explicit_err = resolve_dsh_cwd(&json!({ "cwd": "/tmp" }), &allowed_no_tmp).unwrap_err();
+    assert!(explicit_err.contains("access denied: path outside allowed roots"));
+    assert!(explicit_err.contains(&isolated_canon.display().to_string()));
     assert_eq!(
         resolve_dsh_cwd(
             &json!({ "cwd": isolated_canon.display().to_string() }),
@@ -46,7 +50,16 @@ fn test_allow_actions_false_blocks_all_dsh_run_tools() {
         allow_actions: false,
         allow_danger_full_access: false,
         allow_agy_auto: false,
+        allow_dsbot_auto: false,
+        dsbot_api_port: crate::tools::dsbot::DEFAULT_DSBOT_API_PORT,
+        dsbot_api_token: None,
+        dsbot_bot_allowlist: crate::tools::dsbot::default_dsbot_bot_allowlist(),
+        dsbot_group_allowlist: crate::tools::dsbot::default_dsbot_group_allowlist(),
+        allow_wide_read: false,
+        atomic_install_allowlist: crate::security::default_atomic_install_allowlist(),
+        sync_unit_allowlist: crate::security::default_sync_unit_allowlist(),
         max_concurrent_dsh_jobs: 4,
+        max_dsh_timeout_secs: 1800,
         max_concurrent_agy_jobs: 10,
         notify_on_job_finish: false,
         adb_model: "TEST".to_string(),
@@ -83,6 +96,7 @@ fn test_status_observability_fields() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         4,
     )
@@ -136,6 +150,7 @@ fn test_format_job_status_redacts_known_secrets_without_corrupting_code_examples
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         4,
     )
@@ -180,6 +195,7 @@ fn test_workspace_write_conflict_blocks_overlapping_cwd_and_allows_distinct_work
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         4,
     )
@@ -197,6 +213,7 @@ fn test_workspace_write_conflict_blocks_overlapping_cwd_and_allows_distinct_work
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         4,
     )
@@ -217,6 +234,7 @@ fn test_workspace_write_conflict_blocks_overlapping_cwd_and_allows_distinct_work
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         4,
     )
@@ -236,6 +254,7 @@ fn test_workspace_write_conflict_blocks_overlapping_cwd_and_allows_distinct_work
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         4,
     )
@@ -253,6 +272,7 @@ fn test_workspace_write_conflict_blocks_overlapping_cwd_and_allows_distinct_work
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         4,
     )
@@ -275,6 +295,7 @@ fn test_workspace_write_conflict_blocks_overlapping_cwd_and_allows_distinct_work
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         4,
     )
@@ -326,6 +347,7 @@ fn write_job_auto_acquires_and_releases_workspace_lease() {
             set_node_options: false,
             notify_config: None,
             lease_config: Some(cfg.clone()),
+            email_notify: None,
         },
         2,
     )
@@ -384,6 +406,7 @@ fn write_job_rejects_when_another_harness_holds_workspace_lease() {
             set_node_options: false,
             notify_config: None,
             lease_config: Some(cfg.clone()),
+            email_notify: None,
         },
         2,
     )
@@ -411,6 +434,7 @@ fn write_job_rejects_when_another_harness_holds_workspace_lease() {
             set_node_options: false,
             notify_config: None,
             lease_config: Some(cfg.clone()),
+            email_notify: None,
         },
         2,
     )
@@ -438,6 +462,7 @@ fn spawn_failure_releases_auto_lease() {
             set_node_options: false,
             notify_config: None,
             lease_config: Some(cfg.clone()),
+            email_notify: None,
         },
         2,
     )
@@ -452,6 +477,142 @@ fn spawn_failure_releases_auto_lease() {
         "auto-lease must be released on spawn failure"
     );
 
+    let _ = std::fs::remove_dir_all(work.parent().unwrap());
+}
+
+fn wait_cleanup_done(record: &JobRecord) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !record.cleanup_done.load(Ordering::Acquire) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "job cleanup did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn agy_consult_borrows_parent_lease_and_respects_agy_registry_cap() {
+    let (cfg, work) = temp_hub_config();
+    let key = crate::claims::workspace_resource_key(&work);
+    let parent_holder = "dsh:parent-consult-test";
+    assert!(crate::claims::acquire_auto_lease(&cfg, &key, parent_holder, 300, "test").unwrap());
+    let agy_reg = Mutex::new(JobRegistry::new());
+    let make_spec = || SpawnSpec {
+        program: "/bin/sh".to_string(),
+        args: vec!["-c".to_string(), "exec sleep 10".to_string()],
+        cwd: work.clone(),
+        stdin_data: Vec::new(),
+        permission_mode: "workspace-write".to_string(),
+        timeout_secs: 30,
+        set_node_options: false,
+        notify_config: None,
+        lease_config: Some(cfg.clone()),
+        email_notify: None,
+    };
+
+    let err = spawn_agy_consult_job(
+        &agy_reg,
+        make_spec(),
+        1,
+        "dsh:missing-parent".to_string(),
+        "agy_consult (test)".to_string(),
+    )
+    .err()
+    .expect("missing parent lease must be rejected");
+    assert!(
+        err.contains("parent workspace lease is no longer held"),
+        "unexpected error: {err}"
+    );
+
+    let rec = spawn_agy_consult_job(
+        &agy_reg,
+        make_spec(),
+        1,
+        parent_holder.to_string(),
+        "agy_consult (test)".to_string(),
+    )
+    .expect("consult with parent lease should spawn");
+    assert_eq!(rec.lease_resource_key.as_deref(), Some(key.as_str()));
+
+    let cap_err = spawn_agy_consult_job(
+        &agy_reg,
+        make_spec(),
+        1,
+        parent_holder.to_string(),
+        "agy_consult (test)".to_string(),
+    )
+    .err()
+    .expect("agy concurrency cap must include consults");
+    assert!(
+        cap_err.contains("too many concurrent"),
+        "unexpected error: {cap_err}"
+    );
+
+    let list: Value =
+        serde_json::from_str(&crate::claims::claim_list(&cfg, &json!({})).unwrap()).unwrap();
+    assert_eq!(list["active_count"], 1);
+    assert_eq!(list["active"][0]["holder"], parent_holder);
+
+    let _ = shutdown_jobs_in_registry(&agy_reg, Duration::from_secs(2));
+    wait_cleanup_done(&rec);
+    let list_after: Value =
+        serde_json::from_str(&crate::claims::claim_list(&cfg, &json!({})).unwrap()).unwrap();
+    assert_eq!(
+        list_after["active"][0]["holder"], parent_holder,
+        "consult must not release the borrowed parent lease"
+    );
+
+    crate::claims::release_auto_lease(&cfg, &key, parent_holder);
+    let _ = std::fs::remove_dir_all(work.parent().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agy_consult_job_reaps_process_group_on_normal_exit() {
+    let (cfg, work) = temp_hub_config();
+    let key = crate::claims::workspace_resource_key(&work);
+    let parent_holder = "dsh:parent-consult-reap";
+    assert!(crate::claims::acquire_auto_lease(&cfg, &key, parent_holder, 300, "test").unwrap());
+    let pidfile = work.join("consult-grandchild.pid");
+    let script = format!(
+        "trap '' TERM; sleep 30 & echo $! > {}; exit 0",
+        pidfile.display()
+    );
+    let agy_reg = Mutex::new(JobRegistry::new());
+    let rec = spawn_agy_consult_job(
+        &agy_reg,
+        SpawnSpec {
+            program: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            cwd: work.clone(),
+            stdin_data: Vec::new(),
+            permission_mode: "workspace-write".to_string(),
+            timeout_secs: 10,
+            set_node_options: false,
+            notify_config: None,
+            lease_config: Some(cfg.clone()),
+            email_notify: None,
+        },
+        2,
+        parent_holder.to_string(),
+        "agy_consult (test)".to_string(),
+    )
+    .expect("consult with parent lease should spawn");
+
+    wait_cleanup_done(&rec);
+    assert_eq!(rec.state.lock().unwrap().status, JobStatus::Completed);
+    let pid: u32 = std::fs::read_to_string(&pidfile)
+        .expect("grandchild pid file")
+        .trim()
+        .parse()
+        .expect("grandchild pid");
+    assert!(
+        wait_pid_dead(pid, Duration::from_secs(2)),
+        "consult grandchild {pid} survived normal leader exit"
+    );
+
+    crate::claims::release_auto_lease(&cfg, &key, parent_holder);
     let _ = std::fs::remove_dir_all(work.parent().unwrap());
 }
 
@@ -486,6 +647,7 @@ fn write_job_detects_conflict_and_acquires_lease_for_add_dirs() {
             set_node_options: false,
             notify_config: None,
             lease_config: Some(cfg.clone()),
+            email_notify: None,
         },
         3,
     )
@@ -517,6 +679,7 @@ fn write_job_detects_conflict_and_acquires_lease_for_add_dirs() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         3,
     )
@@ -543,6 +706,7 @@ fn write_job_detects_conflict_and_acquires_lease_for_add_dirs() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         3,
     )
@@ -610,6 +774,17 @@ fn test_validate_agy_model_allowlist() {
 }
 
 #[test]
+fn test_agy_args_keep_prompt_out_of_argv_and_feed_stdin() {
+    let prompt = "sensitive prompt with --add-dir token";
+    let (args, stdin) = agy_args_and_stdin(prompt, "gemini-4-neon-medium");
+
+    assert_eq!(args, vec!["--model", "gemini-4-neon-medium"]);
+    assert!(!args.iter().any(|arg| arg.contains(prompt)));
+    assert!(!args.iter().any(|arg| arg == "-p" || arg == "--print"));
+    assert_eq!(stdin, prompt.as_bytes());
+}
+
+#[test]
 fn test_agy_run_start_rejects_disabled_outside_cwd_and_bad_model() {
     let disabled_cfg = Config {
         allow_actions: true,
@@ -665,6 +840,7 @@ fn test_agy_registry_enforces_configurable_concurrency_cap() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         2,
         "agy",
@@ -686,6 +862,7 @@ fn test_agy_registry_enforces_configurable_concurrency_cap() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         2,
         "agy",
@@ -707,6 +884,7 @@ fn test_agy_registry_enforces_configurable_concurrency_cap() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         2,
         "agy",
@@ -748,6 +926,7 @@ fn test_agy_prompt_add_dir_token_is_not_parsed_as_add_dir() {
             set_node_options: false,
             notify_config: None,
             lease_config: None,
+            email_notify: None,
         },
         MAX_CONCURRENT_AGY_JOBS,
         "agy",

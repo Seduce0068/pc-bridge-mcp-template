@@ -24,7 +24,7 @@ use store::{
 
 const DEFAULT_TTL_SECS: u64 = 2700;
 const MIN_TTL_SECS: u64 = 60;
-const MAX_TTL_SECS: u64 = 14_400;
+pub(crate) const MAX_TTL_SECS: u64 = 14_400;
 const DEFAULT_LIST_LIMIT: u64 = 100;
 const MIN_LIST_LIMIT: u64 = 1;
 const MAX_LIST_LIMIT: u64 = 256;
@@ -562,6 +562,28 @@ pub(crate) fn acquire_auto_lease(
     Ok(true)
 }
 
+pub(crate) fn renew_auto_lease(
+    config: &Config,
+    resource_key: &str,
+    holder: &str,
+    ttl_secs: u64,
+) -> Result<bool, String> {
+    let path = claims_path(config)?;
+    let _guard = lock_store_exclusive(&path)?;
+    let mut store = load_store(&path)?;
+    let now = current_unix_secs();
+    store.purge_expired(now);
+    let ttl = ttl_secs.clamp(MIN_TTL_SECS, MAX_TTL_SECS);
+    if let Some(existing) = store.active.get_mut(resource_key)
+        && existing.holder == holder
+    {
+        existing.expires_at_unix_secs = now.saturating_add(ttl);
+        save_store(&path, &store)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(crate) fn release_auto_lease(config: &Config, resource_key: &str, holder: &str) {
     let Ok(path) = claims_path(config) else {
         return;
@@ -583,4 +605,21 @@ pub(crate) fn release_auto_lease(config: &Config, resource_key: &str, holder: &s
             );
         }
     }
+}
+
+pub(crate) fn auto_lease_held_by(
+    config: &Config,
+    resource_key: &str,
+    holder: &str,
+) -> Result<bool, String> {
+    let key = validate_resource_key(resource_key)?;
+    let holder = validate_holder(holder)?;
+    let path = claims_path(config)?;
+    let _guard = lock_store_exclusive(&path)?;
+    let mut store = load_store(&path)?;
+    store.purge_expired(current_unix_secs());
+    Ok(store
+        .active
+        .get(&key)
+        .is_some_and(|record| record.holder == holder))
 }

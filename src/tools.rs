@@ -1,5 +1,9 @@
+mod atomic_install;
+pub mod dsbot;
+mod git_sanitize;
 mod pc;
 mod phone;
+mod sync_unit;
 
 #[cfg(test)]
 mod tests;
@@ -31,11 +35,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.list_dir",
-            "description": "List entries in an allowed workspace directory (omits sensitive paths). Omit path to list allowed roots.",
+            "description": "List entries in a readable directory (inside PC_BRIDGE_ALLOWED_ROOTS, or any non-sensitive path when PC_BRIDGE_ALLOW_WIDE_READ=true; omits sensitive paths). Omit path to list allowed roots.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Directory path inside allowed roots (optional)" },
+                    "path": { "type": "string", "description": "Directory path (inside allowed roots, or any non-sensitive path when wide read is enabled; optional)" },
                     "max_entries": { "type": "integer", "minimum": 1, "maximum": 300, "default": 100 }
                 },
                 "additionalProperties": false
@@ -44,11 +48,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.read_file",
-            "description": "Read a UTF-8 text file slice (up to 64KB) inside allowed roots. Sensitive files and binaries are blocked.",
+            "description": "Read a UTF-8 text file slice (up to 64KB) inside PC_BRIDGE_ALLOWED_ROOTS (or any non-sensitive path when PC_BRIDGE_ALLOW_WIDE_READ=true). Sensitive files and binaries are blocked.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File path inside allowed roots" },
+                    "path": { "type": "string", "description": "File path (inside allowed roots, or any non-sensitive path when wide read is enabled)" },
                     "start_line": { "type": "integer", "minimum": 1, "default": 1 },
                     "end_line": { "type": "integer", "minimum": 1 }
                 },
@@ -59,11 +63,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.git_status",
-            "description": "Show git status --short --branch and last 5 commits for a repository inside allowed roots.",
+            "description": "Show git status --short --branch and last 5 commits for a repository inside PC_BRIDGE_ALLOWED_ROOTS (or any non-sensitive path when PC_BRIDGE_ALLOW_WIDE_READ=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "repo_path": { "type": "string", "description": "Git repository path inside allowed roots" }
+                    "repo_path": { "type": "string", "description": "Git repository path (inside allowed roots, or any non-sensitive path when wide read is enabled)" }
                 },
                 "required": ["repo_path"],
                 "additionalProperties": false
@@ -72,14 +76,36 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.git_diff",
-            "description": "Show git diff --stat and diff (capped at 64KB) for a repository inside allowed roots.",
+            "description": "Show git diff --stat and diff (capped at 64KB) for a repository inside PC_BRIDGE_ALLOWED_ROOTS (or any non-sensitive path when PC_BRIDGE_ALLOW_WIDE_READ=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "repo_path": { "type": "string", "description": "Git repository path inside allowed roots" },
+                    "repo_path": { "type": "string", "description": "Git repository path (inside allowed roots, or any non-sensitive path when wide read is enabled)" },
                     "staged": { "type": "boolean", "default": false }
                 },
                 "required": ["repo_path"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
+        }),
+        json!({
+            "name": "pc.run_readonly_cmd",
+            "description": "Run an allowlisted read-only diagnostic command without a shell (systemctl --user, journalctl --user, readlink, ls, stat, sha256sum, ss, ps, df, free, curl http://127.0.0.1).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "program": {
+                        "type": "string",
+                        "enum": ["systemctl", "journalctl", "readlink", "ls", "stat", "sha256sum", "ss", "ps", "df", "free", "curl"]
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 16
+                    },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 15, "default": 10 }
+                },
+                "required": ["program"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
@@ -347,12 +373,18 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                         "enum": permission_mode_enum(policy.danger_full_access),
                         "default": PermissionMode::DEFAULT.as_str()
                     },
-                    "timeout_secs": { "type": "integer", "minimum": 30, "maximum": 1800, "default": 600 },
+                    "timeout_secs": { "type": "integer", "minimum": 0, "default": 0, "description": "Timeout in seconds (0 = unlimited; when omitted, defaults to PC_BRIDGE_MAX_DSH_TIMEOUT_SECS if positive or 0/unlimited otherwise; positive values 1..29 clamp to 30 and are capped by PC_BRIDGE_MAX_DSH_TIMEOUT_SECS when positive)" },
                     "add_dirs": {
                         "type": "array",
                         "items": { "type": "string" },
                         "maxItems": 4,
                         "description": "Optional extra writable directories inside allowed roots (--add-dir)"
+                    },
+                    "notify_route": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 24,
+                        "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing"
                     }
                 },
                 "required": ["prompt"],
@@ -372,6 +404,39 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
+        }));
+        tools.push(json!({
+            "name": "pc.atomic_install_binary",
+            "description": "Atomically back up and replace an allowlisted binary in ~/.local/bin/<name> from a regular file inside PC_BRIDGE_ALLOWED_ROOTS (gated by PC_BRIDGE_ALLOW_ACTIONS, O_NOFOLLOW, optional sha256 check).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "src": { "type": "string", "description": "Source regular file inside PC_BRIDGE_ALLOWED_ROOTS" },
+                    "name": { "type": "string", "description": "Allowlisted destination binary name under ~/.local/bin/" },
+                    "expected_sha256": { "type": "string", "description": "Optional expected 64-char hex SHA-256 digest" }
+                },
+                "required": ["src", "name"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+        }));
+        tools.push(json!({
+            "name": "pc.trigger_sync_unit",
+            "description": "Trigger an allowlisted systemd --user .service unit with --no-block (gated by PC_BRIDGE_ALLOW_ACTIONS, fail-closed allowlist, in-process mutex + cooldown, active-state deduplication).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "unit": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "description": "Allowlisted systemd --user .service unit name (e.g. 'all-repos-notebook.service')"
+                    }
+                },
+                "required": ["unit"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
         }));
         tools.push(json!({
             "name": "pc.dsh_run_cancel",
@@ -400,7 +465,13 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                             "default": crate::dsh_jobs::DEFAULT_AGY_MODEL,
                             "description": "Allowed model ID: gemini-4-neon-{low,medium,high,xhigh} (default gemini-4-neon-medium), gemini-4-carbon-{low,medium,high,xhigh}, claude-opus-5-5-high, or claude-sonnet-5-5-*"
                         },
-                        "timeout_secs": { "type": "integer", "minimum": 30, "maximum": 1800, "default": 600 }
+                        "timeout_secs": { "type": "integer", "minimum": 0, "default": 0, "description": "Timeout in seconds (0 = unlimited; when omitted, defaults to PC_BRIDGE_MAX_DSH_TIMEOUT_SECS if positive or 0/unlimited otherwise; positive values 1..29 clamp to 30 and are capped by PC_BRIDGE_MAX_DSH_TIMEOUT_SECS when positive)" },
+                        "notify_route": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 24,
+                            "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing"
+                        }
                     },
                     "required": ["prompt"],
                     "additionalProperties": false
@@ -434,6 +505,53 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
             }));
         }
+        if policy.allow_dsbot_auto {
+            tools.push(json!({
+                "name": "pc.dsbot_run_start",
+                "description": "Delegate a message or task to an allowlisted DS Bot target (bot or group) via loopback Local API (127.0.0.1; gated by PC_BRIDGE_ALLOW_ACTIONS and PC_BRIDGE_ALLOW_DSBOT_AUTO; vault-keeper forbidden).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target_type": { "type": "string", "enum": ["bot", "group"] },
+                        "target": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Allowlisted Bot name (e.g. local-builder, hub-librarian) or Group name (e.g. dev-office); vault-keeper is unconditionally forbidden" },
+                        "text": { "type": "string", "minLength": 1, "maxLength": 16000 },
+                        "mode": { "type": "string", "enum": ["chat", "task"], "default": "task", "description": "Only applies when target_type is 'bot'" },
+                        "title": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Optional task title when target_type is 'bot'" },
+                        "mentions": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 }, "description": "Optional allowlisted Bot names to mention when target_type is 'group'" },
+                        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "notify_route": { "type": "string", "minLength": 1, "maxLength": 24, "description": "Optional ASCII route tag ([A-Z0-9_-]) appended as a pc-done-notify routing instruction for thread-scoped completion notification" }
+                    },
+                    "required": ["target_type", "target", "text"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true }
+            }));
+            tools.push(json!({
+                "name": "pc.dsbot_run_status",
+                "description": "Check status of a DS Bot Local API run by run_id, or list recent runs if run_id is omitted.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "run_id": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false }
+            }));
+            tools.push(json!({
+                "name": "pc.dsbot_run_cancel",
+                "description": "Cancel a running DS Bot Local API run by run_id.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "run_id": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    },
+                    "required": ["run_id"],
+                    "additionalProperties": false
+                },
+                "annotations": { "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }
+            }));
+        }
     }
 
     tools
@@ -462,6 +580,9 @@ pub fn call_tool(name: &str, args: &Value, config: &Config) -> Result<String, St
         "pc.read_file" => pc_read_file(args, config),
         "pc.git_status" => pc_git_status(args, config),
         "pc.git_diff" => pc_git_diff(args, config),
+        "pc.run_readonly_cmd" => pc_run_readonly_cmd(args, config),
+        "pc.atomic_install_binary" => pc_atomic_install_binary(args, config),
+        "pc.trigger_sync_unit" => sync_unit::pc_trigger_sync_unit(args, config),
         "pc.dsh_models" => pc_dsh_models(config),
         "pc.quota_status" => crate::quota::quota_status(args, config),
         "pc.dsh_ask" => pc_dsh_ask(args, config),
@@ -471,6 +592,9 @@ pub fn call_tool(name: &str, args: &Value, config: &Config) -> Result<String, St
         "pc.agy_run_start" => crate::dsh_jobs::agy_run_start(args, config),
         "pc.agy_run_status" => crate::dsh_jobs::agy_run_status(args, config),
         "pc.agy_run_cancel" => crate::dsh_jobs::agy_run_cancel(args, config),
+        "pc.dsbot_run_start" => dsbot::pc_dsbot_run_start(args, config),
+        "pc.dsbot_run_status" => dsbot::pc_dsbot_run_status(args, config),
+        "pc.dsbot_run_cancel" => dsbot::pc_dsbot_run_cancel(args, config),
         "hub.get_state" => crate::hub::get_state(config, args),
         "hub.memory_search" => crate::hub::memory_search(config, args),
         "hub.log_event" => crate::hub::log_event(config, args),

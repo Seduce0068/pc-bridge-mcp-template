@@ -30,6 +30,7 @@ fn parses_valid_dispatch_spec_defaults_to_read_only_and_gates_write() {
         "```json\n{\"cwd\":\"/home/user/work\",\"prompt\":\"check\",\"timeout_secs\":300}\n```";
     let spec = parse_dispatch_spec(body, false).unwrap();
     assert_eq!(spec.permission_mode, "read-only");
+    assert_eq!(spec.timeout_secs, Some(300));
 
     let write_body =
         r#"{"cwd":"/home/user/work","permission_mode":"workspace-write","prompt":"edit"}"#;
@@ -40,6 +41,24 @@ fn parses_valid_dispatch_spec_defaults_to_read_only_and_gates_write() {
             .permission_mode,
         "workspace-write"
     );
+}
+
+#[test]
+fn normalizes_timeout_secs_to_bridge_30s_clamp() {
+    for raw in [1, 29, 30, 60] {
+        let body = format!(r#"{{"cwd":"/tmp","prompt":"x","timeout_secs":{raw}}}"#);
+        let spec = parse_dispatch_spec(&body, false).unwrap();
+        assert_eq!(spec.timeout_secs, Some(raw.max(30)), "raw={raw}");
+    }
+    let zero =
+        parse_dispatch_spec(r#"{"cwd":"/tmp","prompt":"x","timeout_secs":0}"#, false).unwrap();
+    assert_eq!(zero.timeout_secs, Some(0));
+    let omitted = parse_dispatch_spec(r#"{"cwd":"/tmp","prompt":"x"}"#, false).unwrap();
+    assert_eq!(omitted.timeout_secs, None);
+    for bad in ["-1", "1.5", "\"30\""] {
+        let body = format!(r#"{{"cwd":"/tmp","prompt":"x","timeout_secs":{bad}}}"#);
+        assert!(parse_dispatch_spec(&body, false).is_err(), "bad={bad}");
+    }
 }
 
 #[test]
@@ -275,6 +294,67 @@ fn prunes_only_inactive_seen_entries_never_evicts_active_and_fails_closed() {
     }
     assert!(prune_seen(&mut overflow, &all_active, MAX_SEEN_ENTRIES).is_err());
     assert_eq!(overflow.len(), 501);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn keeps_dispatching_marker_when_final_save_fails_so_task_is_not_redispatched() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = env::temp_dir().join(format!("dsh-task-queue-redispatch-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("seen.json");
+    let tasks = vec![QueueTask {
+        id: "t-redispatch".to_string(),
+        body: r#"{"cwd":"/tmp","prompt":"hi"}"#.to_string(),
+    }];
+
+    let mut seen = BTreeMap::new();
+    let mut dispatch_count = 0usize;
+    let dir_for_mock = dir.clone();
+    let outcome = dispatch_pending_tasks(
+        tasks.clone(),
+        &mut seen,
+        &state_path,
+        Some("tok"),
+        false,
+        false,
+        |_spec| {
+            dispatch_count += 1;
+            // Emulate ENOSPC/EPERM on every state write after the dispatch happened.
+            fs::set_permissions(&dir_for_mock, fs::Permissions::from_mode(0o500)).unwrap();
+            Ok("dsh-mock-1".to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(dispatch_count, 1);
+    assert_eq!(outcome.dispatched, 0);
+    assert_eq!(outcome.failures, 1);
+
+    // The pre-dispatch marker survived the failed final write and suppresses a retry.
+    let mut persisted = load_seen(&state_path).unwrap();
+    assert_eq!(persisted["t-redispatch"].job_id, DISPATCHING_JOB_ID);
+
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let outcome = dispatch_pending_tasks(
+        tasks,
+        &mut persisted,
+        &state_path,
+        Some("tok"),
+        false,
+        false,
+        |_spec| {
+            dispatch_count += 1;
+            Ok("dsh-mock-2".to_string())
+        },
+    )
+    .unwrap();
+    assert_eq!(dispatch_count, 1, "task must not be dispatched twice");
+    assert_eq!(outcome.skipped, 1);
+    assert_eq!(outcome.dispatched, 0);
 
     let _ = fs::remove_dir_all(&dir);
 }

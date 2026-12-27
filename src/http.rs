@@ -586,8 +586,62 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
         return;
     }
 
+    if req.path == "/internal/agy-consult" {
+        if req.method != "POST" {
+            send_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &[
+                    ("Allow", "POST"),
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("application/json"),
+                br#"{"error":"method not allowed"}"#,
+            );
+            return;
+        }
+        let consult_token = req
+            .headers
+            .get("x-agy-consult-token")
+            .map(String::as_str)
+            .unwrap_or("");
+        let args: serde_json::Value = match serde_json::from_str(&req.body) {
+            Ok(v) => v,
+            Err(_) => {
+                send_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &[
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ],
+                    Some("application/json"),
+                    br#"{"error":"invalid json body"}"#,
+                );
+                return;
+            }
+        };
+        let (status, body) = crate::dsh_jobs::agy_consult_sync(consult_token, &args, config);
+        send_response(
+            &mut stream,
+            status,
+            reason_phrase(status),
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+            Some("application/json"),
+            body.as_bytes(),
+        );
+        return;
+    }
+
     let is_jobs_ui = req.path == "/jobs" || req.path == "/jobs/";
     let is_jobs_api = req.path == "/jobs/api";
+    let is_jobs_ci = req.path == "/jobs/ci";
     let is_jobs_manifest = req.path == "/jobs/manifest.webmanifest";
     let is_jobs_sw = req.path == "/jobs/sw.js";
     let is_jobs_icon_192 = req.path == "/jobs/icon-192.png";
@@ -595,6 +649,7 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
     if req.path != "/mcp"
         && !is_jobs_ui
         && !is_jobs_api
+        && !is_jobs_ci
         && !is_jobs_manifest
         && !is_jobs_sw
         && !is_jobs_icon_192
@@ -682,6 +737,33 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
             return;
         }
         let body = crate::jobs_ui::jobs_api_json(config);
+        send_response(
+            &mut stream,
+            200,
+            "OK",
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+            Some("application/json"),
+            body.as_bytes(),
+        );
+        return;
+    }
+
+    if is_jobs_ci {
+        if req.method != "GET" {
+            send_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "GET")],
+                Some("application/json"),
+                br#"{"error":"method not allowed"}"#,
+            );
+            return;
+        }
+        let body = crate::ci_status::ci_status_json(config);
         send_response(
             &mut stream,
             200,
@@ -1187,7 +1269,7 @@ mod tests {
         assert!(ui.contains("Content-Security-Policy:"));
         assert!(ui.contains("Referrer-Policy: no-referrer"));
         assert!(ui.contains("X-Frame-Options: DENY"));
-        assert!(ui.contains("DSH Jobs"));
+        assert!(ui.contains("DSH / Agy Jobs"));
         assert!(ui.contains(r#"fetch("/jobs/api""#));
 
         let api = send_raw_http(

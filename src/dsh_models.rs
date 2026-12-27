@@ -11,6 +11,14 @@
 //!   into exponential-backoff cooldown in `dsh-model-health.json`. Once `cooldown_until` passes,
 //!   the model enters `half_open` and allows a single probe attempt; success resets it to
 //!   `healthy`, while another quota failure extends the backoff.
+//! - Non-transient provider failures (`402` billing, `401`/`403` auth, `410`/missing model)
+//!   place the model into terminal `blocked` state. `blocked` is only cleared by the explicit
+//!   manual reset path (`reset_blocked_models` / `pc-bridge-mcp --reset-blocked-models`);
+//!   later successes and transient failures never overwrite it.
+
+#[path = "dsh_models_classify.rs"]
+mod classify;
+pub use classify::classify_dsh_failure;
 
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -28,6 +36,7 @@ pub const ALLOWED_DSH_PROVIDERS: &[&str] =
 const COOLDOWN_BASE_SECS: u64 = 300; // 5 minutes
 const COOLDOWN_MAX_SECS: u64 = 21_600; // 6 hours
 const MAX_REASON_CHARS: usize = 240;
+const HEALTH_SCHEMA_VERSION: u64 = 2;
 /// Maximum age of a persisted `half_open` probe before it is treated as stale
 /// (e.g. after a server crash or restart) and reclaimed by the next caller.
 pub const PROBE_STALE_SECS: u64 = 1_860;
@@ -94,6 +103,7 @@ pub enum ModelHealthStatus {
     Healthy,
     Cooldown,
     HalfOpen,
+    Blocked,
 }
 
 impl ModelHealthStatus {
@@ -102,14 +112,74 @@ impl ModelHealthStatus {
             Self::Healthy => "healthy",
             Self::Cooldown => "cooldown",
             Self::HalfOpen => "half_open",
+            Self::Blocked => "blocked",
         }
     }
 
-    fn parse(raw: &str) -> Self {
+    fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "cooldown" => Self::Cooldown,
-            "half_open" => Self::HalfOpen,
-            _ => Self::Healthy,
+            "healthy" => Some(Self::Healthy),
+            "cooldown" => Some(Self::Cooldown),
+            "half_open" => Some(Self::HalfOpen),
+            "blocked" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureCategory {
+    BillingRequired,
+    RateLimited,
+    QuotaExhausted,
+    AuthError,
+    ModelUnavailable,
+}
+
+impl FailureCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BillingRequired => "billing_required",
+            Self::RateLimited => "rate_limited",
+            Self::QuotaExhausted => "quota_exhausted",
+            Self::AuthError => "auth_error",
+            Self::ModelUnavailable => "model_unavailable",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::BillingRequired => "BILLING",
+            Self::RateLimited => "RATE_LIMIT",
+            Self::QuotaExhausted => "QUOTA",
+            Self::AuthError => "AUTH",
+            Self::ModelUnavailable => "UNAVAILABLE",
+        }
+    }
+
+    pub fn requires_manual_reset(self) -> bool {
+        matches!(
+            self,
+            Self::BillingRequired | Self::AuthError | Self::ModelUnavailable
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FailureClassification {
+    pub category: FailureCategory,
+    pub http_status: Option<u16>,
+    pub code: Option<&'static str>,
+}
+
+impl FailureClassification {
+    /// Fixed-vocabulary summary safe for emails and push notifications.
+    pub fn safe_detail(self) -> String {
+        match (self.http_status, self.code) {
+            (Some(status), Some(code)) => format!("http={status} code={code}"),
+            (Some(status), None) => format!("http={status}"),
+            (None, Some(code)) => format!("code={code}"),
+            (None, None) => self.category.as_str().to_string(),
         }
     }
 }
@@ -120,6 +190,7 @@ pub struct ModelHealthEntry {
     pub consecutive_quota_failures: u32,
     pub cooldown_until_unix_secs: Option<u64>,
     pub last_failure_reason: Option<String>,
+    pub last_failure_category: Option<String>,
     pub last_failure_at_unix_secs: Option<u64>,
     pub last_success_at_unix_secs: Option<u64>,
     pub half_open_probe_in_flight: bool,
@@ -384,30 +455,45 @@ pub fn backoff_secs(consecutive_quota_failures: u32) -> u64 {
         .min(COOLDOWN_MAX_SECS)
 }
 
+#[cfg(test)]
 pub fn is_quota_or_rate_limit_error(text: &str) -> bool {
+    classify_dsh_failure(text).is_some()
+}
+
+fn redact_urls(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
-    const PATTERNS: &[&str] = &[
-        "insufficient_quota",
-        "quota exceeded",
-        "quota exhausted",
-        "out of quota",
-        "rate limit",
-        "rate_limit",
-        "too many requests",
-        "http 429",
-        "status 429",
-        "status: 429",
-        "code 429",
-        "error 429",
-        "429 too many",
-        "usage limit",
-        "credit balance",
-    ];
-    PATTERNS.iter().any(|p| lower.contains(p))
+    let mut out = String::with_capacity(text.len());
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let slice_lower = &lower[offset..];
+        let next_http = slice_lower.find("http://");
+        let next_https = slice_lower.find("https://");
+        let rel_idx = match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(rel_idx) = rel_idx else {
+            out.push_str(&text[offset..]);
+            break;
+        };
+        let idx = offset + rel_idx;
+        out.push_str(&text[offset..idx]);
+        let after = &text[idx..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ')' | ']' | '}'))
+            .unwrap_or(after.len());
+        out.push_str("[REDACTED_URL]");
+        offset = idx + end;
+    }
+    out
 }
 
 fn truncate_reason(raw: &str) -> String {
-    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = redact_urls(raw);
+    let redacted = crate::security::redact_bare_provider_keys(&redacted);
+    let single_line = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = String::new();
     for ch in single_line.chars().take(MAX_REASON_CHARS) {
         out.push(ch);
@@ -427,29 +513,59 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn load_health_store(path: &Path) -> HealthStore {
-    if reject_symlink(path).is_err() {
-        return HealthStore::default();
+fn load_health_store(path: &Path) -> Result<HealthStore, String> {
+    reject_symlink(path)?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HealthStore::default());
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed to read DSH health file ({}): {e}",
+                path.display()
+            ));
+        }
+    };
+    let root: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse DSH health JSON ({}): {e}", path.display()))?;
+    let version = root.get("version").and_then(Value::as_u64).unwrap_or(1);
+    if version == 0 || version > HEALTH_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported DSH health schema version {version} (supported 1..={HEALTH_SCHEMA_VERSION})"
+        ));
     }
-    let Ok(raw) = fs::read_to_string(path) else {
-        return HealthStore::default();
-    };
-    let Ok(root) = serde_json::from_str::<Value>(&raw) else {
-        return HealthStore::default();
-    };
     let Some(map) = root.get("models").and_then(Value::as_object) else {
-        return HealthStore::default();
+        return Err("DSH health file is missing a 'models' object".to_string());
     };
     let mut models = BTreeMap::new();
     for (id, v) in map {
         let Some(obj) = v.as_object() else {
             continue;
         };
-        let entry = ModelHealthEntry {
-            status: obj
-                .get("status")
-                .and_then(Value::as_str)
-                .map(ModelHealthStatus::parse),
+        let mut unknown_status = false;
+        let status = match obj.get("status") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw_status)) => match ModelHealthStatus::parse(raw_status) {
+                Some(status) => Some(status),
+                None => {
+                    eprintln!(
+                        "WARN: pc-bridge-mcp unknown DSH model health status '{raw_status}' for '{id}'; treating as blocked (fail-closed)"
+                    );
+                    unknown_status = true;
+                    Some(ModelHealthStatus::Blocked)
+                }
+            },
+            Some(_) => {
+                eprintln!(
+                    "WARN: pc-bridge-mcp non-string DSH model health status for '{id}'; treating as blocked (fail-closed)"
+                );
+                unknown_status = true;
+                Some(ModelHealthStatus::Blocked)
+            }
+        };
+        let mut entry = ModelHealthEntry {
+            status,
             consecutive_quota_failures: obj
                 .get("consecutive_quota_failures")
                 .and_then(Value::as_u64)
@@ -458,6 +574,10 @@ fn load_health_store(path: &Path) -> HealthStore {
             cooldown_until_unix_secs: obj.get("cooldown_until_unix_secs").and_then(Value::as_u64),
             last_failure_reason: obj
                 .get("last_failure_reason")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            last_failure_category: obj
+                .get("last_failure_category")
                 .and_then(Value::as_str)
                 .map(str::to_string),
             last_failure_at_unix_secs: obj.get("last_failure_at_unix_secs").and_then(Value::as_u64),
@@ -470,9 +590,12 @@ fn load_health_store(path: &Path) -> HealthStore {
                 .get("half_open_probe_started_at_unix_secs")
                 .and_then(Value::as_u64),
         };
+        if unknown_status && entry.last_failure_category.is_none() {
+            entry.last_failure_category = Some("unknown_status".to_string());
+        }
         models.insert(id.clone(), entry);
     }
-    HealthStore { models }
+    Ok(HealthStore { models })
 }
 
 fn write_atomic_private_health(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -551,6 +674,7 @@ fn save_health_store(path: &Path, store: &HealthStore) -> Result<(), String> {
                 "consecutive_quota_failures": entry.consecutive_quota_failures,
                 "cooldown_until_unix_secs": entry.cooldown_until_unix_secs,
                 "last_failure_reason": entry.last_failure_reason,
+                "last_failure_category": entry.last_failure_category,
                 "last_failure_at_unix_secs": entry.last_failure_at_unix_secs,
                 "last_success_at_unix_secs": entry.last_success_at_unix_secs,
                 "half_open_probe_in_flight": entry.half_open_probe_in_flight,
@@ -559,7 +683,7 @@ fn save_health_store(path: &Path, store: &HealthStore) -> Result<(), String> {
         );
     }
     let body = serde_json::to_string_pretty(&json!({
-        "version": 1,
+        "version": HEALTH_SCHEMA_VERSION,
         "models": models_obj,
     }))
     .map_err(|e| format!("failed to serialize DSH health JSON: {e}"))?;
@@ -602,7 +726,13 @@ impl Drop for ProbeReservationGuard {
 
 pub fn release_probe(health_path: &Path, model_id: &str) {
     let _guard = health_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = load_health_store(health_path);
+    let mut store = match load_health_store(health_path) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("WARN: pc-bridge-mcp failed to load DSH health before releasing probe: {e}");
+            return;
+        }
+    };
     if release_half_open_probe(&mut store, model_id)
         && let Err(e) = save_health_store(health_path, &store)
     {
@@ -623,7 +753,7 @@ pub fn resolve_and_reserve_model(
     let entry = validate_model_against_catalog(&catalog, target)?;
 
     let _guard = health_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = load_health_store(health_path);
+    let mut store = load_health_store(health_path)?;
     let is_probe = check_and_reserve_entry(&mut store, &entry.id, now_unix_secs)?;
     if is_probe {
         save_health_store(health_path, &store)?;
@@ -674,6 +804,15 @@ fn check_and_reserve_entry(
             entry.half_open_probe_started_at_unix_secs = Some(now_unix_secs);
             Ok(true)
         }
+        ModelHealthStatus::Blocked => {
+            let cat = entry
+                .last_failure_category
+                .as_deref()
+                .unwrap_or("unavailable");
+            Err(format!(
+                "model '{model_id}' is blocked ({cat}) and requires manual reset before retrying"
+            ))
+        }
     }
 }
 
@@ -684,14 +823,76 @@ pub fn record_outcome(
     error_text: &str,
     was_half_open_probe: bool,
     now_unix_secs: u64,
-) {
+) -> Option<FailureClassification> {
+    let classification = if succeeded {
+        None
+    } else {
+        classify_dsh_failure(error_text)
+    };
     let _guard = health_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = load_health_store(health_path);
+    let mut store = match load_health_store(health_path) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("WARN: pc-bridge-mcp failed to load DSH model health: {e}");
+            return classification;
+        }
+    };
     let changed = if succeeded {
-        apply_success(&mut store, model_id, now_unix_secs)
-    } else if is_quota_or_rate_limit_error(error_text) {
-        apply_quota_failure(&mut store, model_id, error_text, now_unix_secs);
-        true
+        let changed = apply_success(&mut store, model_id, now_unix_secs);
+        if !changed
+            && store
+                .models
+                .get(model_id)
+                .is_some_and(|entry| entry.effective_status() == ModelHealthStatus::Blocked)
+        {
+            eprintln!(
+                "INFO: pc-bridge-mcp dsh model outcome ignored (model={model_id}, reason=blocked, outcome=success)"
+            );
+        }
+        changed
+    } else if let Some(cls) = classification {
+        let detail = cls.safe_detail();
+        if cls.category.requires_manual_reset() {
+            let changed = apply_blocked_failure(
+                &mut store,
+                model_id,
+                cls.category,
+                error_text,
+                now_unix_secs,
+            );
+            if changed {
+                eprintln!(
+                    "WARN: pc-bridge-mcp dsh model blocked (model={model_id}, category={}, detail={detail}, requires_manual_reset=true)",
+                    cls.category.as_str()
+                );
+            } else {
+                eprintln!(
+                    "INFO: pc-bridge-mcp dsh model outcome ignored (model={model_id}, reason=blocked, outcome=failure, category={}, detail={detail})",
+                    cls.category.as_str()
+                );
+            }
+            changed
+        } else {
+            let changed = apply_quota_failure(
+                &mut store,
+                model_id,
+                cls.category,
+                error_text,
+                now_unix_secs,
+            );
+            if changed {
+                eprintln!(
+                    "INFO: pc-bridge-mcp dsh model cooldown (model={model_id}, category={}, detail={detail})",
+                    cls.category.as_str()
+                );
+            } else {
+                eprintln!(
+                    "INFO: pc-bridge-mcp dsh model outcome ignored (model={model_id}, reason=blocked, outcome=transient_failure, category={}, detail={detail})",
+                    cls.category.as_str()
+                );
+            }
+            changed
+        }
     } else if was_half_open_probe {
         release_half_open_probe(&mut store, model_id)
     } else {
@@ -700,29 +901,120 @@ pub fn record_outcome(
     if changed && let Err(e) = save_health_store(health_path, &store) {
         eprintln!("WARN: pc-bridge-mcp failed to persist DSH model health: {e}");
     }
+    classification
 }
 
 fn apply_success(store: &mut HealthStore, model_id: &str, now_unix_secs: u64) -> bool {
     let entry = store.models.entry(model_id.to_string()).or_default();
+    if entry.effective_status() == ModelHealthStatus::Blocked {
+        return false;
+    }
     entry.status = Some(ModelHealthStatus::Healthy);
     entry.consecutive_quota_failures = 0;
     entry.cooldown_until_unix_secs = None;
+    entry.last_failure_reason = None;
+    entry.last_failure_category = None;
+    entry.last_failure_at_unix_secs = None;
     entry.half_open_probe_in_flight = false;
     entry.half_open_probe_started_at_unix_secs = None;
     entry.last_success_at_unix_secs = Some(now_unix_secs);
     true
 }
 
-fn apply_quota_failure(store: &mut HealthStore, model_id: &str, reason: &str, now_unix_secs: u64) {
+fn apply_quota_failure(
+    store: &mut HealthStore,
+    model_id: &str,
+    category: FailureCategory,
+    reason: &str,
+    now_unix_secs: u64,
+) -> bool {
     let entry = store.models.entry(model_id.to_string()).or_default();
+    if entry.effective_status() == ModelHealthStatus::Blocked {
+        return false;
+    }
     entry.consecutive_quota_failures = entry.consecutive_quota_failures.saturating_add(1);
     let wait = backoff_secs(entry.consecutive_quota_failures);
     entry.status = Some(ModelHealthStatus::Cooldown);
     entry.cooldown_until_unix_secs = Some(now_unix_secs.saturating_add(wait));
+    entry.last_failure_category = Some(category.as_str().to_string());
     entry.half_open_probe_in_flight = false;
     entry.half_open_probe_started_at_unix_secs = None;
     entry.last_failure_at_unix_secs = Some(now_unix_secs);
     entry.last_failure_reason = Some(truncate_reason(reason));
+    true
+}
+
+fn apply_blocked_failure(
+    store: &mut HealthStore,
+    model_id: &str,
+    category: FailureCategory,
+    reason: &str,
+    now_unix_secs: u64,
+) -> bool {
+    let entry = store.models.entry(model_id.to_string()).or_default();
+    if entry.effective_status() == ModelHealthStatus::Blocked {
+        return false;
+    }
+    entry.consecutive_quota_failures = 0;
+    entry.status = Some(ModelHealthStatus::Blocked);
+    entry.cooldown_until_unix_secs = None;
+    entry.last_failure_category = Some(category.as_str().to_string());
+    entry.half_open_probe_in_flight = false;
+    entry.half_open_probe_started_at_unix_secs = None;
+    entry.last_failure_at_unix_secs = Some(now_unix_secs);
+    entry.last_failure_reason = Some(truncate_reason(reason));
+    true
+}
+
+fn clear_blocked_entry(entry: &mut ModelHealthEntry) {
+    entry.status = Some(ModelHealthStatus::Healthy);
+    entry.consecutive_quota_failures = 0;
+    entry.cooldown_until_unix_secs = None;
+    entry.last_failure_reason = None;
+    entry.last_failure_category = None;
+    entry.last_failure_at_unix_secs = None;
+    entry.half_open_probe_in_flight = false;
+    entry.half_open_probe_started_at_unix_secs = None;
+}
+
+/// Explicit manual reset path for terminal `blocked` model health entries.
+/// With `model_id == None`, every blocked model is reset to `healthy`.
+pub fn reset_blocked_models(
+    health_path: &Path,
+    model_id: Option<&str>,
+    now_unix_secs: u64,
+) -> Result<Vec<String>, String> {
+    let _guard = health_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load_health_store(health_path)?;
+    let mut reset = Vec::new();
+    match model_id {
+        Some(target) => {
+            let Some(entry) = store.models.get_mut(target) else {
+                return Err(format!("model '{target}' not found in DSH health store"));
+            };
+            if entry.effective_status() == ModelHealthStatus::Blocked {
+                clear_blocked_entry(entry);
+                reset.push(target.to_string());
+            }
+        }
+        None => {
+            for (id, entry) in &mut store.models {
+                if entry.effective_status() == ModelHealthStatus::Blocked {
+                    clear_blocked_entry(entry);
+                    reset.push(id.clone());
+                }
+            }
+        }
+    }
+    if !reset.is_empty() {
+        save_health_store(health_path, &store)?;
+        for id in &reset {
+            eprintln!(
+                "INFO: pc-bridge-mcp dsh model manual reset (model={id}, at_unix_secs={now_unix_secs})"
+            );
+        }
+    }
+    Ok(reset)
 }
 
 fn release_half_open_probe(store: &mut HealthStore, model_id: &str) -> bool {
@@ -744,7 +1036,7 @@ pub fn models_status_json(
 ) -> Result<Value, String> {
     let catalog = load_catalog(catalog_path)?;
     let _guard = health_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let store = load_health_store(health_path);
+    let store = load_health_store(health_path)?;
 
     let items: Vec<Value> = catalog
         .models
@@ -780,6 +1072,8 @@ pub fn models_status_json(
                     "consecutive_quota_failures": h.consecutive_quota_failures,
                     "half_open_probe_in_flight": h.half_open_probe_in_flight,
                     "half_open_probe_started_at_unix_secs": h.half_open_probe_started_at_unix_secs,
+                    "last_failure_category": h.last_failure_category,
+                    "requires_manual_reset": raw_status == ModelHealthStatus::Blocked,
                     "last_failure_reason": h.last_failure_reason,
                     "last_failure_at_unix_secs": h.last_failure_at_unix_secs,
                     "last_success_at_unix_secs": h.last_success_at_unix_secs,
@@ -792,334 +1086,11 @@ pub fn models_status_json(
         "allowed_providers": ALLOWED_DSH_PROVIDERS,
         "default_model": catalog.default_model,
         "catalog_source": catalog.source_label,
+        "health_file": health_path.display().to_string(),
         "models": items,
     }))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_path(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "pc-bridge-dsh-models-{label}-{}-{nanos}.json",
-            std::process::id()
-        ))
-    }
-
-    #[test]
-    fn test_classify_by_price_policy() {
-        assert_eq!(
-            classify_by_price(Some(0.0), Some(0.0)),
-            (ModelTier::Free, true)
-        );
-        assert_eq!(
-            classify_by_price(Some(0.5), Some(1.0)),
-            (ModelTier::Quota, false)
-        );
-        assert_eq!(
-            classify_by_price(Some(0.0), Some(0.2)),
-            (ModelTier::Quota, false)
-        );
-        assert_eq!(classify_by_price(None, None), (ModelTier::Unknown, false));
-    }
-
-    #[test]
-    fn test_builtin_fallback_and_provider_guard() {
-        let missing = temp_path("missing-catalog");
-        let catalog = load_catalog(&missing).unwrap();
-        assert_eq!(catalog.source_label, "builtin");
-        assert_eq!(catalog.models.len(), 4);
-        assert!(
-            validate_model_against_catalog(&catalog, "opencode-go/deepseek-v4.1-flash").is_ok()
-        );
-        assert!(validate_model_against_catalog(&catalog, "opencode-go/beam-contributor").is_ok());
-        assert!(
-            validate_model_against_catalog(
-                &catalog,
-                "opencode-go-responses/iceman-contributor-free"
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_model_against_catalog(&catalog, "opencode-go-responses/subq-savant-1.4-free")
-                .is_ok()
-        );
-        assert!(validate_model_against_catalog(&catalog, "opencode-go/hy4-flash").is_err());
-        assert!(
-            validate_model_against_catalog(
-                &catalog,
-                "console-openrouter/google/gemma-4-31b-it:free"
-            )
-            .is_err()
-        );
-        assert!(validate_model_against_catalog(&catalog, "opencode-go/a;rm -rf /").is_err());
-    }
-
-    #[test]
-    fn test_parse_external_catalog_defaults_and_rejects_bad_provider() {
-        let raw = r#"{
-            "default_model": "opencode-go/deepseek-v4.1-flash",
-            "models": [
-                {"id": "opencode-go/deepseek-v4.1-flash", "input_price": 0, "output_price": 0},
-                {"id": "opencode-go/paid-model", "input_price": 1.0, "output_price": 2.0},
-                {"id": "opencode-go/unknown-model"}
-            ]
-        }"#;
-        let catalog = parse_catalog_json(raw, "test").unwrap();
-        assert!(catalog.models[0].enabled);
-        assert_eq!(catalog.models[0].tier, ModelTier::Free);
-        assert!(!catalog.models[1].enabled);
-        assert_eq!(catalog.models[1].tier, ModelTier::Quota);
-        assert!(!catalog.models[2].enabled);
-        assert_eq!(catalog.models[2].tier, ModelTier::Unknown);
-
-        assert!(validate_model_against_catalog(&catalog, "opencode-go/paid-model").is_err());
-
-        let bad_provider = r#"{"models":[{"id":"console-openrouter/foo"}]}"#;
-        assert!(parse_catalog_json(bad_provider, "bad").is_err());
-
-        let opendesign_raw = r#"{
-            "default_model": "opencode-go/deepseek-v4.1-flash",
-            "models": [
-                {"id": "opendesign-go/deepseek-v4.1-flash-eco-1214", "enabled": true},
-                {"id": "opendesign-go/deepseek-v4.1-flash-1214"}
-            ]
-        }"#;
-        let od_catalog = parse_catalog_json(opendesign_raw, "opendesign-test").unwrap();
-        assert!(od_catalog.models[0].enabled);
-        assert!(!od_catalog.models[1].enabled);
-        assert!(
-            validate_model_against_catalog(
-                &od_catalog,
-                "opendesign-go/deepseek-v4.1-flash-eco-1214"
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_model_against_catalog(&od_catalog, "opendesign-go/deepseek-v4.1-flash-1214")
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn test_quota_circuit_breaker_backoff_and_recovery() {
-        let catalog_path = temp_path("cb-catalog-missing");
-        let health_path = temp_path("cb-health");
-
-        // 1. Healthy initially.
-        let (_, probe) =
-            resolve_and_reserve_model(&catalog_path, &health_path, None, 1_000).unwrap();
-        assert!(probe.is_none());
-
-        // 2. First quota failure -> cooldown for 300s.
-        record_outcome(
-            &health_path,
-            DEFAULT_DSH_MODEL,
-            false,
-            "HTTP 429 Too Many Requests: quota exceeded",
-            false,
-            1_000,
-        );
-        let err = resolve_and_reserve_model(&catalog_path, &health_path, None, 1_100).unwrap_err();
-        assert!(err.contains("cooldown"));
-
-        // 3. After 300s -> half_open allows exactly 1 probe.
-        let (_, mut probe) =
-            resolve_and_reserve_model(&catalog_path, &health_path, None, 1_300).unwrap();
-        assert!(probe.is_some());
-        let err = resolve_and_reserve_model(&catalog_path, &health_path, None, 1_301).unwrap_err();
-        assert!(err.contains("half_open"));
-
-        // 4. Non-quota error during probe releases probe without extending backoff.
-        if let Some(ref mut g) = probe {
-            g.disarm();
-        }
-        record_outcome(
-            &health_path,
-            DEFAULT_DSH_MODEL,
-            false,
-            "syntax error",
-            true,
-            1_302,
-        );
-        let (_, probe) =
-            resolve_and_reserve_model(&catalog_path, &health_path, None, 1_303).unwrap();
-        assert!(probe.is_some());
-        // Dropping guard without disarm simulates spawn/patch failure and releases probe!
-        drop(probe);
-        let (_, mut probe) =
-            resolve_and_reserve_model(&catalog_path, &health_path, None, 1_304).unwrap();
-        assert!(probe.is_some());
-
-        // 5. Quota failure during probe doubles cooldown to 600s.
-        if let Some(ref mut g) = probe {
-            g.disarm();
-        }
-        record_outcome(
-            &health_path,
-            DEFAULT_DSH_MODEL,
-            false,
-            "insufficient_quota",
-            true,
-            1_310,
-        );
-        assert!(resolve_and_reserve_model(&catalog_path, &health_path, None, 1_909).is_err());
-
-        // 6. Probe after 600s succeeds -> back to healthy with persisted timestamp.
-        let (_, mut probe) =
-            resolve_and_reserve_model(&catalog_path, &health_path, None, 1_910).unwrap();
-        assert!(probe.is_some());
-        if let Some(ref mut g) = probe {
-            g.disarm();
-        }
-        record_outcome(&health_path, DEFAULT_DSH_MODEL, true, "", true, 1_920);
-        let status = models_status_json(&catalog_path, &health_path, 1_921).unwrap();
-        assert_eq!(status["models"][0]["health"]["status"], "healthy");
-        assert_eq!(
-            status["models"][0]["health"]["consecutive_quota_failures"],
-            0
-        );
-        assert_eq!(
-            status["models"][0]["health"]["last_success_at_unix_secs"],
-            1_920
-        );
-
-        // 7. Subsequent success while already healthy still updates last_success_at_unix_secs.
-        record_outcome(&health_path, DEFAULT_DSH_MODEL, true, "", false, 2_000);
-        let status = models_status_json(&catalog_path, &health_path, 2_001).unwrap();
-        assert_eq!(
-            status["models"][0]["health"]["last_success_at_unix_secs"],
-            2_000
-        );
-
-        let _ = fs::remove_file(&health_path);
-    }
-
-    #[test]
-    fn test_quota_error_classifier() {
-        assert!(is_quota_or_rate_limit_error(
-            "Error: HTTP 429 Too Many Requests"
-        ));
-        assert!(is_quota_or_rate_limit_error("insufficient_quota"));
-        assert!(is_quota_or_rate_limit_error("rate_limit reached"));
-        assert!(!is_quota_or_rate_limit_error("unknown option '--patch'"));
-        assert!(!is_quota_or_rate_limit_error("syntax error on line 4290"));
-    }
-
-    #[test]
-    fn test_stale_half_open_probe_is_reclaimed_after_restart() {
-        let catalog_path = temp_path("stale-probe-catalog");
-        let health_path = temp_path("stale-probe-health");
-
-        // Trigger cooldown at t=1000 -> until t=1300.
-        record_outcome(
-            &health_path,
-            DEFAULT_DSH_MODEL,
-            false,
-            "HTTP 429 quota exceeded",
-            false,
-            1_000,
-        );
-        // Acquire probe at t=1300 and simulate process crash by disarming guard without recording outcome.
-        let (_, mut probe) =
-            resolve_and_reserve_model(&catalog_path, &health_path, None, 1_300).unwrap();
-        probe.as_mut().unwrap().disarm();
-        drop(probe);
-
-        // Fresh probe still blocks concurrent callers before PROBE_STALE_SECS.
-        let err = resolve_and_reserve_model(
-            &catalog_path,
-            &health_path,
-            None,
-            1_300 + PROBE_STALE_SECS - 1,
-        )
-        .unwrap_err();
-        assert!(err.contains("half_open"));
-
-        // Once PROBE_STALE_SECS elapses, the stale probe is reclaimed cleanly.
-        let (_, probe2) =
-            resolve_and_reserve_model(&catalog_path, &health_path, None, 1_300 + PROBE_STALE_SECS)
-                .unwrap();
-        assert!(probe2.is_some());
-        drop(probe2);
-
-        // Legacy persisted entry with half_open_probe_in_flight=true and no timestamp is also reclaimed.
-        fs::write(
-            &health_path,
-            format!(
-                r#"{{"version":1,"models":{{"{DEFAULT_DSH_MODEL}":{{"status":"half_open","consecutive_quota_failures":1,"half_open_probe_in_flight":true}}}}}}"#
-            ),
-        )
-        .unwrap();
-        let (_, probe3) =
-            resolve_and_reserve_model(&catalog_path, &health_path, None, 5_000).unwrap();
-        assert!(probe3.is_some());
-        drop(probe3);
-
-        let _ = fs::remove_file(&health_path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_save_health_store_rejects_symlink() {
-        use std::os::unix::fs::symlink;
-        let target = temp_path("symlink-target");
-        let link = temp_path("symlink-health");
-        fs::write(&target, "keep").unwrap();
-        symlink(&target, &link).unwrap();
-
-        let err = save_health_store(&link, &HealthStore::default()).unwrap_err();
-        assert!(err.contains("symlink"), "err={err}");
-        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
-
-        let _ = fs::remove_file(&link);
-        let _ = fs::remove_file(&target);
-    }
-
-    #[test]
-    fn test_quota_failure_reason_redacts_secrets_before_persisting() {
-        let catalog_path = temp_path("redact-catalog");
-        let health_path = temp_path("redact-health");
-        let cfg = crate::security::Config {
-            token: "super-secret-bridge-token".to_string(),
-            ..crate::security::Config::test_default()
-        };
-        let raw_err = "HTTP 429 quota exceeded: Bearer topsecret123 api_key=mykey999 token=super-secret-bridge-token";
-        let safe_err = crate::security::redact_secrets(raw_err, &cfg);
-        record_outcome(
-            &health_path,
-            DEFAULT_DSH_MODEL,
-            false,
-            &safe_err,
-            false,
-            1_000,
-        );
-
-        let persisted = fs::read_to_string(&health_path).unwrap();
-        assert!(
-            !persisted.contains("topsecret123"),
-            "leaked bearer: {persisted}"
-        );
-        assert!(
-            !persisted.contains("mykey999"),
-            "leaked api_key: {persisted}"
-        );
-        assert!(
-            !persisted.contains("super-secret-bridge-token"),
-            "leaked bridge token: {persisted}"
-        );
-        let status = models_status_json(&catalog_path, &health_path, 1_001).unwrap();
-        let reason = status["models"][0]["health"]["last_failure_reason"]
-            .as_str()
-            .unwrap();
-        assert!(reason.contains("[REDACTED]"));
-        assert!(!reason.contains("topsecret123"));
-
-        let _ = fs::remove_file(&health_path);
-    }
-}
+#[path = "dsh_models_tests.rs"]
+mod tests;

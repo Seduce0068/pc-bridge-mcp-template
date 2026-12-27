@@ -22,6 +22,8 @@ pub enum ToolGate {
     RequiresAllowActions,
     /// Requires both `PC_BRIDGE_ALLOW_ACTIONS=true` and `PC_BRIDGE_ALLOW_AGY_AUTO=true`.
     RequiresAllowActionsAndAgyAuto,
+    /// Requires both `PC_BRIDGE_ALLOW_ACTIONS=true` and `PC_BRIDGE_ALLOW_DSBOT_AUTO=true`.
+    RequiresAllowActionsAndDsbotAuto,
 }
 
 #[allow(dead_code)]
@@ -71,7 +73,7 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         read_only_hint: true,
         destructive_hint: false,
         open_world_hint: false,
-        boundary_controls: "PC_BRIDGE_ALLOWED_ROOTS canonical check; sensitive/escape-symlink filter",
+        boundary_controls: "PC_BRIDGE_ALLOWED_ROOTS (or optional PC_BRIDGE_ALLOW_WIDE_READ) canonical check; sensitive/escape-symlink filter",
     },
     ToolCoverageSpec {
         name: "pc.read_file",
@@ -80,7 +82,7 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         read_only_hint: true,
         destructive_hint: false,
         open_world_hint: false,
-        boundary_controls: "PC_BRIDGE_ALLOWED_ROOTS; sensitive path block; binary block; 64KB cap; redaction",
+        boundary_controls: "PC_BRIDGE_ALLOWED_ROOTS (or optional PC_BRIDGE_ALLOW_WIDE_READ); sensitive path block; binary block; 64KB cap; redaction",
     },
     ToolCoverageSpec {
         name: "pc.git_status",
@@ -89,7 +91,7 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         read_only_hint: true,
         destructive_hint: false,
         open_world_hint: false,
-        boundary_controls: "PC_BRIDGE_ALLOWED_ROOTS; scrubbed env; fixed read-only git args",
+        boundary_controls: "PC_BRIDGE_ALLOWED_ROOTS (or optional PC_BRIDGE_ALLOW_WIDE_READ); sensitive path block; scrubbed env; fixed read-only git args",
     },
     ToolCoverageSpec {
         name: "pc.git_diff",
@@ -98,7 +100,16 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         read_only_hint: true,
         destructive_hint: false,
         open_world_hint: false,
-        boundary_controls: "PC_BRIDGE_ALLOWED_ROOTS; scrubbed env; 64KB cap; secret redaction",
+        boundary_controls: "PC_BRIDGE_ALLOWED_ROOTS (or optional PC_BRIDGE_ALLOW_WIDE_READ); sensitive path block; --no-color; sensitive hunk/stat redaction; scrubbed env; 64KB cap; secret redaction",
+    },
+    ToolCoverageSpec {
+        name: "pc.run_readonly_cmd",
+        gate: ToolGate::Phase1Always,
+        reversibility: ReversibilityClass::ReadOnly,
+        read_only_hint: true,
+        destructive_hint: false,
+        open_world_hint: false,
+        boundary_controls: "no-shell absolute system binary exec + fixed PATH=/usr/bin:/bin; positive flag allowlists; explicit-path resolve_readable_path; strict loopback GET curl (--disable --noproxy * + proxy env scrub); 32KB/stream cap + stderr_truncated; secret redaction",
     },
     ToolCoverageSpec {
         name: "pc.dsh_models",
@@ -264,6 +275,24 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         boundary_controls: "allow_actions gate; read-only job status & redacted tail",
     },
     ToolCoverageSpec {
+        name: "pc.atomic_install_binary",
+        gate: ToolGate::RequiresAllowActions,
+        reversibility: ReversibilityClass::ReversibleLocalState,
+        read_only_hint: false,
+        destructive_hint: false,
+        open_world_hint: false,
+        boundary_controls: "allow_actions gate; O_NOFOLLOW|O_NONBLOCK + fstat on src/dest; per-process lock; unique nanos+seq backup + dir fsync; 0755 atomic rename(2)+dir fsync; in-process sha256 + optional expected_sha256",
+    },
+    ToolCoverageSpec {
+        name: "pc.trigger_sync_unit",
+        gate: ToolGate::RequiresAllowActions,
+        reversibility: ReversibilityClass::ReversibleLocalState,
+        read_only_hint: false,
+        destructive_hint: false,
+        open_world_hint: false,
+        boundary_controls: "allow_actions gate; fail-closed sync_unit_allowlist ([A-Za-z0-9_.-]+\\.service$); no-shell /usr/bin/systemctl --user start --no-block; in-process mutex + per-unit cooldown; pre-start ActiveState dedupe; scrubbed env + timeout; audit.jsonl + journald INFO",
+    },
+    ToolCoverageSpec {
         name: "pc.dsh_run_cancel",
         gate: ToolGate::RequiresAllowActions,
         reversibility: ReversibilityClass::ReversibleLocalState,
@@ -300,6 +329,34 @@ pub const TOOL_COVERAGE_MATRIX: &[ToolCoverageSpec] = &[
         open_world_hint: false,
         boundary_controls: "allow_actions + allow_agy_auto gates; targeted PGID termination of tracked agy job only",
     },
+    // --- Phase 2 + DS Bot opt-in (PC_BRIDGE_ALLOW_ACTIONS=true && PC_BRIDGE_ALLOW_DSBOT_AUTO=true) ---
+    ToolCoverageSpec {
+        name: "pc.dsbot_run_start",
+        gate: ToolGate::RequiresAllowActionsAndDsbotAuto,
+        reversibility: ReversibilityClass::DelegatedMutatingAgent,
+        read_only_hint: false,
+        destructive_hint: true,
+        open_world_hint: true,
+        boundary_controls: "allow_actions + allow_dsbot_auto fail-closed gates; 127.0.0.1 loopback-only Local API; Bearer token redacted; target allowlist with vault-keeper unconditionally forbidden",
+    },
+    ToolCoverageSpec {
+        name: "pc.dsbot_run_status",
+        gate: ToolGate::RequiresAllowActionsAndDsbotAuto,
+        reversibility: ReversibilityClass::ReadOnly,
+        read_only_hint: true,
+        destructive_hint: false,
+        open_world_hint: false,
+        boundary_controls: "allow_actions + allow_dsbot_auto gates; loopback-only read-only run status with validated run_id and redacted errors",
+    },
+    ToolCoverageSpec {
+        name: "pc.dsbot_run_cancel",
+        gate: ToolGate::RequiresAllowActionsAndDsbotAuto,
+        reversibility: ReversibilityClass::ReversibleLocalState,
+        read_only_hint: false,
+        destructive_hint: false,
+        open_world_hint: false,
+        boundary_controls: "allow_actions + allow_dsbot_auto gates; loopback-only run cancel with validated run_id",
+    },
 ];
 
 #[cfg(test)]
@@ -333,13 +390,22 @@ mod tests {
             std::process::id()
         ));
         let cfg = Config {
+            allow_wide_read: false,
+            atomic_install_allowlist: crate::security::default_atomic_install_allowlist(),
+            sync_unit_allowlist: crate::security::default_sync_unit_allowlist(),
             bind: "127.0.0.1:8088".to_string(),
             token: "test-token-with-sufficient-length-32chars".to_string(),
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions,
             allow_danger_full_access,
             allow_agy_auto,
+            allow_dsbot_auto: false,
+            dsbot_api_port: crate::tools::dsbot::DEFAULT_DSBOT_API_PORT,
+            dsbot_api_token: None,
+            dsbot_bot_allowlist: crate::tools::dsbot::default_dsbot_bot_allowlist(),
+            dsbot_group_allowlist: crate::tools::dsbot::default_dsbot_group_allowlist(),
             max_concurrent_dsh_jobs: 4,
+            max_dsh_timeout_secs: 1800,
             max_concurrent_agy_jobs: 10,
             notify_on_job_finish: false,
             adb_model: String::new(),
@@ -359,6 +425,7 @@ mod tests {
             allow_actions: true,
             danger_full_access: DangerFullAccessPolicy::Allowed,
             allow_agy_auto: true,
+            allow_dsbot_auto: true,
         }
     }
 
@@ -428,6 +495,7 @@ mod tests {
             allow_actions: false,
             danger_full_access: DangerFullAccessPolicy::Disabled,
             allow_agy_auto: false,
+            allow_dsbot_auto: false,
         });
         let phase1_names: BTreeSet<&str> =
             phase1.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -444,7 +512,9 @@ mod tests {
                         spec.name
                     );
                 }
-                ToolGate::RequiresAllowActions | ToolGate::RequiresAllowActionsAndAgyAuto => {
+                ToolGate::RequiresAllowActions
+                | ToolGate::RequiresAllowActionsAndAgyAuto
+                | ToolGate::RequiresAllowActionsAndDsbotAuto => {
                     assert!(
                         !exposed,
                         "Gated tool {} must NOT be exposed in Phase 1",
@@ -500,7 +570,7 @@ mod tests {
             .iter()
             .filter(|s| s.reversibility == ReversibilityClass::DelegatedMutatingAgent)
             .collect();
-        assert_eq!(delegated.len(), 2);
+        assert_eq!(delegated.len(), 3);
 
         for spec in &delegated {
             assert!(
@@ -520,6 +590,7 @@ mod tests {
             allow_actions: true,
             danger_full_access: DangerFullAccessPolicy::Disabled,
             allow_agy_auto: false,
+            allow_dsbot_auto: false,
         });
         let dsh_def = default_phase2
             .iter()

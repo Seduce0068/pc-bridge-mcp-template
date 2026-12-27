@@ -35,8 +35,9 @@ fn test_phase1_excludes_and_blocks_open_url() {
         allow_actions: false,
         danger_full_access: DangerFullAccessPolicy::Disabled,
         allow_agy_auto: false,
+        allow_dsbot_auto: false,
     });
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     assert!(tools.iter().any(|t| t["name"] == "hub.claim_list"));
     assert!(tools.iter().all(|t| t["name"] != "hub.claim_acquire"));
     assert!(tools.iter().all(|t| t["name"] != "hub.claim_renew"));
@@ -52,6 +53,7 @@ fn test_phase1_excludes_and_blocks_open_url() {
         allow_actions: true,
         danger_full_access: DangerFullAccessPolicy::Disabled,
         allow_agy_auto: false,
+        allow_dsbot_auto: false,
     });
     assert!(action_tools.iter().any(|t| t["name"] == "pc.dsh_run_start"));
     assert!(
@@ -105,6 +107,7 @@ fn test_dsh_run_start_permission_mode_enum_reflects_danger_flag() {
             allow_actions: true,
             danger_full_access: DangerFullAccessPolicy::from_allowed(allow_danger_full_access),
             allow_agy_auto: false,
+            allow_dsbot_auto: false,
         });
         let tool = tools
             .iter()
@@ -308,5 +311,609 @@ fn test_dsh_ask_rejects_disallowed_model() {
     )
     .unwrap_err();
     assert!(err.contains("not in DSH catalog"), "got {err}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_wide_read_allows_outside_roots_but_blocks_sensitive_paths() {
+    let allowed = unique_temp_dir("pc-bridge-wide-allowed");
+    let outside = unique_temp_dir("pc-bridge-wide-outside");
+    fs::create_dir_all(&allowed).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let outside_file = outside.join("note.txt");
+    fs::write(&outside_file, "hello wide read\n").unwrap();
+    let secret_file = outside.join(".env");
+    fs::write(&secret_file, "SECRET=1\n").unwrap();
+    let gh_dir = outside.join(".config/gh");
+    fs::create_dir_all(&gh_dir).unwrap();
+    let gh_file = gh_dir.join("hosts.yml");
+    fs::write(&gh_file, "github.com: {}\n").unwrap();
+
+    let mut cfg = dummy_config(false);
+    cfg.allowed_roots = vec![fs::canonicalize(&allowed).unwrap()];
+    cfg.allow_wide_read = false;
+    assert!(pc_read_file(&json!({ "path": outside_file.display().to_string() }), &cfg).is_err());
+
+    cfg.allow_wide_read = true;
+    let ok = pc_read_file(&json!({ "path": outside_file.display().to_string() }), &cfg).unwrap();
+    assert!(ok.contains("hello wide read"));
+    assert!(pc_read_file(&json!({ "path": secret_file.display().to_string() }), &cfg).is_err());
+    assert!(pc_read_file(&json!({ "path": gh_file.display().to_string() }), &cfg).is_err());
+
+    let _ = fs::remove_dir_all(&allowed);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn test_validate_readonly_cmd_allowlist_and_blocks() {
+    let base = unique_temp_dir("pc-bridge-ro-cmd");
+    fs::create_dir_all(&base).unwrap();
+    let ok_file = base.join("ok.txt");
+    fs::write(&ok_file, "ok").unwrap();
+    let mut cfg = dummy_config(false);
+    cfg.allowed_roots = vec![fs::canonicalize(&base).unwrap()];
+
+    // systemctl strict allowlist
+    assert!(
+        validate_readonly_cmd(
+            "systemctl",
+            &[
+                "--user".into(),
+                "status".into(),
+                "pc-bridge-mcp.service".into()
+            ],
+            &cfg
+        )
+        .is_ok()
+    );
+    for bad in [
+        vec!["--us", "status", "pc-bridge-mcp.service"],
+        vec!["--user", "restart", "pc-bridge-mcp.service"],
+        vec!["--user", "status", "--hos=evil", "pc-bridge-mcp.service"],
+        vec!["--user", "status", "-Hhost", "pc-bridge-mcp.service"],
+        vec!["--user", "status", "--system", "sshd"],
+        vec!["status", "sshd"],
+    ] {
+        let v: Vec<String> = bad.into_iter().map(String::from).collect();
+        assert!(
+            validate_readonly_cmd("systemctl", &v, &cfg).is_err(),
+            "should reject {v:?}"
+        );
+    }
+
+    // journalctl strict allowlist
+    assert!(
+        validate_readonly_cmd(
+            "journalctl",
+            &[
+                "--user".into(),
+                "-u".into(),
+                "pc-bridge-mcp.service".into(),
+                "-n".into(),
+                "20".into()
+            ],
+            &cfg
+        )
+        .is_ok()
+    );
+    for bad in [
+        vec!["--user", "--flus"],
+        vec!["--user", "--rotat"],
+        vec!["--user", "--disk"],
+        vec!["--user", "-fn", "10"],
+        vec!["--user", "--system"],
+        vec!["--user", "--vacuum-time=1d"],
+    ] {
+        let v: Vec<String> = bad.into_iter().map(String::from).collect();
+        assert!(
+            validate_readonly_cmd("journalctl", &v, &cfg).is_err(),
+            "should reject {v:?}"
+        );
+    }
+
+    // curl strict loopback GET (userinfo & HEAD rejected, --disable --noproxy * injected)
+    let curl_ok = validate_readonly_cmd(
+        "curl",
+        &[
+            "-sS".into(),
+            "--max-time".into(),
+            "5".into(),
+            "http://127.0.0.1:8088/readyz".into(),
+        ],
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(&curl_ok[..3], &["--disable", "--noproxy", "*"]);
+    let userinfo_meta = format!(
+        "http://{}:8088@{}/latest/meta-data/",
+        "127.0.0.1", "169.254.169.254"
+    );
+    let userinfo_evil = format!("http://{}:8088@{}/", "127.0.0.1", "evil.example");
+    for bad in [
+        vec!["-sS", userinfo_evil.as_str()],
+        vec!["-sS", userinfo_meta.as_str()],
+        vec!["-sS", "http://127.0.0.1:+8088/readyz"],
+        vec!["-sS", "http://127.0.0.1:0/readyz"],
+        vec!["--max-time", "NaN", "http://127.0.0.1:8088/readyz"],
+        vec!["--max-time", "-1", "http://127.0.0.1:8088/readyz"],
+        vec!["--max-time", "999", "http://127.0.0.1:8088/readyz"],
+        vec!["-I", "http://127.0.0.1:8088/readyz"],
+        vec!["-X", "POST", "http://127.0.0.1:8088/readyz"],
+        vec!["https://example.com"],
+    ] {
+        let v: Vec<String> = bad.into_iter().map(String::from).collect();
+        assert!(
+            validate_readonly_cmd("curl", &v, &cfg).is_err(),
+            "should reject {v:?}"
+        );
+    }
+
+    // journalctl invalid values and path/scope bypasses
+    for bad in [
+        vec!["--user", "--lines=abc"],
+        vec!["--user", "--lines=0"],
+        vec!["--user", "--lines=9999"],
+        vec!["--user", "--unit="],
+        vec!["--user", "--file=/tmp/x"],
+        vec!["--user", "--directory=/tmp"],
+        vec!["--user", "--root=/"],
+    ] {
+        let v: Vec<String> = bad.into_iter().map(String::from).collect();
+        assert!(
+            validate_readonly_cmd("journalctl", &v, &cfg).is_err(),
+            "should reject {v:?}"
+        );
+    }
+
+    // ss/ps/ls dangerous flags, missing/relative path rejection & allowed_roots enforcement
+    assert!(validate_readonly_cmd("ss", &["-tulnp".into()], &cfg).is_ok());
+    assert!(validate_readonly_cmd("ss", &["-K".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("ss", &["-tK".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("ss", &["--kill".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("ps", &["-ef".into()], &cfg).is_ok());
+    assert!(validate_readonly_cmd("ps", &["eww".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("ps", &["--sort=;id".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("ls", &["-la".into(), base.display().to_string()], &cfg).is_ok());
+    assert!(validate_readonly_cmd("ls", &["-la".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("ls", &[".".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("sha256sum", &[], &cfg).is_err());
+    assert!(validate_readonly_cmd("stat", &["relative.txt".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("df", &[".".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("ls", &["-R".into(), base.display().to_string()], &cfg).is_err());
+    assert!(validate_readonly_cmd("ls", &["/etc".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("ls", &["/home/user/.ssh".into()], &cfg).is_err());
+    assert!(validate_readonly_cmd("rm", &["-rf".into(), "/tmp/x".into()], &cfg).is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_sha256_hex_nist_vectors() {
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+#[test]
+fn test_wide_read_symmetry_and_dsh_isolation() {
+    let allowed = unique_temp_dir("pc-bridge-wide-sym-allowed");
+    let outside = unique_temp_dir("pc-bridge-wide-sym-outside");
+    fs::create_dir_all(&allowed).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let note = outside.join("note.txt");
+    fs::write(&note, "outside-ok\n").unwrap();
+    let kube_dir = outside.join(".kube");
+    fs::create_dir_all(&kube_dir).unwrap();
+    let kube_cfg = kube_dir.join("config");
+    fs::write(&kube_cfg, "apiVersion: v1\n").unwrap();
+    #[cfg(unix)]
+    {
+        let link_secret = outside.join("link-kube");
+        std::os::unix::fs::symlink(&kube_cfg, &link_secret).unwrap();
+    }
+
+    let mut cfg = dummy_config(true);
+    cfg.allowed_roots = vec![fs::canonicalize(&allowed).unwrap()];
+    cfg.allow_wide_read = true;
+
+    // list_dir, read_file, and readonly cmd all allow outside non-sensitive paths,
+    // while list_dir hides sensitive entries and symlinks pointing to sensitive targets.
+    let list_res = pc_list_dir(&json!({ "path": outside.display().to_string() }), &cfg).unwrap();
+    assert!(list_res.contains("note.txt"), "got {list_res}");
+    assert!(!list_res.contains(".kube"), "got {list_res}");
+    assert!(!list_res.contains("link-kube"), "got {list_res}");
+    assert!(validate_readonly_cmd("stat", &[note.display().to_string()], &cfg).is_ok());
+    assert!(validate_readonly_cmd("stat", &[kube_cfg.display().to_string()], &cfg).is_err());
+
+    // DSH tools (pc.dsh_ask and read-only pc.dsh_run_start) MUST remain confined to allowed_roots
+    // even when allow_wide_read=true so child DSH processes cannot bypass sensitive-path blocks.
+    let ask_err = pc_dsh_ask(
+        &json!({ "prompt": "hi", "cwd": outside.display().to_string() }),
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(ask_err.contains("outside allowed roots"), "got {ask_err}");
+
+    let run_err = crate::dsh_jobs::dsh_run_start(
+        &json!({
+            "prompt": "hi",
+            "cwd": outside.display().to_string(),
+            "permission_mode": "read-only"
+        }),
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(run_err.contains("outside allowed roots"), "got {run_err}");
+
+    let add_dir_err = crate::dsh_jobs::dsh_run_start(
+        &json!({
+            "prompt": "hi",
+            "cwd": allowed.display().to_string(),
+            "add_dirs": [outside.display().to_string()],
+            "permission_mode": "read-only"
+        }),
+        &cfg,
+    )
+    .unwrap_err();
+    assert!(
+        add_dir_err.contains("outside allowed roots"),
+        "got {add_dir_err}"
+    );
+
+    let _ = fs::remove_dir_all(&allowed);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_atomic_install_into_dirs_backs_up_replaces_and_rejects_symlinks() {
+    let base = unique_temp_dir("pc-bridge-atomic-install");
+    let src_dir = base.join("src");
+    let bin_dir = base.join("bin");
+    let backup_dir = base.join("backups");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    let src = src_dir.join("policy-guard");
+    let dest = bin_dir.join("policy-guard");
+    fs::write(&dest, b"old-binary").unwrap();
+    fs::write(&src, b"new-binary").unwrap();
+
+    // First install backs up old-binary and verifies sha256
+    let res1 = atomic_install_into_dirs(&src, "policy-guard", &bin_dir, &backup_dir, None).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), b"new-binary");
+    let p1: Value = serde_json::from_str(&res1).unwrap();
+    let bk1 = p1
+        .get("backup")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    let sha = p1
+        .get("sha256")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(sha.len(), 64);
+    assert_eq!(fs::read(&bk1).unwrap(), b"old-binary");
+
+    // Second install in the same second creates a distinct backup path
+    fs::write(&src, b"newer-binary").unwrap();
+    let res2 = atomic_install_into_dirs(&src, "policy-guard", &bin_dir, &backup_dir, None).unwrap();
+    let p2: Value = serde_json::from_str(&res2).unwrap();
+    let bk2 = p2
+        .get("backup")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert_ne!(bk1, bk2);
+    assert_eq!(fs::read(&bk1).unwrap(), b"old-binary");
+    assert_eq!(fs::read(&bk2).unwrap(), b"new-binary");
+
+    // Expected sha256 match succeeds, while invalid format or mismatch is rejected without modifying dest
+    let expected_newer = sha256_hex(b"newer-binary");
+    assert!(
+        atomic_install_into_dirs(
+            &src,
+            "policy-guard",
+            &bin_dir,
+            &backup_dir,
+            Some(&expected_newer)
+        )
+        .is_ok()
+    );
+    assert!(
+        atomic_install_into_dirs(&src, "policy-guard", &bin_dir, &backup_dir, Some("not-hex"))
+            .is_err()
+    );
+    assert!(
+        atomic_install_into_dirs(
+            &src,
+            "policy-guard",
+            &bin_dir,
+            &backup_dir,
+            Some("0000000000000000000000000000000000000000000000000000000000000000")
+        )
+        .is_err()
+    );
+
+    // Concurrent installs create distinct backups without temp-file collisions
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let s = src_dir.join(format!("bin-{i}"));
+            fs::write(&s, format!("payload-{i}")).unwrap();
+            let bd = bin_dir.clone();
+            let bkd = backup_dir.clone();
+            std::thread::spawn(move || {
+                atomic_install_into_dirs(&s, "policy-guard", &bd, &bkd, None)
+            })
+        })
+        .collect();
+    for h in handles {
+        assert!(h.join().unwrap().is_ok());
+    }
+
+    // Symlink src, symlink dest, and symlink target dirs are rejected
+    #[cfg(unix)]
+    {
+        let link_src = src_dir.join("policy-guard-link");
+        std::os::unix::fs::symlink(&src, &link_src).unwrap();
+        assert!(
+            atomic_install_into_dirs(&link_src, "policy-guard", &bin_dir, &backup_dir, None)
+                .is_err()
+        );
+
+        let link_dest = bin_dir.join("policy-guard-sym");
+        std::os::unix::fs::symlink(&src, &link_dest).unwrap();
+        assert!(
+            atomic_install_into_dirs(&src, "policy-guard-sym", &bin_dir, &backup_dir, None)
+                .is_err()
+        );
+
+        let link_bin_dir = base.join("bin-symlink");
+        std::os::unix::fs::symlink(&bin_dir, &link_bin_dir).unwrap();
+        assert!(
+            atomic_install_into_dirs(&src, "policy-guard", &link_bin_dir, &backup_dir, None)
+                .is_err()
+        );
+    }
+
+    let mut cfg = dummy_config(false);
+    assert!(
+        pc_atomic_install_binary(
+            &json!({ "src": src.display().to_string(), "name": "policy-guard" }),
+            &cfg
+        )
+        .is_err()
+    );
+    cfg.allow_actions = true;
+    cfg.allowed_roots = vec![fs::canonicalize(&src_dir).unwrap()];
+    assert!(
+        pc_atomic_install_binary(
+            &json!({ "src": src.display().to_string(), "name": "arbitrary-bin" }),
+            &cfg
+        )
+        .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_sanitize_git_diff_redacts_sensitive_hunks_and_secrets() {
+    let raw = concat!(
+        "diff --git a/.env b/.env\n",
+        "--- a/.env\n",
+        "+++ b/.env\n",
+        "+API_KEY=supersecretvalue12345\n",
+        "\x1b[1mdiff --git a/safe.txt b/credentials.json\x1b[m\n",
+        "rename from safe.txt\n",
+        "rename to credentials.json\n",
+        "+-----BEGIN OPENSSH PRIVATE KEY-----\n",
+        "\x1b[1mdiff --cc credentials.json\x1b[m\n",
+        "@@@ -1,1 -1,1 +1,5 @@@\n",
+        "++<<<<<<< HEAD\n",
+        "++secret_main_payload\n",
+        "++=======\n",
+        "++secret_branch_payload\n",
+        "++>>>>>>> branch\n",
+        "diff --combined \"dir/.env\"\n",
+        "++COMBINED_SECRET=abc999\n",
+        "diff --git \"a/my dir/.env\" \"b/my dir/.env\"\n",
+        "+QUOTED_SECRET=xyz888\n",
+        "diff --git a/src/main.rs b/src/main.rs\n",
+        "--- a/src/main.rs\n",
+        "+++ b/src/main.rs\n",
+        "+let ok = 42;\n",
+    );
+    let cleaned = pc::sanitize_git_diff(std::path::Path::new("/tmp/repo"), raw);
+    assert!(cleaned.contains("[redacted sensitive diff]"));
+    assert!(!cleaned.contains("supersecretvalue12345"));
+    assert!(!cleaned.contains("BEGIN OPENSSH PRIVATE KEY"));
+    assert!(!cleaned.contains("secret_main_payload"));
+    assert!(!cleaned.contains("secret_branch_payload"));
+    assert!(!cleaned.contains("COMBINED_SECRET"));
+    assert!(!cleaned.contains("QUOTED_SECRET"));
+    assert!(!cleaned.contains("a/.env"));
+    assert!(!cleaned.contains("credentials.json"));
+    assert!(!cleaned.contains('\x1b'));
+    assert!(cleaned.contains("+let ok = 42;"));
+}
+
+#[test]
+fn test_sanitize_git_stat_redacts_sensitive_paths() {
+    let raw = concat!(
+        " .env             | 2 ++\n",
+        " safe.txt => .env | 0\n",
+        " src/main.rs      | 4 ++--\n",
+        " 3 files changed, 4 insertions(+), 2 deletions(-)\n",
+    );
+    let cleaned = pc::sanitize_git_stat(std::path::Path::new("/tmp/repo"), raw);
+    assert!(cleaned.contains("[redacted sensitive file]"));
+    assert!(!cleaned.contains(".env"));
+    assert!(cleaned.contains("src/main.rs"));
+    assert!(cleaned.contains("3 files changed"));
+}
+
+#[test]
+fn test_pc_git_diff_no_color_and_merge_conflict_redacts_sensitive_hunk() {
+    let base = std::env::temp_dir().join(format!(
+        "pc-bridge-git-diff-conflict-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let run_git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&base)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run_git(&["init", "-b", "main"]).status.success());
+    assert!(
+        run_git(&["config", "user.email", "test@example.com"])
+            .status
+            .success()
+    );
+    assert!(run_git(&["config", "user.name", "Tester"]).status.success());
+    assert!(run_git(&["config", "color.ui", "always"]).status.success());
+    assert!(
+        run_git(&["config", "color.diff", "always"])
+            .status
+            .success()
+    );
+
+    fs::write(base.join("credentials.json"), "base-secret-value\n").unwrap();
+    fs::write(base.join("notes.txt"), "hello\n").unwrap();
+    assert!(run_git(&["add", "."]).status.success());
+    assert!(run_git(&["commit", "-m", "base"]).status.success());
+
+    assert!(run_git(&["checkout", "-b", "other"]).status.success());
+    fs::write(
+        base.join("credentials.json"),
+        "other-branch-private-key-material\n",
+    )
+    .unwrap();
+    assert!(run_git(&["commit", "-am", "other"]).status.success());
+
+    assert!(run_git(&["checkout", "main"]).status.success());
+    fs::write(
+        base.join("credentials.json"),
+        "main-branch-private-key-material\n",
+    )
+    .unwrap();
+    assert!(run_git(&["commit", "-am", "main"]).status.success());
+
+    let merge = run_git(&["merge", "other"]);
+    assert!(
+        !merge.status.success(),
+        "expected merge conflict on credentials.json"
+    );
+    fs::write(base.join("notes.txt"), "hello\nworld\n").unwrap();
+
+    let mut cfg = dummy_config(false);
+    cfg.allowed_roots = vec![fs::canonicalize(&base).unwrap()];
+    let out = pc::pc_git_diff(
+        &json!({ "repo_path": base.display().to_string(), "staged": false }),
+        &cfg,
+    )
+    .unwrap();
+
+    assert!(
+        !out.contains('\x1b'),
+        "pc_git_diff must not emit ANSI escape sequences: {out}"
+    );
+    assert!(
+        out.contains("[redacted sensitive diff]"),
+        "expected sensitive diff redaction marker: {out}"
+    );
+    assert!(
+        !out.contains("main-branch-private-key-material")
+            && !out.contains("other-branch-private-key-material"),
+        "sensitive merge conflict hunk leaked: {out}"
+    );
+    assert!(
+        out.contains("+world"),
+        "non-sensitive diff should remain visible: {out}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_atomic_install_rejects_fifo_without_blocking() {
+    let base =
+        std::env::temp_dir().join(format!("pc-bridge-atomic-fifo-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src_dir = base.join("src");
+    let bin_dir = base.join("bin");
+    let backup_dir = base.join("backups");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&backup_dir).unwrap();
+
+    let fifo = src_dir.join("fifo-bin");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let fifo_c = fifo.clone();
+    let bin_c = bin_dir.clone();
+    let backup_c = backup_dir.clone();
+    std::thread::spawn(move || {
+        let res = pc::atomic_install_into_dirs(&fifo_c, "policy-guard", &bin_c, &backup_c, None);
+        let _ = tx.send(res);
+    });
+    let err = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("atomic_install blocked on src FIFO")
+        .unwrap_err();
+    assert!(
+        err.contains("regular file"),
+        "expected regular file rejection for src FIFO, got: {err}"
+    );
+
+    // Also verify dest FIFO rejection without blocking.
+    let reg_src = src_dir.join("regular-bin");
+    fs::write(&reg_src, b"#!/bin/sh\necho ok\n").unwrap();
+    let dest_fifo = bin_dir.join("policy-guard");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&dest_fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let reg_c = reg_src.clone();
+    let bin_c2 = bin_dir.clone();
+    let backup_c2 = backup_dir.clone();
+    std::thread::spawn(move || {
+        let res = pc::atomic_install_into_dirs(&reg_c, "policy-guard", &bin_c2, &backup_c2, None);
+        let _ = tx2.send(res);
+    });
+    let err2 = rx2
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("atomic_install blocked on dest FIFO")
+        .unwrap_err();
+    assert!(
+        err2.contains("non-regular destination"),
+        "expected non-regular destination rejection for dest FIFO, got: {err2}"
+    );
+
     let _ = fs::remove_dir_all(&base);
 }

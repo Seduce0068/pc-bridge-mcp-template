@@ -43,7 +43,7 @@ fn test_acquire_conflict_reenter_and_expiry() {
                 "resource_key": "issue:agents#42",
                 "holder": "gemini:s1",
                 "ttl_secs": 300,
-                "ref": "https://github.com/Seduce0068/agents/pull/42"
+                "ref": "https://github.com/<owner>/agents-template/pull/42"
             }),
             1000,
         )
@@ -118,7 +118,7 @@ fn test_reacquire_inherits_omitted_fields() {
             "ttl_secs": 300,
             "idempotency_key": "inherit-v1",
             "base_sha": "abcdef0123456789",
-            "ref": "https://github.com/Seduce0068/agents/pull/1"
+            "ref": "https://github.com/<owner>/agents-template/pull/1"
         }),
         7000,
     )
@@ -141,7 +141,7 @@ fn test_reacquire_inherits_omitted_fields() {
     assert_eq!(again["claim"]["base_sha"], "abcdef0123456789");
     assert_eq!(
         again["claim"]["ref"],
-        "https://github.com/Seduce0068/agents/pull/1"
+        "https://github.com/<owner>/agents-template/pull/1"
     );
     assert_eq!(again["claim"]["expires_at_unix_secs"], 7700);
     let _ = fs::remove_dir_all(root);
@@ -169,7 +169,7 @@ fn test_release_records_idempotency_and_prevents_rerun() {
                 "resource_key": "prompt:lock-design",
                 "holder": "dsh:job-9",
                 "outcome": "completed",
-                "result_ref": "https://github.com/Seduce0068/agents/pull/33",
+                "result_ref": "https://github.com/<owner>/agents-template/pull/33",
                 "result_sha": "2025050"
             }),
             2100,

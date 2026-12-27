@@ -1,0 +1,31 @@
+csp: "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+html_security:
+  has_inner_html: false
+  has_eval: false
+  has_external_asset_tag: false
+  restricts_pr_links_to_github_https: true
+  uses_text_content: true
+  registers_service_worker: true
+html_structure:
+  title: "DSH / Agy Jobs &amp; Leases"
+  headings:
+    - "Headless Jobs (DSH / Agy)"
+    - "Active Leases"
+    - "CI 進捗 (Seduce0068)"
+  data_filters:
+    - "all"
+    - "dsh"
+    - "agy"
+  pref_keys:
+    - "pc_bridge_jobs_ui_compact"
+    - "pc_bridge_jobs_ui_filter"
+    - "pc_bridge_jobs_ui_auto"
+pwa_manifest:
+  id: "/jobs/"
+  name: "DSH / Agy Jobs & Leases"
+  start_url: "/jobs/"
+  scope: "/jobs/"
+  display: "standalone"
+  icon_sizes: ["192x192", "512x512"]
+service_worker:
+  guards_get_non_navigate: true

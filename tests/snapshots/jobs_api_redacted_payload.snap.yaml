@@ -1,0 +1,20 @@
+version: "0.2.0"
+has_git_sha: true
+jobs_summary:
+  running_count: 1
+  reserved_slots: 0
+jobs:
+  - job_id: "dsh-1700000000-1"
+    harness: "dsh"
+    status: "running"
+    prompt_summary: "Review PR with token [REDACTED]"
+    stdout: "Authorization: Bearer [REDACTED]\nstatus=ok"
+    error: null
+  - job_id: "agy-1700000001-2"
+    harness: "agy"
+    status: "failed"
+    prompt_summary: "Audit config"
+    stdout: "done"
+    error: "rejected [REDACTED]"
+claims_summary:
+  active_count: 0

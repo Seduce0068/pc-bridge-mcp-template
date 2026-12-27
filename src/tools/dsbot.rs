@@ -209,7 +209,7 @@ pub fn pc_dsbot_run_start(args: &Value, config: &Config) -> Result<String, Strin
 
     let path = if target_type == "bot" {
         let mode = match args.get("mode") {
-            None | Some(Value::Null) => "task",
+            None | Some(Value::Null) => "chat",
             Some(Value::String(m)) if matches!(m.as_str(), "chat" | "task") => m.as_str(),
             _ => return Err("invalid mode: must be 'chat' or 'task'".to_string()),
         };
@@ -657,7 +657,6 @@ mod tests {
                 "target_type": "bot",
                 "target": "local-builder",
                 "text": "check localhost:3000",
-                "mode": "task",
                 "title": "UI check",
                 "idempotency_key": "idem-001",
                 "notify_route": "ui-check"
@@ -671,6 +670,7 @@ mod tests {
         assert!(req.contains("Authorization: Bearer dsb_live_test_secret_token_123456\r\n"));
         assert!(req.contains("Idempotency-Key: idem-001\r\n"));
         assert!(req.contains("UI-CHECK"));
+        assert!(req.contains("\"mode\":\"chat\""));
 
         let out: Value = serde_json::from_str(&out_str).unwrap();
         assert_eq!(out["status_code"], 202);

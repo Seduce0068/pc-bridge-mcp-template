@@ -51,7 +51,7 @@ fn parse_pc_done_and_ci_watch_args() {
     let mg = parse_args(&[
         "merge-watch".into(),
         "--repo".into(),
-        "example-org/agent-hub".into(),
+        "<owner>/agent-hub".into(),
         "--pr".into(),
         "72".into(),
         "--route".into(),
@@ -62,7 +62,7 @@ fn parse_pc_done_and_ci_watch_args() {
     assert_eq!(
         mg,
         Subcommand::MergeWatch {
-            repo: "example-org/agent-hub".into(),
+            repo: "<owner>/agent-hub".into(),
             pr: "72".into(),
             interval_secs: DEFAULT_CI_INTERVAL_SECS,
             timeout_secs: DEFAULT_CI_TIMEOUT_SECS,
@@ -138,16 +138,16 @@ fn builds_sanitized_structured_notification_email() {
         "merge-72-1",
         "merged",
         Some(0),
-        "example-org/agent-hub",
+        "<owner>/agent-hub",
         "#72",
-        "PR example-org/agent-hub#72 merged",
+        "PR <owner>/agent-hub#72 merged",
         Some("audit"),
         "user@example.com",
     )
     .expect("build routed merge email");
     assert_eq!(
         routed.subject,
-        "[MERGE-DONE] MERGE merged example-org/agent-hub#72 [ROUTE:AUDIT]"
+        "[MERGE-DONE] MERGE merged <owner>/agent-hub#72 [ROUTE:AUDIT]"
     );
     assert_eq!(routed.body.lines().count(), 6);
 }

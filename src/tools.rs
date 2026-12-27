@@ -515,7 +515,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                         "target_type": { "type": "string", "enum": ["bot", "group"] },
                         "target": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Allowlisted Bot name (e.g. local-builder, hub-librarian) or Group name (e.g. dev-office); vault-keeper is unconditionally forbidden" },
                         "text": { "type": "string", "minLength": 1, "maxLength": 16000 },
-                        "mode": { "type": "string", "enum": ["chat", "task"], "default": "task", "description": "Only applies when target_type is 'bot'" },
+                        "mode": { "type": "string", "enum": ["chat", "task"], "default": "chat", "description": "Only applies when target_type is 'bot' (DS Bot v0.4.15+ retired 'task' in favor of 'chat')" },
                         "title": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Optional task title when target_type is 'bot'" },
                         "mentions": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 }, "description": "Optional allowlisted Bot names to mention when target_type is 'group'" },
                         "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },

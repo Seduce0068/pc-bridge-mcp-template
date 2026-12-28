@@ -1,8 +1,9 @@
 //! 読み取り専用の DSH / Agy ジョブ進捗・Lease 監視ビューア（`GET /jobs/` および `GET /jobs/api`）。
 //!
 //! 外部 CDN 依存ゼロ・`.innerHTML` ゼロ（DOM API + `textContent` のみ）・厳格 CSP で構成し、
-//! Passkey 認証付きリバースプロキシ（Caddy `forward_auth`）経由でスマホ・PC から
-//! リアルタイムに進捗とマスク済みログを確認できるようにする。
+//! Passkey 認証付きリバースプロキシ（Caddy `forward_auth`）が `/jobs*` ルートに
+//! 読み取り専用トークン（`PC_BRIDGE_JOBS_TOKEN` → `X-Jobs-Token`）を注入して
+//! スマホ・PC からリアルタイムに進捗とマスク済みログを確認できるようにする。
 
 use crate::security::{Config, redact_known_secrets};
 use serde_json::{Value, json};

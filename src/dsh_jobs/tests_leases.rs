@@ -46,6 +46,7 @@ fn test_allow_actions_false_blocks_all_dsh_run_tools() {
     let cfg = Config {
         bind: "127.0.0.1:8088".to_string(),
         token: "tok".to_string(),
+        jobs_token: None,
         allowed_roots: vec![PathBuf::from("/tmp")],
         allow_actions: false,
         allow_danger_full_access: false,

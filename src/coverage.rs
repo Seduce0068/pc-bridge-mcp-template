@@ -395,6 +395,7 @@ mod tests {
             sync_unit_allowlist: crate::security::default_sync_unit_allowlist(),
             bind: "127.0.0.1:8088".to_string(),
             token: "test-token-with-sufficient-length-32chars".to_string(),
+            jobs_token: None,
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions,
             allow_danger_full_access,

@@ -56,6 +56,7 @@ impl ToolPolicy {
 pub struct Config {
     pub bind: String,
     pub token: String,
+    pub jobs_token: Option<String>,
     pub allowed_roots: Vec<PathBuf>,
     pub allow_actions: bool,
     pub allow_danger_full_access: bool,
@@ -185,6 +186,31 @@ impl Config {
 
         validate_bridge_token(&token)?;
 
+        let jobs_token = if let Ok(path) = env::var("PC_BRIDGE_JOBS_TOKEN_FILE")
+            && !path.trim().is_empty()
+        {
+            let resolved = resolve_token_file_path(&path, &home);
+            let raw = fs::read_to_string(&resolved)
+                .map_err(|e| {
+                    format!(
+                        "failed to read PC_BRIDGE_JOBS_TOKEN_FILE ({}): {e}",
+                        resolved.display()
+                    )
+                })?
+                .trim()
+                .to_string();
+            validate_jobs_token(&raw, &token)?;
+            Some(raw)
+        } else if let Ok(val) = env::var("PC_BRIDGE_JOBS_TOKEN")
+            && !val.trim().is_empty()
+        {
+            let raw = val.trim().to_string();
+            validate_jobs_token(&raw, &token)?;
+            Some(raw)
+        } else {
+            None
+        };
+
         let raw_roots: Vec<PathBuf> = match env::var("PC_BRIDGE_ALLOWED_ROOTS") {
             Ok(val) if !val.trim().is_empty() => val
                 .split(':')
@@ -307,6 +333,7 @@ impl Config {
         Ok(Self {
             bind,
             token,
+            jobs_token,
             allowed_roots,
             allow_actions,
             allow_danger_full_access,
@@ -350,11 +377,12 @@ impl Config {
     /// Non-secret single-line startup summary for operational logs.
     pub fn startup_banner(&self) -> String {
         format!(
-            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, allow_dsbot_auto={}, dsbot_port={}, dsbot_token_configured={}, dsbot_bot_allowlist=[{}], dsbot_group_allowlist=[{}], allow_wide_read={}, atomic_install_allowlist=[{}], sync_unit_allowlist=[{}], max_concurrent_dsh_jobs={}, max_concurrent_agy_jobs={}, ntfy_configured={})",
+            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, jobs_token_configured={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, allow_dsbot_auto={}, dsbot_port={}, dsbot_token_configured={}, dsbot_bot_allowlist=[{}], dsbot_group_allowlist=[{}], allow_wide_read={}, atomic_install_allowlist=[{}], sync_unit_allowlist=[{}], max_concurrent_dsh_jobs={}, max_concurrent_agy_jobs={}, ntfy_configured={})",
             env!("CARGO_PKG_VERSION"),
             env!("PC_BRIDGE_GIT_SHA"),
             self.bind,
             self.allowed_roots.len(),
+            self.jobs_token.is_some(),
             self.allow_actions,
             self.allow_danger_full_access,
             self.allow_agy_auto,
@@ -387,6 +415,7 @@ impl Config {
         Self {
             bind: "127.0.0.1:8088".to_string(),
             token: "test-token".to_string(),
+            jobs_token: None,
             allowed_roots: vec![PathBuf::from("/tmp")],
             allow_actions: false,
             allow_danger_full_access: false,
@@ -619,6 +648,27 @@ fn validate_bridge_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn validate_jobs_token(jobs_token: &str, bridge_token: &str) -> Result<(), String> {
+    if jobs_token.is_empty() {
+        return Err("PC_BRIDGE_JOBS_TOKEN must not be empty".to_string());
+    }
+    if jobs_token.len() < MIN_BRIDGE_TOKEN_LEN {
+        return Err(format!(
+            "PC_BRIDGE_JOBS_TOKEN must be at least {MIN_BRIDGE_TOKEN_LEN} characters"
+        ));
+    }
+    if jobs_token.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("PC_BRIDGE_JOBS_TOKEN contains invalid control characters".to_string());
+    }
+    if constant_time_eq(jobs_token.as_bytes(), bridge_token.as_bytes()) {
+        return Err(
+            "PC_BRIDGE_JOBS_TOKEN must differ from PC_BRIDGE_TOKEN to preserve read-only privilege separation"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub fn validate_dsbot_api_token(token: &str) -> Result<(), String> {
     if token.is_empty() {
         return Err("PC_BRIDGE_DSBOT_API_TOKEN must not be empty".to_string());
@@ -650,6 +700,11 @@ pub fn redact_known_secrets(input: &str, config: &Config) -> String {
     if config.token.len() >= MIN_BRIDGE_TOKEN_LEN {
         out = out.replace(&config.token, "[REDACTED]");
     }
+    if let Some(jobs_tok) = config.jobs_token.as_deref()
+        && jobs_tok.len() >= MIN_BRIDGE_TOKEN_LEN
+    {
+        out = out.replace(jobs_tok, "[REDACTED]");
+    }
     if let Some(dsbot_tok) = config.dsbot_api_token.as_deref()
         && dsbot_tok.len() >= MIN_BRIDGE_TOKEN_LEN
     {
@@ -677,6 +732,7 @@ pub fn redact_secrets(input: &str, config: &Config) -> String {
         "bearer ",
         "basic ",
         "x-bridge-token:",
+        "x-jobs-token:",
         "x-api-key:",
         "token=",
         "api_key=",

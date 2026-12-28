@@ -563,3 +563,34 @@ fn test_redact_secrets_masks_bare_provider_keys_without_corrupting_words() {
     assert!(masked.contains("risk-assessment"), "masked={masked}");
     assert!(masked.contains("task-name"), "masked={masked}");
 }
+
+#[test]
+fn test_validate_jobs_token_enforces_length_control_chars_and_separation() {
+    assert!(validate_jobs_token("jobs-readonly-9999", "bridge-full-9999").is_ok());
+    assert!(validate_jobs_token("", "bridge-full-9999").is_err());
+    assert!(validate_jobs_token("short", "bridge-full-9999").is_err());
+    assert!(validate_jobs_token("jobs-token\r\ninject", "bridge-full-9999").is_err());
+    let same_err = validate_jobs_token("bridge-full-9999", "bridge-full-9999").unwrap_err();
+    assert!(same_err.contains("must differ"), "err={same_err}");
+}
+
+#[test]
+fn test_jobs_token_is_scrubbed_and_redacted() {
+    assert!(is_bridge_secret_env_key("PC_BRIDGE_JOBS_TOKEN"));
+    assert!(is_bridge_secret_env_key("PC_BRIDGE_JOBS_TOKEN_FILE"));
+
+    let cfg = Config {
+        token: "bridge-full-secret-99".to_string(),
+        jobs_token: Some("jobs-readonly-secret-88".to_string()),
+        ..Config::test_default()
+    };
+    let raw = "leak jobs-readonly-secret-88 and X-Jobs-Token: another-val-123";
+    let masked_known = redact_known_secrets(raw, &cfg);
+    assert!(!masked_known.contains("jobs-readonly-secret-88"));
+    assert!(masked_known.contains("[REDACTED]"));
+
+    let masked_all = redact_secrets(raw, &cfg);
+    assert!(!masked_all.contains("jobs-readonly-secret-88"));
+    assert!(!masked_all.contains("another-val-123"));
+    assert!(masked_all.contains("X-Jobs-Token: [REDACTED]"));
+}

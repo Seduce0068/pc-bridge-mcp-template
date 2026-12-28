@@ -3,7 +3,7 @@
 Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
 （Rust, std + serde_json + Unix 限定 signal-hook, `#![forbid(unsafe_code)]`）。
 
-> 同期元: `Seduce0068/pc-bridge-mcp`（コミット `2d7b773`、最終同期日: 2026-12-28）
+> 非公開 upstream と同期（最終同期日: 2026-12-28）
 
 ## 構成
 

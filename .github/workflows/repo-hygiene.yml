@@ -1,0 +1,21 @@
+name: repo-hygiene
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-hygiene-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    uses: Seduce0068/workflows/.github/workflows/repo-hygiene.yml@1f414990afb6a3fdc2c790806e87bce5770d1dc2 # v1
+    with:
+      enable_secret_gates: false
+      enable_lint_gates: true
+      enable_pr_harness_guard: false
+      lint_mode: diff
+      runner: ubuntu-26.04

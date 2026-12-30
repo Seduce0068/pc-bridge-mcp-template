@@ -2,7 +2,7 @@
 name = "pc-bridge-mcp"
 version = "0.2.0"
 edition = "2024"
-license = "AGPL-3.0-or-later"
+license = "MIT"
 description = "Read-first local PC & Android (ADB/HA) Streamable HTTP MCP server"
 default-run = "pc-bridge-mcp"
 

@@ -475,6 +475,7 @@ fn save_store_rejects_oversized_payload() {
                 base_sha: None,
                 worktree: None,
                 reference: Some(big_ref.clone()),
+                ancestor_hashes: Vec::new(),
             },
         );
     }
@@ -611,6 +612,7 @@ fn active_claim_limit_and_history_cap_are_enforced() {
                 base_sha: None,
                 worktree: None,
                 reference: None,
+                ancestor_hashes: Vec::new(),
             },
         );
     }

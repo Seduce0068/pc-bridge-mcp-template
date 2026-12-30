@@ -411,7 +411,7 @@ fn test_validate_readonly_cmd_allowlist_and_blocks() {
         );
     }
 
-    // curl strict loopback GET (userinfo & HEAD rejected, --disable --noproxy * injected)
+    // curl strict loopback GET (port/path allowlist, userinfo & HEAD rejected, --disable --noproxy * --globoff injected)
     let curl_ok = validate_readonly_cmd(
         "curl",
         &[
@@ -423,7 +423,20 @@ fn test_validate_readonly_cmd_allowlist_and_blocks() {
         &cfg,
     )
     .unwrap();
-    assert_eq!(&curl_ok[..3], &["--disable", "--noproxy", "*"]);
+    assert_eq!(&curl_ok[..4], &["--disable", "--noproxy", "*", "--globoff"]);
+    for allowed_url in [
+        "http://127.0.0.1:8088/healthz",
+        "http://127.0.0.1:8088/readyz",
+        "http://127.0.0.1:14490/__health",
+        "http://127.0.0.1:14491/__health",
+        "http://127.0.0.1:14181/ping",
+        "http://127.0.0.1:14183/ping",
+    ] {
+        assert!(
+            validate_readonly_cmd("curl", &["-sS".into(), allowed_url.into()], &cfg).is_ok(),
+            "should allow default health endpoint {allowed_url}"
+        );
+    }
     let userinfo_meta = format!(
         "http://{}:8088@{}/latest/meta-data/",
         "127.0.0.1", "169.254.169.254"
@@ -434,6 +447,17 @@ fn test_validate_readonly_cmd_allowlist_and_blocks() {
         vec!["-sS", userinfo_meta.as_str()],
         vec!["-sS", "http://127.0.0.1:+8088/readyz"],
         vec!["-sS", "http://127.0.0.1:0/readyz"],
+        vec!["-sS", "http://127.0.0.1:49374/"],
+        vec!["-sS", "http://127.0.0.1:14111/api/users"],
+        vec!["-sS", "http://127.0.0.1:29484/search?q=test"],
+        vec!["-sS", "http://127.0.0.1/healthz"],
+        vec!["-sS", "http://127.0.0.1:8088/jobs/api"],
+        vec!["-sS", "http://127.0.0.1:8088/mcp"],
+        vec!["-sS", "http://127.0.0.1:8088/healthz_admin"],
+        vec!["-sS", "http://127.0.0.1:8088/healthz/../jobs/api"],
+        vec!["-sS", "http://127.0.0.1:8088/healthz/%2e%2e/jobs/api"],
+        vec!["-sS", "http://127.0.0.1:8088/{healthz,jobs/api}"],
+        vec!["-sS", "http://127.0.0.1:8088//healthz"],
         vec!["--max-time", "NaN", "http://127.0.0.1:8088/readyz"],
         vec!["--max-time", "-1", "http://127.0.0.1:8088/readyz"],
         vec!["--max-time", "999", "http://127.0.0.1:8088/readyz"],
@@ -447,6 +471,47 @@ fn test_validate_readonly_cmd_allowlist_and_blocks() {
             "should reject {v:?}"
         );
     }
+
+    // Empty readonly_curl_allowlist fails closed even for default health endpoints.
+    let mut closed_cfg = cfg.clone();
+    closed_cfg.readonly_curl_allowlist = Vec::new();
+    assert!(
+        validate_readonly_cmd(
+            "curl",
+            &["-sS".into(), "http://127.0.0.1:8088/readyz".into()],
+            &closed_cfg
+        )
+        .is_err()
+    );
+    assert!(crate::security::parse_readonly_curl_allowlist(Some("")).is_empty());
+    assert!(
+        crate::security::parse_readonly_curl_allowlist(Some(
+            "0:/healthz,bad,8088:no-slash,8088:/a/../b"
+        ))
+        .is_empty()
+    );
+    let custom_rules = crate::security::parse_readonly_curl_allowlist(Some(
+        "19000:/status, 19000:/status, invalid",
+    ));
+    assert_eq!(custom_rules.len(), 1);
+    let mut custom_cfg = cfg.clone();
+    custom_cfg.readonly_curl_allowlist = custom_rules;
+    assert!(
+        validate_readonly_cmd(
+            "curl",
+            &["-sS".into(), "http://127.0.0.1:19000/status".into()],
+            &custom_cfg
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_readonly_cmd(
+            "curl",
+            &["-sS".into(), "http://127.0.0.1:8088/readyz".into()],
+            &custom_cfg
+        )
+        .is_err()
+    );
 
     // journalctl invalid values and path/scope bypasses
     for bad in [

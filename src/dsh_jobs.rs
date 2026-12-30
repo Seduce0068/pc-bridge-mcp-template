@@ -224,6 +224,7 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Res
         "error": redacted_error,
         "failure_category": st.failure_category,
         "failure_detail": st.failure_detail,
+        "lease_warning": st.lease_warning,
         "stdout": redacted_stdout,
         "stderr": redacted_stderr,
         "stdout_bytes": stdout_bytes,
@@ -304,6 +305,7 @@ fn dsh_run_status_in_registry(
                 "error": redacted_error,
                 "failure_category": st.failure_category,
                 "failure_detail": st.failure_detail,
+                "lease_warning": st.lease_warning,
                 "stdout_bytes": stdout_bytes,
                 "stderr_bytes": stderr_bytes,
                 "stdout_total_bytes": stdout_total,
@@ -411,6 +413,108 @@ fn jobs_snapshot_json_from_registries(
 
 pub(crate) fn jobs_snapshot_json(config: &Config, tail_bytes: usize) -> String {
     jobs_snapshot_json_from_registries(global_registry(), agy_registry(), config, tail_bytes)
+}
+
+pub(crate) const DEFAULT_JOBS_LOG_TAIL_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobLogError {
+    InvalidId,
+    NotFound,
+    Unavailable,
+}
+
+fn is_valid_jobs_log_job_id(job_id: &str) -> bool {
+    !job_id.is_empty()
+        && job_id.len() <= 64
+        && job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn parse_jobs_log_query_job_id(query: &str) -> Result<&str, JobLogError> {
+    if query.is_empty() {
+        return Err(JobLogError::InvalidId);
+    }
+    let mut found: Option<&str> = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(JobLogError::InvalidId);
+        };
+        if key != "id" || found.is_some() {
+            return Err(JobLogError::InvalidId);
+        }
+        found = Some(value);
+    }
+    let job_id = found.ok_or(JobLogError::InvalidId)?;
+    if !is_valid_jobs_log_job_id(job_id) {
+        return Err(JobLogError::InvalidId);
+    }
+    Ok(job_id)
+}
+
+fn find_job_by_id(job_id: &str) -> Option<Arc<JobRecord>> {
+    let dsh = global_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.find(job_id));
+    if dsh.is_some() {
+        return dsh;
+    }
+    agy_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.find(job_id))
+}
+
+fn format_job_log(job: &JobRecord, tail_bytes: usize, config: &Config) -> Result<String, String> {
+    let st = job
+        .state
+        .lock()
+        .map_err(|_| "job state lock poisoned".to_string())?;
+    let (stdout, stdout_truncated, stdout_bytes, stdout_total, stdout_dropped) = job
+        .stdout
+        .lock()
+        .map(|b| {
+            let (s, trunc) = b.tail_utf8(tail_bytes);
+            (s, trunc, b.bytes.len(), b.total_bytes, b.dropped_bytes)
+        })
+        .unwrap_or_else(|_| (String::new(), false, 0, 0, 0));
+    let (stderr, stderr_truncated, stderr_bytes, stderr_total, stderr_dropped) = job
+        .stderr
+        .lock()
+        .map(|b| {
+            let (s, trunc) = b.tail_utf8(tail_bytes);
+            (s, trunc, b.bytes.len(), b.total_bytes, b.dropped_bytes)
+        })
+        .unwrap_or_else(|_| (String::new(), false, 0, 0, 0));
+
+    let redacted_stdout = redact_known_secrets(&stdout, config);
+    let redacted_stderr = redact_known_secrets(&stderr, config);
+    Ok(json!({
+        "job_id": job.id,
+        "harness": job.harness,
+        "status": st.status.as_str(),
+        "elapsed_secs": job.elapsed_secs(&st),
+        "stdout": redacted_stdout,
+        "stderr": redacted_stderr,
+        "stdout_truncated": stdout_truncated,
+        "stderr_truncated": stderr_truncated,
+        "stdout_bytes": stdout_bytes,
+        "stderr_bytes": stderr_bytes,
+        "stdout_total_bytes": stdout_total,
+        "stderr_total_bytes": stderr_total,
+        "stdout_dropped_bytes": stdout_dropped,
+        "stderr_dropped_bytes": stderr_dropped,
+        "tail_bytes_applied": tail_bytes,
+    })
+    .to_string())
+}
+
+pub(crate) fn jobs_log_json(config: &Config, query: &str) -> Result<String, JobLogError> {
+    let job_id = parse_jobs_log_query_job_id(query)?;
+    let job = find_job_by_id(job_id).ok_or(JobLogError::NotFound)?;
+    format_job_log(&job, DEFAULT_JOBS_LOG_TAIL_BYTES, config).map_err(|_| JobLogError::Unavailable)
 }
 
 pub fn dsh_run_status(args: &Value, config: &Config) -> Result<String, String> {
@@ -562,3 +666,5 @@ mod tests;
 mod tests_jobs_ui;
 #[cfg(test)]
 mod tests_leases;
+#[cfg(test)]
+mod tests_leases_overlap;

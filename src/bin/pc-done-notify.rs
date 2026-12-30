@@ -518,7 +518,11 @@ fn spawn_pipe_drain_with_meta<R: Read + Send + 'static>(
         let mut chunk = [0u8; 4096];
         loop {
             match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(_) => {
+                    truncated = true;
+                    break;
+                }
                 Ok(n) => {
                     if max_keep_bytes == 0 {
                         truncated = true;
@@ -1240,13 +1244,18 @@ fn redact_secret_tokens(raw: &str) -> String {
         if redact_next {
             out.push("[REDACTED]");
             // Keep redacting if this word is an auth scheme (e.g. `Authorization: Bearer <token>`)
-            redact_next = matches!(trimmed_lower, "bearer" | "basic" | "token");
+            redact_next = matches!(
+                trimmed_lower,
+                "bearer" | "basic" | "token" | "digest" | "negotiate"
+            );
             continue;
         }
         if matches!(
             trimmed_lower,
             "bearer"
                 | "basic"
+                | "digest"
+                | "negotiate"
                 | "authorization:"
                 | "proxy-authorization:"
                 | "x-api-key:"

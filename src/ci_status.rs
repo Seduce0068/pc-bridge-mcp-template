@@ -17,7 +17,8 @@ use crate::dsh_models::current_unix_secs;
 use crate::proc::{run_command_with_timeout, run_command_with_timeout_env};
 use crate::security::{Config, redact_known_secrets, redact_secrets};
 use serde_json::{Value, json};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const CI_OWNER: &str = "Seduce0068";
@@ -74,6 +75,7 @@ struct CiCacheData {
 struct CiCacheState {
     fetch_lock: Mutex<()>,
     cache: Mutex<CiCacheData>,
+    refresh_in_flight: AtomicBool,
 }
 
 impl CiCacheState {
@@ -81,13 +83,14 @@ impl CiCacheState {
         Self {
             fetch_lock: Mutex::new(()),
             cache: Mutex::new(CiCacheData::default()),
+            refresh_in_flight: AtomicBool::new(false),
         }
     }
 }
 
-fn global_ci_cache() -> &'static CiCacheState {
-    static STATE: OnceLock<CiCacheState> = OnceLock::new();
-    STATE.get_or_init(CiCacheState::new)
+fn global_ci_cache() -> Arc<CiCacheState> {
+    static STATE: OnceLock<Arc<CiCacheState>> = OnceLock::new();
+    Arc::clone(STATE.get_or_init(|| Arc::new(CiCacheState::new())))
 }
 
 fn is_safe_github_url(url: &str) -> bool {
@@ -685,17 +688,114 @@ fn try_serve_from_snapshot(snap: &CiCacheData, now: Instant) -> Option<Value> {
     None
 }
 
-fn read_cached_ci(
-    state: &CiCacheState,
-    now_fn: impl Fn() -> Instant,
-    unix_fn: impl Fn() -> u64,
-    fetcher: impl FnOnce() -> Result<Vec<CiPrItem>, String>,
-) -> Value {
+type CiRefreshTask = Box<dyn FnOnce() + Send>;
+
+struct RefreshFlightGuard(Arc<CiCacheState>);
+
+impl Drop for RefreshFlightGuard {
+    fn drop(&mut self) {
+        self.0.refresh_in_flight.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_ci_refresh_thread(task: CiRefreshTask) -> bool {
+    std::thread::Builder::new()
+        .name("ci-status-refresh".to_string())
+        .spawn(task)
+        .is_ok()
+}
+
+fn read_cached_ci<N, U, F, S>(
+    state: &Arc<CiCacheState>,
+    now_fn: N,
+    unix_fn: U,
+    fetcher: F,
+    spawner: S,
+) -> Value
+where
+    N: Fn() -> Instant + Send + Sync + 'static,
+    U: Fn() -> u64 + Send + Sync + 'static,
+    F: Fn() -> Result<Vec<CiPrItem>, String> + Send + Sync + 'static,
+    S: Fn(CiRefreshTask) -> bool,
+{
+    let fetcher = Arc::new(fetcher);
+    let now_fn = Arc::new(now_fn);
+    let unix_fn = Arc::new(unix_fn);
+
+    let serve_stale_while_refresh = |snapshot: &CiCacheData, now: Instant| -> Option<Value> {
+        let ok = snapshot.last_success.as_ref()?;
+        let age = now.saturating_duration_since(ok.fetched_at).as_secs();
+        if age < CI_CACHE_TTL_SECS {
+            return None;
+        }
+        if let Some(last_attempt) = snapshot.last_attempt_at
+            && now.saturating_duration_since(last_attempt).as_secs() < CI_MIN_REFRESH_INTERVAL_SECS
+        {
+            return None;
+        }
+
+        let payload = build_ci_payload(
+            CiPayloadMeta {
+                ok: true,
+                source: "stale_cache",
+                cached: true,
+                stale: true,
+                cache_age_secs: Some(age),
+                fetched_at_unix_secs: Some(ok.fetched_at_unix_secs),
+                throttled: false,
+                error: snapshot.last_error.as_deref(),
+            },
+            &ok.items,
+        );
+
+        if !state.refresh_in_flight.swap(true, Ordering::AcqRel) {
+            let state_task = Arc::clone(state);
+            let fetcher_task = Arc::clone(&fetcher);
+            let now_task = Arc::clone(&now_fn);
+            let unix_task = Arc::clone(&unix_fn);
+            let task: CiRefreshTask = Box::new(move || {
+                let _flight_guard = RefreshFlightGuard(Arc::clone(&state_task));
+                let result = {
+                    let _fetch_guard = state_task
+                        .fetch_lock
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    fetcher_task()
+                };
+                let finished_at = now_task();
+                let unix_secs = unix_task();
+                let mut guard = state_task.cache.lock().unwrap_or_else(|p| p.into_inner());
+                guard.last_attempt_at = Some(finished_at);
+                match result {
+                    Ok(items) => {
+                        guard.last_success = Some(CachedCiSnapshot {
+                            fetched_at: finished_at,
+                            fetched_at_unix_secs: unix_secs,
+                            items,
+                        });
+                        guard.last_error = None;
+                    }
+                    Err(err) => {
+                        guard.last_error = Some(err);
+                    }
+                }
+            });
+            if !spawner(task) {
+                state.refresh_in_flight.store(false, Ordering::Release);
+            }
+        }
+        Some(payload)
+    };
+
     let initial = {
         let guard = state.cache.lock().unwrap_or_else(|p| p.into_inner());
         guard.clone()
     };
-    if let Some(resp) = try_serve_from_snapshot(&initial, now_fn()) {
+    let initial_now = now_fn();
+    if let Some(resp) = try_serve_from_snapshot(&initial, initial_now) {
+        return resp;
+    }
+    if let Some(resp) = serve_stale_while_refresh(&initial, initial_now) {
         return resp;
     }
 
@@ -704,7 +804,11 @@ fn read_cached_ci(
         let guard = state.cache.lock().unwrap_or_else(|p| p.into_inner());
         guard.clone()
     };
-    if let Some(resp) = try_serve_from_snapshot(&rechecked, now_fn()) {
+    let rechecked_now = now_fn();
+    if let Some(resp) = try_serve_from_snapshot(&rechecked, rechecked_now) {
+        return resp;
+    }
+    if let Some(resp) = serve_stale_while_refresh(&rechecked, rechecked_now) {
         return resp;
     }
 
@@ -794,419 +898,18 @@ fn redact_json_value(val: &mut Value, config: &Config) {
 }
 
 pub fn ci_status_json(config: &Config) -> String {
-    let mut payload = read_cached_ci(global_ci_cache(), Instant::now, current_unix_secs, || {
-        fetch_ci_live(config)
-    });
+    let cfg = config.clone();
+    let mut payload = read_cached_ci(
+        &global_ci_cache(),
+        Instant::now,
+        current_unix_secs,
+        move || fetch_ci_live(&cfg),
+        spawn_ci_refresh_thread,
+    );
     redact_json_value(&mut payload, config);
     serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"ok":false,"items":[]}"#.to_string())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-
-    fn sample_graphql_json() -> &'static str {
-        r#"{
-          "data": {
-            "search": {
-              "nodes": [
-                {
-                  "repository": { "nameWithOwner": "Seduce0068/userscript" },
-                  "number": 39,
-                  "title": "feat: quota monitor",
-                  "url": "https://github.com/Seduce0068/userscript/pull/39",
-                  "updatedAt": "2026-12-23T06:28:00Z",
-                  "headRefName": "feat/gemini-quota-monitor",
-                  "isDraft": false,
-                  "commits": {
-                    "nodes": [{
-                      "commit": {
-                        "statusCheckRollup": {
-                          "state": "SUCCESS",
-                          "contexts": {
-                            "nodes": [{
-                              "__typename": "CheckRun",
-                              "name": "test",
-                              "status": "COMPLETED",
-                              "conclusion": "SUCCESS",
-                              "detailsUrl": "https://github.com/Seduce0068/userscript/actions/runs/1",
-                              "startedAt": "2026-12-23T06:26:00Z",
-                              "completedAt": "2026-12-23T06:28:00Z"
-                            }]
-                          }
-                        }
-                      }
-                    }]
-                  }
-                },
-                {
-                  "repository": { "nameWithOwner": "Seduce0068/rag-poc" },
-                  "number": 33,
-                  "title": "fix: skip blank chunks",
-                  "url": "https://github.com/Seduce0068/rag-poc/pull/33",
-                  "updatedAt": "2026-12-23T06:37:00Z",
-                  "headRefName": "fix/recreate",
-                  "isDraft": false,
-                  "commits": {
-                    "nodes": [{
-                      "commit": {
-                        "statusCheckRollup": {
-                          "state": "FAILURE",
-                          "contexts": {
-                            "nodes": [
-                              {
-                                "__typename": "CheckRun",
-                                "name": "gates / gates",
-                                "status": "COMPLETED",
-                                "conclusion": "FAILURE",
-                                "detailsUrl": "javascript:alert(1)",
-                                "startedAt": "2026-12-23T06:37:00Z",
-                                "completedAt": "2026-12-23T06:39:00Z"
-                              },
-                              {
-                                "__typename": "CheckRun",
-                                "name": "lint",
-                                "status": "COMPLETED",
-                                "conclusion": "SKIPPED",
-                                "detailsUrl": "https://github.com/Seduce0068/rag-poc/actions/runs/2",
-                                "startedAt": "2026-12-23T06:37:00Z",
-                                "completedAt": "2026-12-23T06:37:05Z"
-                              }
-                            ]
-                          }
-                        }
-                      }
-                    }]
-                  }
-                },
-                {
-                  "repository": { "nameWithOwner": "Seduce0068/pc-bridge-mcp" },
-                  "number": 99,
-                  "title": "feat: ci view",
-                  "url": "https://github.com/Seduce0068/pc-bridge-mcp/pull/99",
-                  "updatedAt": "2026-12-23T06:40:00Z",
-                  "headRefName": "feat/jobs-ci-status",
-                  "isDraft": false,
-                  "commits": {
-                    "nodes": [{
-                      "commit": {
-                        "statusCheckRollup": {
-                          "state": "PENDING",
-                          "contexts": {
-                            "nodes": [{
-                              "__typename": "CheckRun",
-                              "name": "rust-gates",
-                              "status": "IN_PROGRESS",
-                              "conclusion": null,
-                              "detailsUrl": "https://github.com/Seduce0068/pc-bridge-mcp/actions/runs/3",
-                              "startedAt": "2026-12-23T06:40:00Z",
-                              "completedAt": null
-                            }]
-                          }
-                        }
-                      }
-                    }]
-                  }
-                }
-              ]
-            }
-          }
-        }"#
-    }
-
-    #[test]
-    fn test_parse_ci_graphql_response_sorts_and_sanitizes() {
-        let items = parse_ci_graphql_response(sample_graphql_json()).expect("parse ok");
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].repo, "Seduce0068/pc-bridge-mcp");
-        assert_eq!(items[0].status, "in_progress");
-        assert_eq!(items[1].repo, "Seduce0068/rag-poc");
-        assert_eq!(items[1].status, "failure");
-        assert_eq!(items[1].failed_checks, 1);
-        assert_eq!(items[1].checks[0].url, "");
-        assert_eq!(items[2].repo, "Seduce0068/userscript");
-        assert_eq!(items[2].status, "success");
-    }
-
-    #[test]
-    fn test_read_cached_ci_ttl_and_stale_fallback() {
-        let state = CiCacheState::new();
-        let start = Instant::now();
-        let now = Cell::new(start);
-        let calls = Cell::new(0usize);
-
-        let first = read_cached_ci(
-            &state,
-            || now.get(),
-            || 1_700_000_000,
-            || {
-                calls.set(calls.get() + 1);
-                parse_ci_graphql_response(sample_graphql_json())
-            },
-        );
-        assert_eq!(first["source"], "live");
-        assert_eq!(calls.get(), 1);
-        assert_eq!(first["summary"]["total"], 3);
-        assert_eq!(first["summary"]["in_progress"], 1);
-        assert_eq!(first["summary"]["failure"], 1);
-        assert_eq!(first["summary"]["success"], 1);
-
-        // Within TTL: served from cache without calling fetcher again
-        now.set(start + Duration::from_secs(CI_CACHE_TTL_SECS - 1));
-        let cached = read_cached_ci(
-            &state,
-            || now.get(),
-            || 1_700_000_010,
-            || {
-                calls.set(calls.get() + 1);
-                Err("should not be called".to_string())
-            },
-        );
-        assert_eq!(cached["source"], "cache");
-        assert_eq!(cached["cached"], true);
-        assert_eq!(calls.get(), 1);
-
-        // Past TTL + fetcher error: returns stale_cache with error
-        now.set(start + Duration::from_secs(CI_CACHE_TTL_SECS + 5));
-        let stale = read_cached_ci(
-            &state,
-            || now.get(),
-            || 1_700_000_050,
-            || {
-                calls.set(calls.get() + 1);
-                Err("gh auth required".to_string())
-            },
-        );
-        assert_eq!(stale["source"], "stale_cache");
-        assert_eq!(stale["stale"], true);
-        assert_eq!(stale["error"], "gh auth required");
-        assert_eq!(stale["items"].as_array().unwrap().len(), 3);
-        assert_eq!(calls.get(), 2);
-
-        // Immediately after failure (within min refresh interval): throttled
-        now.set(start + Duration::from_secs(CI_CACHE_TTL_SECS + 10));
-        let throttled = read_cached_ci(
-            &state,
-            || now.get(),
-            || 1_700_000_055,
-            || {
-                calls.set(calls.get() + 1);
-                Err("should be throttled".to_string())
-            },
-        );
-        assert_eq!(throttled["throttled"], true);
-        assert_eq!(throttled["source"], "stale_cache");
-        assert_eq!(calls.get(), 2);
-    }
-
-    #[test]
-    fn test_read_cached_ci_initial_failure_is_unavailable() {
-        let state = CiCacheState::new();
-        let now = Instant::now();
-        let res = read_cached_ci(
-            &state,
-            || now,
-            || 1_700_000_000,
-            || Err("gh not authenticated".to_string()),
-        );
-        assert_eq!(res["ok"], false);
-        assert_eq!(res["source"], "unavailable");
-        assert_eq!(res["error"], "gh not authenticated");
-        assert_eq!(res["items"].as_array().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn test_classify_transient_transport_from_raw_stderr() {
-        let cases = [
-            (
-                "Post \"https://api.github.com/graphql\": unexpected EOF",
-                Some(GhTransientTransport::UnexpectedEof),
-            ),
-            (
-                "read tcp 127.0.0.1:1->2: connection reset by peer",
-                Some(GhTransientTransport::ConnectionReset),
-            ),
-            (
-                "dial tcp: i/o timeout",
-                Some(GhTransientTransport::IoTimeout),
-            ),
-            (
-                "net/http: TLS handshake timeout",
-                Some(GhTransientTransport::TlsHandshake),
-            ),
-            ("write: broken pipe", Some(GhTransientTransport::BrokenPipe)),
-            (
-                "warning: proxy notice\nPost ...: unexpected EOF",
-                Some(GhTransientTransport::UnexpectedEof),
-            ),
-            ("gh exited with status 1: HTTP 401 Bad credentials", None),
-            ("gh timed out after 15s", None),
-            ("gh auth required", None),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(classify_transient_transport(raw), expected, "raw={raw}");
-        }
-        let long_prefix = format!("{}unexpected EOF", "x".repeat(200));
-        assert_eq!(
-            classify_transient_transport(&long_prefix),
-            Some(GhTransientTransport::UnexpectedEof)
-        );
-    }
-
-    #[test]
-    fn test_merge_godebug_http2client0_preserves_inherited_settings() {
-        assert_eq!(merge_godebug_http2client0(None), "http2client=0");
-        assert_eq!(merge_godebug_http2client0(Some("")), "http2client=0");
-        assert_eq!(
-            merge_godebug_http2client0(Some("tlsmaxrsasize=32768")),
-            "tlsmaxrsasize=32768,http2client=0"
-        );
-        assert_eq!(
-            merge_godebug_http2client0(Some("x=a,http2client=1,y=b")),
-            "x=a,y=b,http2client=0"
-        );
-        assert_eq!(
-            merge_godebug_http2client0(Some(" x=a ,, http2client=1 , y=b ")),
-            "x=a,y=b,http2client=0"
-        );
-        assert_eq!(
-            merge_godebug_http2client0(Some("x=1,y=2,x=3")),
-            "x=1,y=2,x=3,http2client=0"
-        );
-        assert_eq!(
-            merge_godebug_http2client0(Some("http2client")),
-            "http2client=0"
-        );
-    }
-
-    #[test]
-    fn test_fetch_ci_retries_once_only_on_transient_transport_error() {
-        let delay = Duration::from_millis(300);
-        let mut calls = Vec::new();
-        let mut sleeps = Vec::new();
-        let res = fetch_ci_with_http1_retry(
-            delay,
-            |d| sleeps.push(d),
-            |force_http1| {
-                calls.push(force_http1);
-                if !force_http1 {
-                    Err(GhFetchError::TransientTransport {
-                        kind: GhTransientTransport::UnexpectedEof,
-                        detail: "gh exited with status 1: unexpected EOF".to_string(),
-                    })
-                } else {
-                    Ok(Vec::new())
-                }
-            },
-        );
-        assert!(res.is_ok());
-        assert_eq!(calls, vec![false, true]);
-        assert_eq!(sleeps, vec![delay]);
-
-        let mut calls = Vec::new();
-        let mut sleeps = Vec::new();
-        let err = fetch_ci_with_http1_retry(
-            delay,
-            |d| sleeps.push(d),
-            |force_http1| {
-                calls.push(force_http1);
-                Err(GhFetchError::TransientTransport {
-                    kind: GhTransientTransport::UnexpectedEof,
-                    detail: if force_http1 {
-                        "gh exited with status 1: HTTP 502 Bad Gateway".to_string()
-                    } else {
-                        "gh exited with status 1: unexpected EOF".to_string()
-                    },
-                })
-            },
-        )
-        .unwrap_err();
-        assert_eq!(calls, vec![false, true]);
-        assert_eq!(sleeps, vec![delay]);
-        assert!(err.contains("502"));
-
-        for case in [
-            "local_timeout",
-            "command_failed",
-            "output_truncated",
-            "invalid_response",
-        ] {
-            let expected = match case {
-                "local_timeout" => "gh timed out after 15s",
-                "command_failed" => "gh exited with status 1: HTTP 401 Bad credentials",
-                "output_truncated" => "gh graphql output exceeded byte cap",
-                _ => "github graphql error: invalid response",
-            };
-            let mut calls = Vec::new();
-            let mut sleeps = Vec::new();
-            let err = fetch_ci_with_http1_retry(
-                delay,
-                |d| sleeps.push(d),
-                |force_http1| {
-                    calls.push(force_http1);
-                    Err(match case {
-                        "local_timeout" => GhFetchError::Local(expected.to_string()),
-                        "command_failed" => GhFetchError::CommandFailed(expected.to_string()),
-                        "output_truncated" => GhFetchError::OutputTruncated,
-                        _ => GhFetchError::InvalidResponse(expected.to_string()),
-                    })
-                },
-            )
-            .unwrap_err();
-            assert_eq!(err, expected, "case={case}");
-            assert_eq!(calls, vec![false], "case={case}");
-            assert!(sleeps.is_empty(), "case={case}");
-        }
-    }
-
-    #[test]
-    fn test_run_gh_ci_force_http1_merges_godebug_and_propagates_env() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!(
-            "pc-bridge-mcp-ci-status-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let env_path = dir.join("env.txt");
-        let script_path = dir.join("gh");
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$GODEBUG\" \"$PATH\" > '{}'\nprintf '{{\"data\":{{\"search\":{{\"nodes\":[]}}}}}}'\n",
-            env_path.display()
-        );
-        std::fs::write(&script_path, script).expect("write fake gh");
-        let mut perms = std::fs::metadata(&script_path)
-            .expect("metadata")
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).expect("chmod fake gh");
-
-        let config = Config::test_default();
-        let program = script_path.to_str().expect("utf8 temp path");
-        let items = run_gh_ci_with_program(
-            program,
-            &config,
-            true,
-            Some("tlsmaxrsasize=32768,http2client=1"),
-        )
-        .expect("fake gh succeeds");
-        assert!(items.is_empty());
-
-        let recorded = std::fs::read_to_string(&env_path).expect("read env capture");
-        let mut lines = recorded.lines();
-        assert_eq!(lines.next(), Some("tlsmaxrsasize=32768,http2client=0"));
-        let expected_path = std::env::var("PATH").unwrap_or_default();
-        assert_eq!(lines.next(), Some(expected_path.as_str()));
-
-        let err = run_gh_ci_with_program("/nonexistent/gh-for-ci-status-test", &config, true, None)
-            .unwrap_err();
-        assert!(matches!(err, GhFetchError::Local(_)));
-        assert!(err.transient_kind().is_none());
-
-        std::fs::remove_dir_all(&dir).expect("cleanup temp dir");
-    }
-}
+#[path = "ci_status_tests.rs"]
+mod tests;

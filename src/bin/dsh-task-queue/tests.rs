@@ -322,6 +322,7 @@ fn keeps_dispatching_marker_when_final_save_fails_so_task_is_not_redispatched() 
         Some("tok"),
         false,
         false,
+        DEFAULT_MAX_DISPATCHES_PER_RUN,
         |_spec| {
             dispatch_count += 1;
             // Emulate ENOSPC/EPERM on every state write after the dispatch happened.
@@ -346,6 +347,7 @@ fn keeps_dispatching_marker_when_final_save_fails_so_task_is_not_redispatched() 
         Some("tok"),
         false,
         false,
+        DEFAULT_MAX_DISPATCHES_PER_RUN,
         |_spec| {
             dispatch_count += 1;
             Ok("dsh-mock-2".to_string())
@@ -474,4 +476,239 @@ fn sanitize_log_redacts_generic_credentials_without_token_arg() {
         assert!(!cleaned.contains(leaked), "leaked {leaked} in {cleaned}");
     }
     assert!(cleaned.contains("[REDACTED]"));
+}
+
+#[cfg(unix)]
+#[test]
+fn try_lock_seen_skips_when_already_locked_and_rejects_symlink_lock() {
+    use std::os::unix::fs::symlink;
+
+    let dir = env::temp_dir().join(format!("dsh-task-queue-lock-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("seen.json");
+
+    let guard = try_lock_seen(&state_path)
+        .unwrap()
+        .expect("initial lock must succeed");
+    assert!(
+        try_lock_seen(&state_path).unwrap().is_none(),
+        "second concurrent poller must skip cleanly when lock is held"
+    );
+    drop(guard);
+
+    let guard2 = try_lock_seen(&state_path)
+        .unwrap()
+        .expect("lock must succeed after previous holder drops");
+    drop(guard2);
+
+    // Symlink at .seen.lock must be rejected.
+    let lock_path = dir.join(".seen.lock");
+    let _ = fs::remove_file(&lock_path);
+    let target = dir.join("other");
+    fs::write(&target, "").unwrap();
+    symlink(&target, &lock_path).unwrap();
+    let err = try_lock_seen(&state_path)
+        .err()
+        .expect("symlink lock file must be rejected");
+    assert!(err.contains("symlink"), "err={err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reconcile_stale_dispatching_finalizes_matched_clears_unstarted_and_fails_closed_after_restart() {
+    let dir = env::temp_dir().join(format!(
+        "dsh-task-queue-reconcile-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("seen.json");
+
+    let t_matched = QueueTask {
+        id: "t-matched".to_string(),
+        body: r#"{"cwd":"/tmp","prompt":"first line prompt\nsecond line"}"#.to_string(),
+    };
+    let t_unstarted = QueueTask {
+        id: "t-unstarted".to_string(),
+        body: r#"{"cwd":"/tmp","prompt":"never started job"}"#.to_string(),
+    };
+    let t_fresh = QueueTask {
+        id: "t-fresh".to_string(),
+        body: r#"{"cwd":"/tmp","prompt":"still fresh"}"#.to_string(),
+    };
+    let tasks = vec![t_matched, t_unstarted, t_fresh];
+
+    let now = 10_000u64;
+    let mut seen = BTreeMap::new();
+    seen.insert(
+        "t-matched".to_string(),
+        SeenEntry {
+            job_id: DISPATCHING_JOB_ID.to_string(),
+            dispatched_at: now - 400,
+        },
+    );
+    seen.insert(
+        "t-unstarted".to_string(),
+        SeenEntry {
+            job_id: DISPATCHING_JOB_ID.to_string(),
+            dispatched_at: now - 400,
+        },
+    );
+    seen.insert(
+        "t-fresh".to_string(),
+        SeenEntry {
+            job_id: DISPATCHING_JOB_ID.to_string(),
+            dispatched_at: now - 30,
+        },
+    );
+
+    // Bridge has been up for 1000s (> 400s + 10s) and retained_count < 32:
+    // t-matched matches an active/completed job -> finalized to real job_id;
+    // t-unstarted has no match and bridge never restarted/evicted -> cleared for retry;
+    // t-fresh is below staleness threshold -> untouched.
+    let count = reconcile_stale_dispatching(
+        &tasks,
+        &mut seen,
+        &state_path,
+        None,
+        false,
+        false,
+        now,
+        STALE_DISPATCHING_SECS,
+        || {
+            Ok(BridgeStatusSnapshot {
+                jobs: vec![BridgeJobSummary {
+                    job_id: "dsh-reconciled-42".to_string(),
+                    cwd: "/tmp".to_string(),
+                    permission_mode: "read-only".to_string(),
+                    started_at_unix_secs: now - 398,
+                    prompt_summary: "first line prompt".to_string(),
+                }],
+                retained_count: 1,
+                uptime_secs: Some(1000),
+            })
+        },
+    );
+    assert_eq!(count, 2);
+    assert_eq!(seen["t-matched"].job_id, "dsh-reconciled-42");
+    assert!(!seen.contains_key("t-unstarted"));
+    assert_eq!(seen["t-fresh"].job_id, DISPATCHING_JOB_ID);
+
+    // If bridge restarted recently (uptime < age), stay fail-closed and keep dispatching marker.
+    seen.insert(
+        "t-unstarted".to_string(),
+        SeenEntry {
+            job_id: DISPATCHING_JOB_ID.to_string(),
+            dispatched_at: now - 400,
+        },
+    );
+    let count_restarted = reconcile_stale_dispatching(
+        &tasks,
+        &mut seen,
+        &state_path,
+        None,
+        false,
+        false,
+        now,
+        STALE_DISPATCHING_SECS,
+        || {
+            Ok(BridgeStatusSnapshot {
+                jobs: Vec::new(),
+                retained_count: 0,
+                uptime_secs: Some(60),
+            })
+        },
+    );
+    assert_eq!(count_restarted, 0);
+    assert_eq!(seen["t-unstarted"].job_id, DISPATCHING_JOB_ID);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clear_dispatching_entry_removes_only_dispatching_entries() {
+    let dir = env::temp_dir().join(format!("dsh-task-queue-clear-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("seen.json");
+
+    let mut seen = BTreeMap::new();
+    seen.insert(
+        "t-stuck".to_string(),
+        SeenEntry {
+            job_id: DISPATCHING_JOB_ID.to_string(),
+            dispatched_at: 100,
+        },
+    );
+    seen.insert(
+        "t-done".to_string(),
+        SeenEntry {
+            job_id: "dsh-123".to_string(),
+            dispatched_at: 200,
+        },
+    );
+    save_seen(&state_path, &mut seen, &HashSet::new()).unwrap();
+
+    // Refuses to clear confirmed dispatched job or unknown task.
+    assert!(clear_dispatching_entry(&state_path, "t-done").is_err());
+    assert!(clear_dispatching_entry(&state_path, "t-missing").is_err());
+
+    // Clears stuck dispatching marker while preserving confirmed entries.
+    clear_dispatching_entry(&state_path, "t-stuck").unwrap();
+    let reloaded = load_seen(&state_path).unwrap();
+    assert!(!reloaded.contains_key("t-stuck"));
+    assert_eq!(reloaded["t-done"].job_id, "dsh-123");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dispatch_pending_tasks_enforces_per_run_dispatch_cap() {
+    let dir = env::temp_dir().join(format!("dsh-task-queue-cap-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("seen.json");
+
+    let tasks: Vec<QueueTask> = (1..=5)
+        .map(|i| QueueTask {
+            id: format!("t-{i}"),
+            body: format!(r#"{{"cwd":"/tmp","prompt":"task {i}"}}"#),
+        })
+        .collect();
+    let mut seen = BTreeMap::new();
+    let mut seq = 0usize;
+    let outcome = dispatch_pending_tasks(
+        tasks,
+        &mut seen,
+        &state_path,
+        None,
+        false,
+        false,
+        2,
+        |_spec| {
+            seq += 1;
+            Ok(format!("dsh-cap-{seq}"))
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.dispatched, 2);
+    assert_eq!(outcome.deferred, 3);
+    assert_eq!(outcome.failures, 0);
+    assert_eq!(seen.len(), 2);
+    assert!(seen.contains_key("t-1"));
+    assert!(seen.contains_key("t-2"));
+    assert!(!seen.contains_key("t-3"));
+
+    assert_eq!(
+        parse_max_dispatches_per_run(None).unwrap(),
+        DEFAULT_MAX_DISPATCHES_PER_RUN
+    );
+    assert_eq!(parse_max_dispatches_per_run(Some("10")).unwrap(), 10);
+    assert!(parse_max_dispatches_per_run(Some("0")).is_err());
+    assert!(parse_max_dispatches_per_run(Some("999")).is_err());
+    assert!(parse_max_dispatches_per_run(Some("abc")).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
 }

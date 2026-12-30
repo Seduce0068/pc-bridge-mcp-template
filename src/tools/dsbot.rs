@@ -7,13 +7,25 @@
 //!   unconditionally forbidden even if present in env configuration.
 //! - Bearer tokens are never logged and are scrubbed from error responses via
 //!   `redact_secrets`.
+//! - `/jobs` summaries only expose whitelisted run metadata (never conversation
+//!   bodies), filter out `@vault-keeper`/its session ID, and stream large
+//!   `/v1/runs` responses with bounded memory and a short timeout; status
+//!   responses are compactly summarized with bounded size.
 //! - Zero external crates beyond `std` and `serde_json`.
 
-use crate::security::{Config, redact_known_secrets, redact_secrets, validate_dsbot_api_token};
+#[path = "dsbot_summary.rs"]
+mod dsbot_summary;
+use crate::security::{Config, validate_dsbot_api_token};
+#[cfg(test)]
+pub(crate) use dsbot_summary::dsbot_summary_json_from_api_body;
+use dsbot_summary::{
+    DsbotSummaryLimits, build_dsbot_summary_json, dsbot_summary_unavailable_json,
+    fetch_dsbot_runs_summary, send_loopback_http, summarize_dsbot_run_status_body,
+};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const DSBOT_AUTO_DISABLED_ERROR: &str =
     "dsbot auto delegation disabled (set PC_BRIDGE_ALLOW_DSBOT_AUTO=true)";
@@ -26,7 +38,19 @@ const MAX_TITLE_CHARS: usize = 120;
 const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
 const MAX_RUN_ID_CHARS: usize = 128;
 const MAX_ROUTE_CHARS: usize = 24;
-const MAX_HTTP_RESPONSE_BYTES: usize = 128 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const FORBIDDEN_SESSION_ID_FNV1A64: u64 = 0x0820_3951_f3fe_fb30;
+const DSBOT_SUMMARY_MAX_RUNS: usize = 20;
+const DSBOT_SUMMARY_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const DSBOT_SUMMARY_MAX_HEADER_BYTES: usize = 16 * 1024;
+const DSBOT_SUMMARY_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+const DSBOT_SUMMARY_IO_TIMEOUT: Duration = Duration::from_millis(800);
+const DSBOT_SUMMARY_TOTAL_TIMEOUT: Duration = Duration::from_millis(1_500);
+const DSBOT_SUMMARY_MAX_STRING_BYTES: usize = 512;
+const DSBOT_SUMMARY_MAX_ERROR_CHARS: usize = 240;
+const DSBOT_SUMMARY_MAX_DEPTH: usize = 32;
+const DSBOT_SUMMARY_CACHE_TTL_SECS: u64 = 5;
+const DSBOT_SUMMARY_MIN_REFRESH_INTERVAL_SECS: u64 = 3;
 
 pub fn default_dsbot_bot_allowlist() -> Vec<String> {
     vec!["local-builder".to_string(), "hub-librarian".to_string()]
@@ -37,8 +61,42 @@ pub fn default_dsbot_group_allowlist() -> Vec<String> {
 }
 
 pub fn is_forbidden_dsbot_target(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    matches!(lower.as_str(), "vault-keeper" | "vault_keeper")
+    contains_forbidden_dsbot_marker(name.trim())
+}
+
+fn contains_forbidden_dsbot_marker(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.contains("vault-keeper")
+        || lower.contains("vault_keeper")
+        || contains_forbidden_session_token(&lower)
+}
+
+fn contains_forbidden_session_token(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(pos) = rest.find("session-") {
+        let candidate = &rest[pos..];
+        if candidate.len() >= 44 && candidate.is_char_boundary(44) {
+            let token = &candidate[..44];
+            if token[8..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+                && fnv1a64(token) == FORBIDDEN_SESSION_ID_FNV1A64
+            {
+                return true;
+            }
+        }
+        rest = &candidate["session-".len()..];
+    }
+    false
+}
+
+fn fnv1a64(value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 pub fn is_valid_dsbot_target_name(name: &str) -> bool {
@@ -304,9 +362,14 @@ pub fn pc_dsbot_run_status(args: &Value, config: &Config) -> Result<String, Stri
         config,
     )?;
 
+    let response = summarize_dsbot_run_status_body(
+        config,
+        &resp.body_json,
+        crate::dsh_models::current_unix_secs(),
+    );
     let out = json!({
         "status_code": resp.status_code,
-        "response": resp.body_json,
+        "response": response,
     });
     serde_json::to_string(&out).map_err(|e| format!("failed to serialize output: {e}"))
 }
@@ -341,455 +404,271 @@ pub fn pc_dsbot_run_cancel(args: &Value, config: &Config) -> Result<String, Stri
     serde_json::to_string(&out).map_err(|e| format!("failed to serialize output: {e}"))
 }
 
-struct LoopbackHttpResponse {
-    status_code: u16,
-    body_json: Value,
-}
-
-fn send_loopback_http(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DsbotSummaryCacheKey {
     port: u16,
-    method: &str,
-    path: &str,
-    bearer_token: &str,
-    idempotency_key: Option<&str>,
-    body: Option<&[u8]>,
-    config: &Config,
-) -> Result<LoopbackHttpResponse, String> {
-    if port == 0 {
-        return Err("invalid DS Bot Local API port: 0".to_string());
-    }
-    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| {
-        redact_secrets(
-            &format!("failed to connect to DS Bot Local API on 127.0.0.1:{port}: {e}"),
-            config,
-        )
-    })?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         Authorization: Bearer {bearer_token}\r\n\
-         Accept: application/json\r\n\
-         Connection: close\r\n"
-    );
-    if let Some(key) = idempotency_key {
-        req.push_str(&format!("Idempotency-Key: {key}\r\n"));
-    }
-    if let Some(b) = body {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            b.len()
-        ));
-    }
-    req.push_str("\r\n");
-
-    let mut wire = req.into_bytes();
-    if let Some(b) = body {
-        wire.extend_from_slice(b);
-    }
-    stream.write_all(&wire).map_err(|e| {
-        redact_secrets(
-            &format!("failed to write request to DS Bot Local API: {e}"),
-            config,
-        )
-    })?;
-
-    let mut raw_resp = Vec::new();
-    let mut limited = stream.take((MAX_HTTP_RESPONSE_BYTES + 1) as u64);
-    limited.read_to_end(&mut raw_resp).map_err(|e| {
-        redact_secrets(
-            &format!("failed to read response from DS Bot Local API: {e}"),
-            config,
-        )
-    })?;
-    if raw_resp.len() > MAX_HTTP_RESPONSE_BYTES {
-        return Err(format!(
-            "DS Bot Local API response exceeded {MAX_HTTP_RESPONSE_BYTES} bytes"
-        ));
-    }
-
-    let (status_code, headers_str, raw_body) = parse_http_response(&raw_resp, config)?;
-    let is_chunked = headers_str.lines().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-    let decoded_body = if is_chunked {
-        decode_chunked_body(raw_body, config)?
-    } else {
-        raw_body.to_vec()
-    };
-
-    let body_text = String::from_utf8_lossy(&decoded_body);
-    let safe_body_text = redact_known_secrets(&body_text, config);
-
-    if !(200..=299).contains(&status_code) {
-        let snippet: String = redact_secrets(&safe_body_text, config)
-            .chars()
-            .take(512)
-            .collect();
-        return Err(format!(
-            "DS Bot Local API returned HTTP {status_code}: {snippet}"
-        ));
-    }
-
-    let body_json = if safe_body_text.trim().is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(&safe_body_text).unwrap_or(Value::String(safe_body_text))
-    };
-
-    Ok(LoopbackHttpResponse {
-        status_code,
-        body_json,
-    })
+    token_fingerprint: u64,
 }
 
-fn parse_http_response<'a>(
-    raw: &'a [u8],
-    config: &Config,
-) -> Result<(u16, String, &'a [u8]), String> {
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| redact_secrets("malformed HTTP response from DS Bot Local API", config))?;
-    let header_bytes = &raw[..sep];
-    let body_bytes = &raw[sep + 4..];
-    let header_str = String::from_utf8_lossy(header_bytes).into_owned();
-    let status_line = header_str
-        .lines()
-        .next()
-        .ok_or_else(|| redact_secrets("empty HTTP status line from DS Bot Local API", config))?;
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| {
-            redact_secrets(&format!("invalid HTTP status line: {status_line}"), config)
-        })?;
-    Ok((status_code, header_str, body_bytes))
+#[derive(Clone, Debug)]
+struct CachedDsbotSummarySnapshot {
+    fetched_at: Instant,
+    json: String,
 }
 
-fn decode_chunked_body(mut data: &[u8], config: &Config) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    loop {
-        let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") else {
-            return Err(redact_secrets(
-                "malformed chunked HTTP body (missing size CRLF)",
-                config,
-            ));
+#[derive(Clone, Debug, Default)]
+struct DsbotSummaryCacheData {
+    key: Option<DsbotSummaryCacheKey>,
+    last_success: Option<CachedDsbotSummarySnapshot>,
+    last_attempt_at: Option<Instant>,
+    last_error: Option<String>,
+}
+
+struct DsbotSummaryCacheState {
+    fetch_lock: Mutex<()>,
+    refresh_in_flight: AtomicBool,
+    cache: Mutex<DsbotSummaryCacheData>,
+}
+
+impl DsbotSummaryCacheState {
+    fn new() -> Self {
+        Self {
+            fetch_lock: Mutex::new(()),
+            refresh_in_flight: AtomicBool::new(false),
+            cache: Mutex::new(DsbotSummaryCacheData::default()),
+        }
+    }
+}
+
+fn global_dsbot_summary_cache() -> Arc<DsbotSummaryCacheState> {
+    static STATE: OnceLock<Arc<DsbotSummaryCacheState>> = OnceLock::new();
+    Arc::clone(STATE.get_or_init(|| Arc::new(DsbotSummaryCacheState::new())))
+}
+
+type DsbotRefreshTask = Box<dyn FnOnce() + Send>;
+
+struct DsbotRefreshGuard(Arc<DsbotSummaryCacheState>);
+
+impl Drop for DsbotRefreshGuard {
+    fn drop(&mut self) {
+        self.0.refresh_in_flight.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_dsbot_refresh_thread(task: DsbotRefreshTask) -> bool {
+    std::thread::Builder::new()
+        .name("dsbot-summary-refresh".to_string())
+        .spawn(task)
+        .is_ok()
+}
+
+enum DsbotCacheDecision {
+    Return(String),
+    SpawnAndReturn(String),
+    FetchSync,
+}
+
+fn decide_dsbot_cache(
+    snapshot: &DsbotSummaryCacheData,
+    key: DsbotSummaryCacheKey,
+    now: Instant,
+) -> DsbotCacheDecision {
+    if snapshot.key != Some(key) {
+        return DsbotCacheDecision::FetchSync;
+    }
+    if let Some(ok) = snapshot.last_success.as_ref() {
+        let age = now.saturating_duration_since(ok.fetched_at).as_secs();
+        if age < DSBOT_SUMMARY_CACHE_TTL_SECS {
+            return DsbotCacheDecision::Return(ok.json.clone());
+        }
+        let attempt_due = snapshot.last_attempt_at.is_none_or(|last_attempt| {
+            now.saturating_duration_since(last_attempt).as_secs()
+                >= DSBOT_SUMMARY_MIN_REFRESH_INTERVAL_SECS
+        });
+        if attempt_due {
+            return DsbotCacheDecision::SpawnAndReturn(ok.json.clone());
+        }
+        return DsbotCacheDecision::Return(ok.json.clone());
+    }
+    if let Some(last_attempt) = snapshot.last_attempt_at
+        && now.saturating_duration_since(last_attempt).as_secs()
+            < DSBOT_SUMMARY_MIN_REFRESH_INTERVAL_SECS
+    {
+        let reason = snapshot.last_error.as_deref().unwrap_or("error");
+        return DsbotCacheDecision::Return(dsbot_summary_unavailable_json(reason));
+    }
+    DsbotCacheDecision::FetchSync
+}
+
+fn spawn_dsbot_background_refresh<N, F, S>(
+    state: Arc<DsbotSummaryCacheState>,
+    key: DsbotSummaryCacheKey,
+    now_fn: Arc<N>,
+    fetch: Arc<F>,
+    spawner: &S,
+) where
+    N: Fn() -> Instant + Send + Sync + 'static,
+    F: Fn() -> Result<String, String> + Send + Sync + 'static,
+    S: Fn(DsbotRefreshTask) -> bool,
+{
+    if state.refresh_in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let state_task = Arc::clone(&state);
+    let task: DsbotRefreshTask = Box::new(move || {
+        let _flight_guard = DsbotRefreshGuard(Arc::clone(&state_task));
+        let result = {
+            let _fetch_guard = state_task
+                .fetch_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            fetch()
         };
-        let size_line = std::str::from_utf8(&data[..crlf])
-            .map_err(|_| redact_secrets("malformed chunked HTTP size header", config))?;
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
-            redact_secrets(&format!("invalid chunked HTTP size: {size_hex}"), config)
-        })?;
-        data = &data[crlf + 2..];
-        if chunk_size == 0 {
-            break;
+        let finished_at = now_fn();
+        let mut cache = state_task.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.key != Some(key) {
+            return;
         }
-        let chunk_end = chunk_size.checked_add(2).ok_or_else(|| {
-            redact_secrets(&format!("chunked HTTP size overflow: {size_hex}"), config)
-        })?;
-        if data.len() < chunk_end {
-            return Err(redact_secrets("truncated chunked HTTP body", config));
+        cache.last_attempt_at = Some(finished_at);
+        match result {
+            Ok(json) => {
+                cache.last_success = Some(CachedDsbotSummarySnapshot {
+                    fetched_at: finished_at,
+                    json,
+                });
+                cache.last_error = None;
+            }
+            Err(reason) => {
+                cache.last_error = Some(reason);
+            }
         }
-        let new_len = out.len().checked_add(chunk_size).ok_or_else(|| {
-            redact_secrets(
-                &format!("chunked HTTP decoded size overflow: {size_hex}"),
-                config,
-            )
-        })?;
-        if new_len > MAX_HTTP_RESPONSE_BYTES {
-            return Err(redact_secrets(
-                &format!("decoded chunked response exceeded {MAX_HTTP_RESPONSE_BYTES} bytes"),
-                config,
-            ));
-        }
-        if &data[chunk_size..chunk_end] != b"\r\n" {
-            return Err(redact_secrets("malformed chunked HTTP terminator", config));
-        }
-        out.extend_from_slice(&data[..chunk_size]);
-        data = &data[chunk_end..];
+    });
+    if !spawner(task) {
+        state.refresh_in_flight.store(false, Ordering::Release);
     }
-    Ok(out)
+}
+
+fn read_cached_dsbot_summary<N, F, S>(
+    state: &Arc<DsbotSummaryCacheState>,
+    key: DsbotSummaryCacheKey,
+    now_fn: N,
+    fetch: F,
+    spawner: S,
+) -> String
+where
+    N: Fn() -> Instant + Send + Sync + 'static,
+    F: Fn() -> Result<String, String> + Send + Sync + 'static,
+    S: Fn(DsbotRefreshTask) -> bool,
+{
+    let now_fn = Arc::new(now_fn);
+    let fetch = Arc::new(fetch);
+    let snapshot = {
+        let cache = state.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.clone()
+    };
+    match decide_dsbot_cache(&snapshot, key, now_fn()) {
+        DsbotCacheDecision::Return(json) => return json,
+        DsbotCacheDecision::SpawnAndReturn(json) => {
+            spawn_dsbot_background_refresh(
+                Arc::clone(state),
+                key,
+                Arc::clone(&now_fn),
+                Arc::clone(&fetch),
+                &spawner,
+            );
+            return json;
+        }
+        DsbotCacheDecision::FetchSync => {}
+    }
+
+    let _fetch_guard = state.fetch_lock.lock().unwrap_or_else(|p| p.into_inner());
+    let rechecked = {
+        let cache = state.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.clone()
+    };
+    match decide_dsbot_cache(&rechecked, key, now_fn()) {
+        DsbotCacheDecision::Return(json) => return json,
+        DsbotCacheDecision::SpawnAndReturn(json) => {
+            spawn_dsbot_background_refresh(
+                Arc::clone(state),
+                key,
+                Arc::clone(&now_fn),
+                Arc::clone(&fetch),
+                &spawner,
+            );
+            return json;
+        }
+        DsbotCacheDecision::FetchSync => {}
+    }
+
+    let result = fetch();
+    let finished_at = now_fn();
+    let mut cache = state.cache.lock().unwrap_or_else(|p| p.into_inner());
+    if cache.key != Some(key) {
+        cache.last_success = None;
+        cache.last_error = None;
+    }
+    cache.key = Some(key);
+    cache.last_attempt_at = Some(finished_at);
+    match result {
+        Ok(json) => {
+            cache.last_success = Some(CachedDsbotSummarySnapshot {
+                fetched_at: finished_at,
+                json: json.clone(),
+            });
+            cache.last_error = None;
+            json
+        }
+        Err(reason) => {
+            cache.last_error = Some(reason.clone());
+            dsbot_summary_unavailable_json(&reason)
+        }
+    }
+}
+
+/// Returns a read-only, metadata-only summary of recent DS Bot runs for `/jobs`.
+///
+/// Never returns an error: DS Bot being unconfigured, stopped, slow, or broken is
+/// represented as `{"status":"unavailable","reason":...}` so existing DSH/Agy
+/// job visibility is unaffected. A short single-flight stale-while-revalidate
+/// cache keeps `/jobs/api` from blocking on the DS Bot Local API timeout.
+pub fn dsbot_runs_summary_json(config: &Config) -> String {
+    let Some(token) = config
+        .dsbot_api_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        return dsbot_summary_unavailable_json("not_configured");
+    };
+    if config.dsbot_api_port == 0 || validate_dsbot_api_token(token).is_err() {
+        return dsbot_summary_unavailable_json("not_configured");
+    }
+    let port = config.dsbot_api_port;
+    let token_owned = token.to_string();
+    let key = DsbotSummaryCacheKey {
+        port,
+        token_fingerprint: fnv1a64(&token_owned),
+    };
+    let limits = DsbotSummaryLimits::default();
+    let cfg = config.clone();
+    let fetch = move || match fetch_dsbot_runs_summary(port, &token_owned, limits) {
+        Ok(runs) => Ok(build_dsbot_summary_json(
+            &cfg,
+            runs,
+            crate::dsh_models::current_unix_secs(),
+        )),
+        Err(failure) => Err(failure.reason().to_string()),
+    };
+    read_cached_dsbot_summary(
+        &global_dsbot_summary_cache(),
+        key,
+        Instant::now,
+        fetch,
+        spawn_dsbot_refresh_thread,
+    )
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::TcpListener;
-    use std::thread;
-
-    fn dsbot_test_config(port: u16) -> Config {
-        let mut cfg = Config::test_default();
-        cfg.allow_actions = true;
-        cfg.allow_dsbot_auto = true;
-        cfg.dsbot_api_port = port;
-        cfg.dsbot_api_token = Some("dsb_live_test_secret_token_123456".to_string());
-        cfg.dsbot_bot_allowlist = default_dsbot_bot_allowlist();
-        cfg.dsbot_group_allowlist = default_dsbot_group_allowlist();
-        cfg
-    }
-
-    fn spawn_mock_server(response: &'static str) -> (u16, thread::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().unwrap().port();
-        let handle = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-            let mut req_bytes = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        req_bytes.extend_from_slice(&buf[..n]);
-                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let hdr = String::from_utf8_lossy(&req_bytes[..pos]);
-                            let cl = hdr
-                                .lines()
-                                .find_map(|l| {
-                                    let low = l.to_ascii_lowercase();
-                                    low.strip_prefix("content-length:")
-                                        .and_then(|v| v.trim().parse::<usize>().ok())
-                                })
-                                .unwrap_or(0);
-                            if req_bytes.len() >= pos + 4 + cl {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let req = String::from_utf8_lossy(&req_bytes).into_owned();
-            stream.write_all(response.as_bytes()).expect("write resp");
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            req
-        });
-        (port, handle)
-    }
-
-    #[test]
-    fn test_vault_keeper_always_forbidden_even_in_allowlist() {
-        let parsed = parse_dsbot_allowlist(
-            Some("local-builder,vault-keeper,VAULT-KEEPER,hub-librarian"),
-            default_dsbot_bot_allowlist(),
-            "PC_BRIDGE_DSBOT_BOT_ALLOWLIST",
-        );
-        assert_eq!(parsed, vec!["local-builder", "hub-librarian"]);
-
-        let mut cfg = dsbot_test_config(17830);
-        cfg.dsbot_bot_allowlist.push("vault-keeper".to_string());
-        let err = pc_dsbot_run_start(
-            &json!({"target_type": "bot", "target": "vault-keeper", "text": "hello"}),
-            &cfg,
-        )
-        .unwrap_err();
-        assert!(err.contains("forbidden dsbot target"), "got: {err}");
-    }
-
-    #[test]
-    fn test_gates_and_token_validation() {
-        let mut cfg = dsbot_test_config(17830);
-        cfg.allow_actions = false;
-        assert!(
-            pc_dsbot_run_start(
-                &json!({"target_type": "bot", "target": "local-builder", "text": "hi"}),
-                &cfg
-            )
-            .unwrap_err()
-            .contains("action disabled")
-        );
-
-        cfg.allow_actions = true;
-        cfg.allow_dsbot_auto = false;
-        assert!(
-            pc_dsbot_run_start(
-                &json!({"target_type": "bot", "target": "local-builder", "text": "hi"}),
-                &cfg
-            )
-            .unwrap_err()
-            .contains("PC_BRIDGE_ALLOW_DSBOT_AUTO")
-        );
-
-        cfg.allow_dsbot_auto = true;
-        cfg.dsbot_api_token = None;
-        assert!(
-            pc_dsbot_run_start(
-                &json!({"target_type": "bot", "target": "local-builder", "text": "hi"}),
-                &cfg
-            )
-            .unwrap_err()
-            .contains("PC_BRIDGE_DSBOT_API_TOKEN")
-        );
-    }
-
-    #[test]
-    fn test_unlisted_target_and_path_traversal_rejected() {
-        let cfg = dsbot_test_config(17830);
-        let err = pc_dsbot_run_start(
-            &json!({"target_type": "bot", "target": "Chief", "text": "hi"}),
-            &cfg,
-        )
-        .unwrap_err();
-        assert!(err.contains("not in allowlist"), "got: {err}");
-
-        let err2 = pc_dsbot_run_status(&json!({"run_id": "../bots"}), &cfg).unwrap_err();
-        assert!(err2.contains("invalid run_id"), "got: {err2}");
-
-        let err3 = pc_dsbot_run_cancel(&json!({"run_id": "abc/../../x"}), &cfg).unwrap_err();
-        assert!(err3.contains("invalid run_id"), "got: {err3}");
-    }
-
-    #[test]
-    fn test_dsbot_run_start_bot_loopback_roundtrip() {
-        let (port, handle) = spawn_mock_server(
-            "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 39\r\n\r\n{\"runId\":\"run_abc123\",\"status\":\"queued\"}",
-        );
-        let cfg = dsbot_test_config(port);
-        let out_str = pc_dsbot_run_start(
-            &json!({
-                "target_type": "bot",
-                "target": "local-builder",
-                "text": "check localhost:3000",
-                "title": "UI check",
-                "idempotency_key": "idem-001",
-                "notify_route": "ui-check"
-            }),
-            &cfg,
-        )
-        .expect("dsbot_run_start should succeed");
-
-        let req = handle.join().unwrap();
-        assert!(req.starts_with("POST /v1/bots/local-builder/messages HTTP/1.1\r\n"));
-        assert!(req.contains("Authorization: Bearer dsb_live_test_secret_token_123456\r\n"));
-        assert!(req.contains("Idempotency-Key: idem-001\r\n"));
-        assert!(req.contains("UI-CHECK"));
-        assert!(req.contains("\"mode\":\"chat\""));
-
-        let out: Value = serde_json::from_str(&out_str).unwrap();
-        assert_eq!(out["status_code"], 202);
-        assert_eq!(out["target"], "local-builder");
-        assert_eq!(out["notify_route"], "UI-CHECK");
-        assert_eq!(out["response"]["runId"], "run_abc123");
-    }
-
-    #[test]
-    fn test_dsbot_run_start_group_with_mentions() {
-        let (port, handle) = spawn_mock_server(
-            "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 21\r\n\r\n{\"runId\":\"run_grp_1\"}",
-        );
-        let cfg = dsbot_test_config(port);
-        let out_str = pc_dsbot_run_start(
-            &json!({
-                "target_type": "group",
-                "target": "dev-office",
-                "text": "review design",
-                "mentions": ["hub-librarian", "local-builder"]
-            }),
-            &cfg,
-        )
-        .expect("group send should succeed");
-
-        let req = handle.join().unwrap();
-        assert!(req.starts_with("POST /v1/groups/dev-office/messages HTTP/1.1\r\n"));
-        assert!(req.contains("\"mentions\":[\"hub-librarian\",\"local-builder\"]"));
-        let out: Value = serde_json::from_str(&out_str).unwrap();
-        assert_eq!(out["response"]["runId"], "run_grp_1");
-    }
-
-    #[test]
-    fn test_dsbot_run_status_chunked_and_cancel() {
-        let (port, handle) = spawn_mock_server(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n1d\r\n{\"id\":\"run_1\",\"state\":\"done\"}\r\n0\r\n\r\n",
-        );
-        let cfg = dsbot_test_config(port);
-        let out_str = pc_dsbot_run_status(&json!({"run_id": "run_1"}), &cfg).unwrap();
-        let req = handle.join().unwrap();
-        assert!(req.starts_with("GET /v1/runs/run_1 HTTP/1.1\r\n"));
-        let out: Value = serde_json::from_str(&out_str).unwrap();
-        assert_eq!(out["status_code"], 200);
-        assert_eq!(out["response"]["state"], "done");
-
-        let (port2, handle2) = spawn_mock_server(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"canceled\":true}",
-        );
-        let cfg2 = dsbot_test_config(port2);
-        let out2_str = pc_dsbot_run_cancel(&json!({"run_id": "run_1"}), &cfg2).unwrap();
-        let req2 = handle2.join().unwrap();
-        assert!(req2.starts_with("POST /v1/runs/run_1/cancel HTTP/1.1\r\n"));
-        let out2: Value = serde_json::from_str(&out2_str).unwrap();
-        assert_eq!(out2["response"]["canceled"], true);
-    }
-
-    #[test]
-    fn test_error_response_redacts_token() {
-        let (port, _handle) = spawn_mock_server(
-            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 55\r\n\r\n{\"error\":\"bad token dsb_live_test_secret_token_123456\"}",
-        );
-        let cfg = dsbot_test_config(port);
-        let err = pc_dsbot_run_status(&json!({}), &cfg).unwrap_err();
-        assert!(err.contains("HTTP 401"), "got: {err}");
-        assert!(
-            !err.contains("dsb_live_test_secret_token_123456"),
-            "token leaked in error: {err}"
-        );
-        assert!(err.contains("[REDACTED]"), "got: {err}");
-    }
-
-    #[test]
-    fn test_short_dsbot_token_is_rejected_without_leaking() {
-        let mut cfg = dsbot_test_config(17830);
-        cfg.dsbot_api_token = Some("short77".to_string());
-        let err = pc_dsbot_run_status(&json!({}), &cfg).unwrap_err();
-        assert!(err.contains("at least 8"), "got: {err}");
-        assert!(!err.contains("short77"), "short token leaked: {err}");
-    }
-
-    #[test]
-    fn test_parse_http_response_errors_are_redacted() {
-        let cfg = dsbot_test_config(17830);
-        let token = cfg.dsbot_api_token.clone().unwrap();
-        let raw = format!("HTTP/1.1 {token} OK\r\n\r\n");
-        let err = parse_http_response(raw.as_bytes(), &cfg).unwrap_err();
-        assert!(err.contains("invalid HTTP status line"), "got: {err}");
-        assert!(!err.contains(&token), "token leaked in parse error: {err}");
-        assert!(err.contains("[REDACTED]"), "got: {err}");
-    }
-
-    #[test]
-    fn test_decode_chunked_body_errors_are_redacted() {
-        let cfg = dsbot_test_config(17830);
-        let token = cfg.dsbot_api_token.clone().unwrap();
-        let raw = format!("{token}\r\n");
-        let err = decode_chunked_body(raw.as_bytes(), &cfg).unwrap_err();
-        assert!(err.contains("invalid chunked HTTP size"), "got: {err}");
-        assert!(
-            !err.contains(&token),
-            "token leaked in chunked error: {err}"
-        );
-        assert!(err.contains("[REDACTED]"), "got: {err}");
-    }
-
-    #[test]
-    fn test_decode_chunked_body_huge_hex_size_returns_error_without_panic() {
-        let cfg = dsbot_test_config(17830);
-        for hex in [
-            format!("{:x}", usize::MAX),
-            format!("{:x}", usize::MAX - 2),
-            "ffffffffffffffffffffffff".to_string(),
-        ] {
-            let raw = format!("{hex}\r\n");
-            let err = decode_chunked_body(raw.as_bytes(), &cfg).unwrap_err();
-            assert!(
-                err.contains("overflow") || err.contains("truncated") || err.contains("invalid"),
-                "unexpected error for {hex}: {err}"
-            );
-        }
-    }
-}
+#[path = "dsbot_tests.rs"]
+mod tests;

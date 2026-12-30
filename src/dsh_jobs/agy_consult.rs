@@ -245,8 +245,7 @@ fn acquire_consult_slot(
         ));
     }
     consult.in_flight = true;
-    consult.used += 1;
-    let consult_number = consult.used;
+    let consult_number = consult.used + 1;
     drop(consult);
 
     Ok(AcquiredConsult {
@@ -261,6 +260,17 @@ fn acquire_consult_slot(
     })
 }
 
+impl AcquiredConsult {
+    fn commit(&self) -> u32 {
+        if let Ok(mut st) = self._guard.state.lock() {
+            st.used = st.used.saturating_add(1);
+            st.used
+        } else {
+            self.consult_number
+        }
+    }
+}
+
 fn consult_spawn_error_status(err: &str) -> u16 {
     if err.contains("shutting down") {
         503
@@ -273,7 +283,32 @@ fn consult_spawn_error_status(err: &str) -> u16 {
     }
 }
 
-pub(crate) fn agy_consult_sync(token: &str, args: &Value, config: &Config) -> (u16, String) {
+pub(crate) fn agy_consult_sync(
+    token: &str,
+    args: &Value,
+    config: &Config,
+    client_disconnected: &dyn Fn() -> bool,
+) -> (u16, String) {
+    agy_consult_sync_inner(
+        global_registry(),
+        agy_registry(),
+        None,
+        token,
+        args,
+        config,
+        client_disconnected,
+    )
+}
+
+fn agy_consult_sync_inner(
+    parent_registry: &Mutex<JobRegistry>,
+    child_registry: &Mutex<JobRegistry>,
+    cmd_override: Option<(String, Vec<String>, Vec<u8>)>,
+    token: &str,
+    args: &Value,
+    config: &Config,
+    client_disconnected: &dyn Fn() -> bool,
+) -> (u16, String) {
     if !config.allow_actions {
         return (
             403,
@@ -313,7 +348,7 @@ pub(crate) fn agy_consult_sync(token: &str, args: &Value, config: &Config) -> (u
         Err(e) => return (400, json!({ "error": e }).to_string()),
     };
 
-    let acquired = match acquire_consult_slot(global_registry(), token) {
+    let acquired = match acquire_consult_slot(parent_registry, token) {
         Ok(a) => a,
         Err((code, msg)) => return (code, json!({ "error": msg }).to_string()),
     };
@@ -325,10 +360,23 @@ pub(crate) fn agy_consult_sync(token: &str, args: &Value, config: &Config) -> (u
                 .to_string(),
         );
     }
+    if client_disconnected() {
+        return (
+            409,
+            json!({ "status": "cancelled", "error": "consult client disconnected before spawn" })
+                .to_string(),
+        );
+    }
 
-    let (cmd_args, stdin_data) = agy_args_and_stdin(prompt, &model);
+    let (program, cmd_args, stdin_data) = match cmd_override {
+        Some(overridden) => overridden,
+        None => {
+            let (cmd_args, stdin_data) = agy_args_and_stdin(prompt, &model);
+            (resolve_agy_program(), cmd_args, stdin_data)
+        }
+    };
     let spec = SpawnSpec {
-        program: resolve_agy_program(),
+        program,
         args: cmd_args,
         cwd: acquired.cwd.clone(),
         stdin_data,
@@ -340,7 +388,7 @@ pub(crate) fn agy_consult_sync(token: &str, args: &Value, config: &Config) -> (u
         email_notify: None,
     };
     let record = match spawn_agy_consult_job(
-        agy_registry(),
+        child_registry,
         spec,
         config.max_concurrent_agy_jobs,
         acquired.lease_holder.clone(),
@@ -352,13 +400,21 @@ pub(crate) fn agy_consult_sync(token: &str, args: &Value, config: &Config) -> (u
             return (code, json!({ "error": e }).to_string());
         }
     };
+    let consult_number = acquired.commit();
 
+    let mut stop_sent = false;
     loop {
         if record.cleanup_done.load(Ordering::Acquire) {
             break;
         }
-        if parent_stopped(&acquired.parent_cancel_requested, &acquired.parent_state) {
+        if parent_stopped(&acquired.parent_cancel_requested, &acquired.parent_state)
+            || client_disconnected()
+        {
             record.cancel_requested.store(true, Ordering::Relaxed);
+            if !stop_sent {
+                record.stop_scope_best_effort();
+                stop_sent = true;
+            }
         }
         thread::sleep(CONSULT_POLL_INTERVAL);
     }
@@ -392,7 +448,7 @@ pub(crate) fn agy_consult_sync(token: &str, args: &Value, config: &Config) -> (u
         "stderr": redact_known_secrets(&err_text, config),
     });
     body["model"] = json!(model);
-    body["consult_number"] = json!(acquired.consult_number);
+    body["consult_number"] = json!(consult_number);
     body["max_consults"] = json!(MAX_AGY_CONSULTS_PER_DSH_JOB);
     (http_status, body.to_string())
 }
@@ -448,12 +504,12 @@ mod tests {
         let mut cfg = Config::test_default();
         cfg.allow_actions = false;
         cfg.allow_agy_auto = true;
-        let (code, _) = agy_consult_sync("abc", &json!({ "prompt": "hi" }), &cfg);
+        let (code, _) = agy_consult_sync("abc", &json!({ "prompt": "hi" }), &cfg, &|| false);
         assert_eq!(code, 403);
 
         cfg.allow_actions = true;
         cfg.allow_agy_auto = false;
-        let (code, _) = agy_consult_sync("abc", &json!({ "prompt": "hi" }), &cfg);
+        let (code, _) = agy_consult_sync("abc", &json!({ "prompt": "hi" }), &cfg, &|| false);
         assert_eq!(code, 403);
     }
 
@@ -482,6 +538,7 @@ mod tests {
                 error: None,
                 failure_category: None,
                 failure_detail: None,
+                lease_warning: None,
             })),
             stdout: Arc::new(Mutex::new(StreamBuf::new())),
             stderr: Arc::new(Mutex::new(StreamBuf::new())),
@@ -505,19 +562,178 @@ mod tests {
 
         assert_eq!(acquire_consult_slot(&reg, "wrong").err().unwrap().0, 401);
 
+        // Dropping an uncommitted acquisition (e.g. spawn failure) must not burn quota.
+        let uncommitted = acquire_consult_slot(&reg, &token).unwrap();
+        assert_eq!(uncommitted.consult_number, 1);
+        assert_eq!(acquire_consult_slot(&reg, &token).err().unwrap().0, 429);
+        drop(uncommitted);
+        assert_eq!(job.agy_consult.lock().unwrap().used, 0);
+
         let g1 = acquire_consult_slot(&reg, &token).unwrap();
-        assert_eq!(g1.consult_number, 1);
+        assert_eq!(g1.commit(), 1);
         assert_eq!(acquire_consult_slot(&reg, &token).err().unwrap().0, 429);
         drop(g1);
 
         let g2 = acquire_consult_slot(&reg, &token).unwrap();
-        assert_eq!(g2.consult_number, 2);
+        assert_eq!(g2.commit(), 2);
         drop(g2);
 
         assert_eq!(acquire_consult_slot(&reg, &token).err().unwrap().0, 429);
 
         job.state.lock().unwrap().status = JobStatus::Completed;
         assert_eq!(acquire_consult_slot(&reg, &token).err().unwrap().0, 401);
+    }
+
+    #[test]
+    fn test_agy_consult_spawn_failure_does_not_burn_quota() {
+        let parent_reg = Mutex::new(JobRegistry::new());
+        let child_reg = Mutex::new(JobRegistry::new());
+        let token = "cafebabe".repeat(8);
+        let parent = consult_test_job(
+            Some(token.clone()),
+            "workspace-write",
+            JobStatus::Running,
+            false,
+        );
+        parent_reg
+            .lock()
+            .unwrap()
+            .jobs
+            .push_back(Arc::clone(&parent));
+        // Fill child registry so spawn fails with 429 too many concurrent jobs.
+        let blocker = consult_test_job(None, "read-only", JobStatus::Running, false);
+        child_reg.lock().unwrap().jobs.push_back(blocker);
+
+        let mut cfg = Config::test_default();
+        cfg.allow_actions = true;
+        cfg.allow_agy_auto = true;
+        cfg.max_concurrent_agy_jobs = 1;
+
+        let (code, body) = agy_consult_sync_inner(
+            &parent_reg,
+            &child_reg,
+            Some(("/bin/true".to_string(), Vec::new(), Vec::new())),
+            &token,
+            &json!({ "prompt": "check quota rollback" }),
+            &cfg,
+            &|| false,
+        );
+        assert_eq!(code, 429, "body={body}");
+        let consult = parent.agy_consult.lock().unwrap();
+        assert_eq!(consult.used, 0, "spawn failure must not burn consult quota");
+        assert!(!consult.in_flight, "in_flight guard must be released");
+    }
+
+    #[test]
+    fn test_agy_consult_client_disconnect_cancels_child() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let tmp_root = home.join(format!(
+            ".pc-bridge-agy-consult-disc-{}-{nanos}",
+            std::process::id()
+        ));
+        struct CleanupGuard(PathBuf);
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = CleanupGuard(tmp_root.clone());
+        let work_dir = tmp_root.join("work");
+        let hub_root = tmp_root.join("hub");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::create_dir_all(&hub_root).unwrap();
+
+        let mut cfg = Config::test_default();
+        cfg.allow_actions = true;
+        cfg.allow_agy_auto = true;
+        cfg.max_concurrent_agy_jobs = 2;
+        cfg.hub_root = hub_root;
+
+        let token = "01234567".repeat(8);
+        let parent = Arc::new(JobRecord {
+            id: "dsh-test-disconnect".to_string(),
+            harness: "dsh",
+            scope_unit: None,
+            cwd: work_dir.clone(),
+            permission_mode: "workspace-write".to_string(),
+            timeout_secs: 60,
+            lease_resource_key: None,
+            add_dirs: Vec::new(),
+            prompt_summary: "test".to_string(),
+            started_at: Instant::now(),
+            started_at_unix_secs: 1,
+            state: Arc::new(Mutex::new(JobState {
+                status: JobStatus::Running,
+                exit_code: None,
+                finished_elapsed_secs: None,
+                error: None,
+                failure_category: None,
+                failure_detail: None,
+                lease_warning: None,
+            })),
+            stdout: Arc::new(Mutex::new(StreamBuf::new())),
+            stderr: Arc::new(Mutex::new(StreamBuf::new())),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
+            cleanup_done: Arc::new(AtomicBool::new(false)),
+            agy_consult: Arc::new(Mutex::new(AgyConsultState::with_token(Some(token.clone())))),
+        });
+        let key = crate::claims::workspace_resource_key(&work_dir);
+        assert!(
+            crate::claims::acquire_auto_lease(&cfg, &key, "dsh:dsh-test-disconnect", 120, "test")
+                .unwrap()
+        );
+
+        let parent_reg = Mutex::new(JobRegistry::new());
+        parent_reg
+            .lock()
+            .unwrap()
+            .jobs
+            .push_back(Arc::clone(&parent));
+        let child_reg = Mutex::new(JobRegistry::new());
+
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let disc_trigger = Arc::clone(&disconnected);
+        let trigger_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            disc_trigger.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let disc_check = Arc::clone(&disconnected);
+        let (code, body) = agy_consult_sync_inner(
+            &parent_reg,
+            &child_reg,
+            Some(("/bin/sleep".to_string(), vec!["30".to_string()], Vec::new())),
+            &token,
+            &json!({ "prompt": "disconnect test", "timeout_secs": 30 }),
+            &cfg,
+            &move || disc_check.load(Ordering::Acquire),
+        );
+        trigger_handle.join().unwrap();
+
+        assert_eq!(code, 409, "body={body}");
+        assert!(
+            body.contains(r#""status":"cancelled""#),
+            "expected cancelled status: {body}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "consult child was not cancelled promptly on client disconnect ({:?})",
+            started.elapsed()
+        );
+        assert_eq!(child_reg.lock().unwrap().running_count(), 0);
+        let consult = parent.agy_consult.lock().unwrap();
+        assert_eq!(consult.used, 1);
+        assert!(!consult.in_flight);
+
+        crate::claims::release_auto_lease(&cfg, &key, "dsh:dsh-test-disconnect");
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
     #[test]

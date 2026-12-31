@@ -26,16 +26,42 @@ use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-fn parse_notify_route(args: &Value) -> Result<Option<String>, String> {
-    match args.get("notify_route") {
-        None | Some(Value::Null) => Ok(None),
+fn parse_notify_route_config(args: &Value) -> Result<(Option<String>, Vec<String>), String> {
+    let notify_route = match args.get("notify_route") {
+        None | Some(Value::Null) => None,
         Some(v) => {
             let raw = v
                 .as_str()
                 .ok_or_else(|| "parameter 'notify_route' must be a string".to_string())?;
-            email_notify::validate_notify_route(raw).map(Some)
+            Some(email_notify::validate_notify_route(raw)?)
         }
+    };
+    let notify_route_lanes = match args.get("notify_route_lanes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                "parameter 'notify_route_lanes' must be an array of strings".to_string()
+            })?;
+            if arr.is_empty() || arr.len() > email_notify::MAX_NOTIFY_ROUTE_LANES {
+                return Err(format!(
+                    "notify_route_lanes must contain 1..={} route tags",
+                    email_notify::MAX_NOTIFY_ROUTE_LANES
+                ));
+            }
+            let mut raw_lanes = Vec::with_capacity(arr.len());
+            for item in arr {
+                let raw = item
+                    .as_str()
+                    .ok_or_else(|| "notify_route_lanes entries must be strings".to_string())?;
+                raw_lanes.push(raw.to_string());
+            }
+            email_notify::validate_notify_route_lanes(&raw_lanes)?
+        }
+    };
+    if notify_route.is_some() && !notify_route_lanes.is_empty() {
+        return Err("specify either 'notify_route' or 'notify_route_lanes', not both".to_string());
     }
+    Ok((notify_route, notify_route_lanes))
 }
 
 pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
@@ -58,7 +84,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
     let wide_read = false;
     let cwd = resolve_dsh_cwd_for_mode(args, &config.allowed_roots, wide_read)?;
     let timeout_secs = parse_dsh_timeout_secs(args, config.max_dsh_timeout_secs)?;
-    let notify_route = parse_notify_route(args)?;
+    let (notify_route, notify_route_lanes) = parse_notify_route_config(args)?;
 
     let mut add_dirs = Vec::new();
     if let Some(raw_dirs) = args.get("add_dirs")
@@ -136,8 +162,12 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         cmd_args.push(dir.display().to_string());
     }
     cmd_args.push("-".to_string());
-    let done_email =
-        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone());
+    let done_email = if !notify_route_lanes.is_empty() {
+        email_notify::EmailNotifyConfig::from_env(config)
+            .with_notify_route_lanes(notify_route_lanes.clone())
+    } else {
+        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone())
+    };
 
     let agy_consult = if config.allow_agy_auto && is_write_permission_mode(permission_mode) {
         agy_consult::generate_consult_token()
@@ -180,6 +210,9 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
     });
     if let Some(route) = notify_route {
         resp["notify_route"] = json!(route);
+    }
+    if !notify_route_lanes.is_empty() {
+        resp["notify_route_lanes"] = json!(notify_route_lanes);
     }
     Ok(resp.to_string())
 }
@@ -609,11 +642,15 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
         .unwrap_or(DEFAULT_AGY_MODEL);
     let model = validate_agy_model(model_raw)?;
     let timeout_secs = parse_dsh_timeout_secs(args, config.max_dsh_timeout_secs)?;
-    let notify_route = parse_notify_route(args)?;
+    let (notify_route, notify_route_lanes) = parse_notify_route_config(args)?;
 
     let summary = prompt_summary_from_stdin(prompt.as_bytes());
-    let done_email =
-        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone());
+    let done_email = if !notify_route_lanes.is_empty() {
+        email_notify::EmailNotifyConfig::from_env(config)
+            .with_notify_route_lanes(notify_route_lanes.clone())
+    } else {
+        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone())
+    };
     let (cmd_args, stdin_data) = agy_args_and_stdin(prompt, &model);
 
     let record = spawn_job_in_registry_with_meta(
@@ -646,6 +683,9 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
     });
     if let Some(route) = notify_route {
         resp["notify_route"] = json!(route);
+    }
+    if !notify_route_lanes.is_empty() {
+        resp["notify_route_lanes"] = json!(notify_route_lanes);
     }
     Ok(resp.to_string())
 }

@@ -1169,3 +1169,30 @@ fn test_email_target_stdout_fallback_prefers_prompt_and_fills_missing_pr() {
         (None, None)
     );
 }
+
+#[test]
+fn test_parse_notify_route_config_accepts_single_or_lanes_and_rejects_both() {
+    let (r, l) = parse_notify_route_config(&json!({})).unwrap();
+    assert_eq!(r, None);
+    assert!(l.is_empty());
+
+    let (r, l) = parse_notify_route_config(&json!({"notify_route": "opt-1"})).unwrap();
+    assert_eq!(r.as_deref(), Some("OPT-1"));
+    assert!(l.is_empty());
+
+    let (r, l) =
+        parse_notify_route_config(&json!({"notify_route_lanes": ["opt-1", "opt-2", "OPT-1"]}))
+            .unwrap();
+    assert_eq!(r, None);
+    assert_eq!(l, vec!["OPT-1".to_string(), "OPT-2".to_string()]);
+
+    let err = parse_notify_route_config(
+        &json!({"notify_route": "opt-1", "notify_route_lanes": ["opt-1", "opt-2"]}),
+    )
+    .unwrap_err();
+    assert!(err.contains("not both"));
+
+    assert!(parse_notify_route_config(&json!({"notify_route_lanes": []})).is_err());
+    assert!(parse_notify_route_config(&json!({"notify_route_lanes": "opt-1"})).is_err());
+    assert!(parse_notify_route_config(&json!({"notify_route_lanes": [123]})).is_err());
+}

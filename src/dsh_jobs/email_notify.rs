@@ -1,5 +1,6 @@
 use crate::proc::run_command_with_timeout_env;
 use crate::security::{Config, redact_secrets};
+use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,8 @@ const MAX_SUBJECT_CHARS: usize = 300;
 const MAX_GWSCLI_OUTPUT_BYTES: usize = 4096;
 const MAX_LOG_DETAIL_CHARS: usize = 200;
 pub(crate) const MAX_NOTIFY_ROUTE_CHARS: usize = 24;
+pub(crate) const MAX_NOTIFY_ROUTE_LANES: usize = 4;
+pub(crate) const MAX_EXPLICIT_LRF_TRACKED_ROUTES: usize = 256;
 
 #[derive(Clone)]
 pub(crate) struct EmailNotifyConfig {
@@ -36,6 +39,7 @@ pub(crate) struct EmailNotifyConfig {
     timeout: Duration,
     redact_config: Config,
     notify_route: Option<String>,
+    notify_route_lanes: Vec<String>,
 }
 
 impl EmailNotifyConfig {
@@ -82,6 +86,7 @@ impl EmailNotifyConfig {
             timeout: Duration::from_secs(timeout_secs),
             redact_config: redact_config.clone(),
             notify_route: None,
+            notify_route_lanes: Vec::new(),
         }
     }
 
@@ -91,6 +96,17 @@ impl EmailNotifyConfig {
 
     pub(crate) fn with_notify_route(mut self, notify_route: Option<String>) -> Self {
         self.notify_route = notify_route;
+        if self.notify_route.is_some() {
+            self.notify_route_lanes.clear();
+        }
+        self
+    }
+
+    pub(crate) fn with_notify_route_lanes(mut self, notify_route_lanes: Vec<String>) -> Self {
+        self.notify_route_lanes = notify_route_lanes;
+        if !self.notify_route_lanes.is_empty() {
+            self.notify_route = None;
+        }
         self
     }
 }
@@ -115,6 +131,22 @@ pub(crate) fn validate_notify_route(raw: &str) -> Result<String, String> {
         );
     }
     Ok(trimmed.to_ascii_uppercase())
+}
+
+pub(crate) fn validate_notify_route_lanes(raw_lanes: &[String]) -> Result<Vec<String>, String> {
+    if raw_lanes.is_empty() || raw_lanes.len() > MAX_NOTIFY_ROUTE_LANES {
+        return Err(format!(
+            "notify_route_lanes must contain 1..={MAX_NOTIFY_ROUTE_LANES} route tags"
+        ));
+    }
+    let mut normalized = Vec::with_capacity(raw_lanes.len());
+    for raw in raw_lanes {
+        let tag = validate_notify_route(raw)?;
+        if !normalized.contains(&tag) {
+            normalized.push(tag);
+        }
+    }
+    Ok(normalized)
 }
 
 pub(crate) fn resolve_gwscli_program() -> String {
@@ -246,6 +278,7 @@ struct EmailMessage {
 
 impl EmailMessage {
     fn with_route_tag(&self, route: &str) -> Result<Self, String> {
+        let route = validate_notify_route(route)?;
         let mut updated = self.clone();
         let tag = format!(" [ROUTE:{route}]");
         updated
@@ -267,7 +300,7 @@ pub(crate) struct LrfLaneSelection<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct LrfLaneSelector {
     lanes: Vec<Option<String>>,
-    last_sent: Vec<Option<Instant>>,
+    last_sent: HashMap<Option<String>, Instant>,
     cooldown: Duration,
 }
 
@@ -304,10 +337,9 @@ impl LrfLaneSelector {
                 }
             }
         }
-        let last_sent = vec![None; lanes.len()];
         Self {
             lanes,
-            last_sent,
+            last_sent: HashMap::new(),
             cooldown,
         }
     }
@@ -329,15 +361,17 @@ impl LrfLaneSelector {
         };
 
         let chosen = self
-            .last_sent
+            .lanes
             .iter()
             .enumerate()
-            .filter(|(_, last)| is_ready(**last))
+            .map(|(idx, key)| (idx, self.last_sent.get(key).copied()))
+            .filter(|(_, last)| is_ready(*last))
             .min_by_key(|(idx, last)| (*last, *idx))
             .or_else(|| {
-                self.last_sent
+                self.lanes
                     .iter()
                     .enumerate()
+                    .map(|(idx, key)| (idx, self.last_sent.get(key).copied()))
                     .min_by_key(|(idx, last)| (*last, *idx))
             })
             .map(|(idx, _)| idx)
@@ -350,9 +384,72 @@ impl LrfLaneSelector {
     }
 
     pub(crate) fn record_success(&mut self, lane_index: usize, now: Instant) {
-        if let Some(slot) = self.last_sent.get_mut(lane_index) {
-            *slot = Some(now);
+        if let Some(key) = self.lanes.get(lane_index).cloned() {
+            self.record_route_success(key, now);
         }
+    }
+
+    pub(crate) fn select_explicit<'a>(
+        &self,
+        candidates: &'a [String],
+        now: Instant,
+    ) -> Option<&'a str> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let is_ready = |last: Option<Instant>| match last {
+            None => true,
+            Some(sent_at) => now.saturating_duration_since(sent_at) >= self.cooldown,
+        };
+        let lookup = |tag: &str| {
+            validate_notify_route(tag)
+                .ok()
+                .and_then(|norm| self.last_sent.get(&Some(norm)).copied())
+        };
+        let chosen = candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, tag)| (idx, lookup(tag)))
+            .filter(|(_, last)| is_ready(*last))
+            .min_by_key(|(idx, last)| (*last, *idx))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, tag)| (idx, lookup(tag)))
+                    .min_by_key(|(idx, last)| (*last, *idx))
+            })
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        candidates.get(chosen).map(String::as_str)
+    }
+
+    pub(crate) fn record_explicit_success(&mut self, route: &str, now: Instant) {
+        if let Ok(normalized) = validate_notify_route(route) {
+            self.record_route_success(Some(normalized), now);
+        }
+    }
+
+    fn record_route_success(&mut self, key: Option<String>, now: Instant) {
+        let max_entries = MAX_EXPLICIT_LRF_TRACKED_ROUTES + self.lanes.len();
+        if !self.last_sent.contains_key(&key) && self.last_sent.len() >= max_entries {
+            let cooldown = self.cooldown;
+            let default_lanes = &self.lanes;
+            self.last_sent.retain(|k, sent_at| {
+                default_lanes.contains(k) || now.saturating_duration_since(*sent_at) < cooldown
+            });
+            if self.last_sent.len() >= max_entries
+                && let Some(oldest_key) = self
+                    .last_sent
+                    .iter()
+                    .filter(|(k, _)| !default_lanes.contains(*k))
+                    .min_by_key(|(_, sent_at)| **sent_at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.last_sent.remove(&oldest_key);
+            }
+        }
+        self.last_sent.insert(key, now);
     }
 }
 
@@ -486,6 +583,59 @@ fn run_worker(
 ) {
     while let Ok(job) = rx.recv() {
         let now = Instant::now();
+        enum SelectedTarget {
+            DefaultLane(usize),
+            ExplicitRoute(String),
+        }
+        let (selected_target, message) = if !job.config.notify_route_lanes.is_empty() {
+            let Some(route) = lane_selector.select_explicit(&job.config.notify_route_lanes, now)
+            else {
+                eprintln!(
+                    "WARN: pc-bridge-mcp [DSH-DONE] empty explicit LRF lanes for job {}; skipping email",
+                    job.message.job_id
+                );
+                continue;
+            };
+            match job.message.with_route_tag(route) {
+                Ok(updated) => (
+                    Some(SelectedTarget::ExplicitRoute(route.to_string())),
+                    updated,
+                ),
+                Err(err) => {
+                    eprintln!(
+                        "WARN: pc-bridge-mcp [DSH-DONE] failed to apply explicit LRF lane {route} for job {}: {err}; skipping email",
+                        job.message.job_id
+                    );
+                    continue;
+                }
+            }
+        } else if let Some(raw_route) = job.config.notify_route.as_deref() {
+            let target = validate_notify_route(raw_route)
+                .ok()
+                .map(SelectedTarget::ExplicitRoute);
+            (target, job.message.clone())
+        } else {
+            let selection = lane_selector.select(now);
+            match selection.route {
+                Some(route) => match job.message.with_route_tag(route) {
+                    Ok(updated) => (
+                        Some(SelectedTarget::DefaultLane(selection.lane_index)),
+                        updated,
+                    ),
+                    Err(err) => {
+                        eprintln!(
+                            "WARN: pc-bridge-mcp [DSH-DONE] failed to apply LRF lane {route} for job {}: {err}",
+                            job.message.job_id
+                        );
+                        (Some(SelectedTarget::DefaultLane(0)), job.message.clone())
+                    }
+                },
+                None => (
+                    Some(SelectedTarget::DefaultLane(selection.lane_index)),
+                    job.message.clone(),
+                ),
+            }
+        };
         if !breaker.allow_request(now) {
             eprintln!(
                 "WARN: pc-bridge-mcp [DSH-DONE] email skipped for job {} (circuit open)",
@@ -493,29 +643,17 @@ fn run_worker(
             );
             continue;
         }
-        let (selected_lane, message) = if job.config.notify_route.is_none() {
-            let selection = lane_selector.select(now);
-            match selection.route {
-                Some(route) => match job.message.with_route_tag(route) {
-                    Ok(updated) => (Some(selection.lane_index), updated),
-                    Err(err) => {
-                        eprintln!(
-                            "WARN: pc-bridge-mcp [DSH-DONE] failed to apply LRF lane {route} for job {}: {err}",
-                            job.message.job_id
-                        );
-                        (Some(0), job.message.clone())
-                    }
-                },
-                None => (Some(selection.lane_index), job.message.clone()),
-            }
-        } else {
-            (None, job.message.clone())
-        };
         match sender(&job.config, &message) {
             Ok(()) => {
                 breaker.record_success();
-                if let Some(lane_index) = selected_lane {
-                    lane_selector.record_success(lane_index, Instant::now());
+                match selected_target {
+                    Some(SelectedTarget::DefaultLane(lane_index)) => {
+                        lane_selector.record_success(lane_index, Instant::now());
+                    }
+                    Some(SelectedTarget::ExplicitRoute(route)) => {
+                        lane_selector.record_explicit_success(&route, Instant::now());
+                    }
+                    None => {}
                 }
             }
             Err(err) => {
@@ -682,12 +820,26 @@ fn build_email_message(
         .unwrap_or_default();
     let subject_base = format!("[DSH-DONE] {harness} {status} {} ({repo})", fields.job_id);
     let subject_route_insert_at = subject_base.len();
-    let subject = match config.notify_route.as_deref() {
-        Some(raw_route) => {
-            let route = validate_notify_route(raw_route)?;
-            format!("{subject_base} [ROUTE:{route}]{model_tag_part}")
+    let subject = if !config.notify_route_lanes.is_empty() {
+        if config.notify_route.is_some() {
+            return Err("notify_route and notify_route_lanes are mutually exclusive".to_string());
         }
-        None => format!("{subject_base}{model_tag_part}"),
+        let validated = validate_notify_route_lanes(&config.notify_route_lanes)?;
+        for route in &validated {
+            let preview = format!("{subject_base} [ROUTE:{route}]{model_tag_part}");
+            if preview.chars().count() > MAX_SUBJECT_CHARS || !is_safe_line(&preview) {
+                return Err("invalid subject".to_string());
+            }
+        }
+        format!("{subject_base}{model_tag_part}")
+    } else {
+        match config.notify_route.as_deref() {
+            Some(raw_route) => {
+                let route = validate_notify_route(raw_route)?;
+                format!("{subject_base} [ROUTE:{route}]{model_tag_part}")
+            }
+            None => format!("{subject_base}{model_tag_part}"),
+        }
     };
     if subject.chars().count() > MAX_SUBJECT_CHARS || !is_safe_line(&subject) {
         return Err("invalid subject".to_string());

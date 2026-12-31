@@ -10,8 +10,6 @@ use serde_json::{Value, json};
 
 pub const JOBS_UI_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-const DEFAULT_UI_TAIL_BYTES: usize = 8 * 1024;
-
 fn redact_json_value(val: &mut Value, config: &Config) {
     match val {
         Value::String(s) => {
@@ -31,7 +29,7 @@ fn redact_json_value(val: &mut Value, config: &Config) {
     }
 }
 
-fn jobs_api_json_from_snapshot(config: &Config, snapshot_json: &str) -> String {
+fn jobs_api_json_from_snapshots(config: &Config, snapshot_json: &str, dsbot_json: &str) -> String {
     let jobs_val: Value = serde_json::from_str(snapshot_json)
         .unwrap_or_else(|_| json!({ "jobs": [], "running_count": 0, "reserved_slots": 0 }));
 
@@ -41,20 +39,31 @@ fn jobs_api_json_from_snapshot(config: &Config, snapshot_json: &str) -> String {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!({ "active_count": 0, "active": [], "completed": [] }));
 
+    let dsbot_val: Value = serde_json::from_str(dsbot_json).unwrap_or_else(|_| {
+        json!({
+            "status": "unavailable",
+            "reason": "error",
+            "running_count": 0,
+            "runs": [],
+        })
+    });
+
     let mut payload = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "git_sha": env!("PC_BRIDGE_GIT_SHA"),
         "jobs": jobs_val,
         "claims": claims_val,
+        "dsbot": dsbot_val,
     });
     redact_json_value(&mut payload, config);
     serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 
 pub fn jobs_api_json(config: &Config) -> String {
-    jobs_api_json_from_snapshot(
+    jobs_api_json_from_snapshots(
         config,
-        &crate::dsh_jobs::jobs_snapshot_json(config, DEFAULT_UI_TAIL_BYTES),
+        &crate::dsh_jobs::jobs_snapshot_json(config, 0),
+        &crate::tools::dsbot::dsbot_runs_summary_json(config),
     )
 }
 
@@ -136,6 +145,7 @@ h2{margin:0 0 8px;font-size:14px;color:var(--muted);text-transform:uppercase;let
 .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;text-transform:uppercase;white-space:nowrap;}
 .h-dsh{background:rgba(47,129,247,.2);color:var(--run);border:1px solid rgba(47,129,247,.4);}
 .h-agy{background:rgba(188,140,255,.2);color:#bc8cff;border:1px solid rgba(188,140,255,.4);}
+.h-dsbot{background:rgba(57,197,207,.2);color:#39c5cf;border:1px solid rgba(57,197,207,.4);}
 .b-running{background:rgba(47,129,247,.2);color:var(--run);border:1px solid rgba(47,129,247,.4);}
 .b-completed{background:rgba(63,185,80,.2);color:var(--ok);border:1px solid rgba(63,185,80,.4);}
 .b-failed,.b-cancelled{background:rgba(248,81,73,.2);color:var(--err);border:1px solid rgba(248,81,73,.4);}
@@ -159,7 +169,7 @@ pre{margin:6px 0 0;padding:8px;background:#090c10;border:1px solid var(--border)
 .empty{color:var(--muted);font-size:13px;padding:8px 0;}
 .errbox{background:rgba(248,81,73,.15);border:1px solid var(--err);color:var(--fg);padding:8px 10px;border-radius:6px;margin-bottom:10px;display:none;}
 body.compact .card{padding:4px 8px;margin-bottom:4px;border-radius:6px;}
-body.compact .job-card .row,body.compact .lease-card .row,body.compact .ci-card .row{flex-wrap:nowrap;gap:6px;min-height:24px;}
+body.compact .job-card .row,body.compact .lease-card .row,body.compact .ci-card .row,body.compact .dsbot-card .row{flex-wrap:nowrap;gap:6px;min-height:24px;}
 body.compact .job-main{flex-wrap:nowrap;}
 body.compact .job-id{font-size:12px;}
 body.compact .badge{padding:1px 6px;font-size:10px;}
@@ -170,7 +180,7 @@ body.compact .std-only{display:none;}
 body.compact .job-card details:not([open]){display:none;}
 body.compact .job-card details[open]{margin-top:6px;padding-top:6px;border-top:1px solid var(--border);}
 body.compact .compact-meta{display:block;margin:0 0 6px;font-size:11px;color:var(--muted);word-break:break-all;}
-body.compact .lease-card .meta,body.compact .ci-card .prompt,body.compact .ci-card .meta,body.compact .ci-card .ci-checks{display:none;}
+body.compact .lease-card .meta,body.compact .ci-card .prompt,body.compact .ci-card .meta,body.compact .ci-card .ci-checks,body.compact .dsbot-card .meta{display:none;}
 body.compact .ci-link{white-space:nowrap;font-size:12px;}
 body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;color:var(--muted);}
 </style>
@@ -194,6 +204,13 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
 <section>
   <h2>Headless Jobs (DSH / Agy)</h2>
   <div id="jobsList"></div>
+</section>
+<section>
+  <div class="sec-head">
+    <h2>DS Bot Runs</h2>
+    <span id="dsbotMeta" class="sec-meta">読込中...</span>
+  </div>
+  <div id="dsbotList"></div>
 </section>
 <section>
   <h2>Active Leases</h2>
@@ -235,16 +252,27 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
   var inFlight = false;
   var openIds = {};
   var jobNodes = {};
+  var jobStatuses = {};
+  var logEntries = {};
   var emptyJobsNode = null;
   var lastData = null;
+  var lastDsbotJson = null;
+  var lastClaimsJson = null;
+  var pollIntervalMs = 3000;
+  var FETCH_TIMEOUT_MS = 10000;
+  var CI_FETCH_TIMEOUT_MS = 20000;
   var errBox = document.getElementById("errBox");
   var summaryEl = document.getElementById("summary");
   var jobsEl = document.getElementById("jobsList");
+  var dsbotMetaEl = document.getElementById("dsbotMeta");
+  var dsbotEl = document.getElementById("dsbotList");
   var claimsEl = document.getElementById("claimsList");
   var ciMetaEl = document.getElementById("ciMeta");
   var ciEl = document.getElementById("ciList");
   var ciInFlight = false;
   var lastCiPollAt = 0;
+  var ciPillText = "読込中...";
+  var ciPillValueEl = null;
   var compactBtn = document.getElementById("compactBtn");
   var toggleBtn = document.getElementById("toggleBtn");
   var refreshBtn = document.getElementById("refreshBtn");
@@ -259,6 +287,24 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
 
   function clear(node) {
     while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function fetchJsonWithTimeout(url, timeoutMs) {
+    var ms = timeoutMs || FETCH_TIMEOUT_MS;
+    var controller = new AbortController();
+    var timeoutError = new Error("タイムアウト (" + Math.round(ms / 1000) + "s)");
+    var timer = setTimeout(function() { controller.abort(timeoutError); }, ms);
+    return fetch(url, { credentials: "same-origin", cache: "no-store", signal: controller.signal })
+      .then(function(r) {
+        if (r.status === 401) throw new Error("HTTP 401 (認証が必要: /jobs* はリバースプロキシで X-Jobs-Token または X-Bridge-Token を注入してアクセスしてください)");
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .catch(function(e) {
+        if (e && e.name === "AbortError") throw timeoutError;
+        throw e;
+      })
+      .finally(function() { clearTimeout(timer); });
   }
 
   function setTextIfChanged(node, text) {
@@ -278,8 +324,17 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
 
   function addPill(label, val) {
     var p = el("span", "pill", label);
-    p.appendChild(el("strong", "", val));
+    var strong = el("strong", "", val);
+    p.appendChild(strong);
     summaryEl.appendChild(p);
+    return strong;
+  }
+
+  function setCiPill(text) {
+    ciPillText = text;
+    if (ciPillValueEl) {
+      setTextIfChanged(ciPillValueEl, text);
+    }
   }
 
   function badgeClass(status) {
@@ -294,6 +349,14 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
     if (status === "queued") return "badge b-queued";
     if (status === "success" || status === "skipped") return "badge b-completed";
     if (status === "failure") return "badge b-failed";
+    return "badge b-unknown";
+  }
+
+  function dsbotBadgeClass(status) {
+    if (status === "running") return "badge b-running";
+    if (status === "queued" || status === "waiting_human" || status === "needs_verification") return "badge b-queued";
+    if (status === "completed") return "badge b-completed";
+    if (status === "failed" || status === "stopped") return "badge b-failed";
     return "badge b-unknown";
   }
 
@@ -339,7 +402,7 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
   }
 
   function updateAutoUI() {
-    toggleBtn.textContent = auto ? "Auto: ON (3s)" : "Auto: OFF";
+    toggleBtn.textContent = auto ? ("Auto: ON (" + (pollIntervalMs / 1000) + "s)") : "Auto: OFF";
   }
 
   function fmtBytes(n) {
@@ -357,6 +420,57 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
       pre.scrollTop = pre.scrollHeight;
     } else {
       pre.scrollTop = prevTop;
+    }
+  }
+
+  function jobLogDisplay(entry) {
+    if (!entry.fetched) {
+      return entry.error ? ("(ログ取得エラー: " + entry.error + ")") : "(ロード中...)";
+    }
+    var logParts = [];
+    if (entry.stderr) logParts.push("=== stderr ===\n" + entry.stderr);
+    if (entry.stdout) logParts.push("=== stdout ===\n" + entry.stdout);
+    return logParts.length ? logParts.join("\n\n") : "(出力なし)";
+  }
+
+  function renderJobLog(jobId) {
+    var node = jobNodes[jobId];
+    if (!node) return;
+    var entry = logEntries[jobId];
+    updateLogPrePreservingScroll(node.pre, entry ? jobLogDisplay(entry) : "(ロード中...)");
+  }
+
+  function loadJobLog(jobId) {
+    var entry = logEntries[jobId];
+    if (!entry) {
+      entry = { fetched: false, inFlight: false, stdout: "", stderr: "", lastStatus: null, error: null };
+      logEntries[jobId] = entry;
+    }
+    if (entry.inFlight) return;
+    entry.inFlight = true;
+    fetchJsonWithTimeout("/jobs/log?id=" + encodeURIComponent(jobId), FETCH_TIMEOUT_MS)
+      .then(function(data) {
+        entry.stdout = typeof data.stdout === "string" ? data.stdout : "";
+        entry.stderr = typeof data.stderr === "string" ? data.stderr : "";
+        entry.lastStatus = typeof data.status === "string" ? data.status : null;
+        entry.fetched = true;
+        entry.error = null;
+        renderJobLog(jobId);
+      })
+      .catch(function(e) {
+        entry.error = e.message;
+        renderJobLog(jobId);
+      })
+      .finally(function() {
+        entry.inFlight = false;
+      });
+  }
+
+  function maybeFetchJobLog(jobId) {
+    var entry = logEntries[jobId];
+    var status = jobStatuses[jobId];
+    if (!entry || !entry.fetched || status === "running" || entry.lastStatus === "running") {
+      loadJobLog(jobId);
     }
   }
 
@@ -418,11 +532,19 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
     det.addEventListener("toggle", function() {
       openIds[jobId] = det.open;
       syncToggleBtn();
+      if (det.open) {
+        renderJobLog(jobId);
+        maybeFetchJobLog(jobId);
+      }
     });
     logToggleBtn.addEventListener("click", function() {
       det.open = !det.open;
       openIds[jobId] = det.open;
       syncToggleBtn();
+      if (det.open) {
+        renderJobLog(jobId);
+        maybeFetchJobLog(jobId);
+      }
     });
 
     return {
@@ -490,16 +612,20 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
     }
     node.syncToggleBtn();
 
-    var logParts = [];
-    if (j.stderr) logParts.push("=== stderr ===\n" + j.stderr);
-    if (j.stdout) logParts.push("=== stdout ===\n" + j.stdout);
-    updateLogPrePreservingScroll(node.pre, logParts.length ? logParts.join("\n\n") : "(出力なし)");
+    jobStatuses[jobId] = j.status || "";
+    if (node.det.open) {
+      renderJobLog(jobId);
+      maybeFetchJobLog(jobId);
+    } else if (!logEntries[jobId]) {
+      updateLogPrePreservingScroll(node.pre, "");
+    }
   }
 
   function render(data) {
     lastData = data;
     errBox.style.display = "none";
     clear(summaryEl);
+    ciPillValueEl = null;
     var jobs = (data.jobs && data.jobs.jobs) || [];
     var running = (data.jobs && data.jobs.running_count) || 0;
     var reserved = (data.jobs && data.jobs.reserved_slots) || 0;
@@ -508,15 +634,22 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
     var dshRetained = (data.jobs && data.jobs.dsh_retained_count) || 0;
     var agyRetained = (data.jobs && data.jobs.agy_retained_count) || 0;
     var activeClaims = (data.claims && data.claims.active) || [];
+    var dsbot = data.dsbot || null;
     var nowStr = new Date().toLocaleTimeString("ja-JP", { hour12: false });
     addPill("Running", running + " (DSH " + dshRunning + " / Agy " + agyRunning + ")");
     if (reserved > 0) addPill("Starting", reserved);
     addPill("Retained", jobs.length + " (DSH " + dshRetained + " / Agy " + agyRetained + ")");
     addPill("Leases", activeClaims.length);
+    var dsbotPillText = "unavailable";
+    if (dsbot && dsbot.status === "ok") {
+      dsbotPillText = (dsbot.running_count || 0) + " running";
+    }
+    addPill("DS Bot", dsbotPillText);
     addPill("Updated", nowStr);
     if (data.version || data.git_sha) {
       addPill("Build", "v" + (data.version || "?") + (data.git_sha ? " (" + data.git_sha + ")" : ""));
     }
+    ciPillValueEl = addPill("CI", ciPillText);
 
     var visibleJobs = jobs.filter(function(j) {
       return filter === "all" || (j.harness || "dsh") === filter;
@@ -564,26 +697,113 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
       });
     }
 
-    clear(claimsEl);
-    if (!activeClaims.length) {
-      claimsEl.appendChild(el("div", "empty", "アクティブな Lease はありません。"));
-    } else {
-      activeClaims.forEach(function(c) {
-        var card = el("div", "card lease-card");
-        var top = el("div", "row");
-        top.appendChild(el("strong", "job-id", c.resource_key || "-"));
-        top.appendChild(el("span", "badge b-running", c.holder || "-"));
-        card.appendChild(top);
-        var exp = c.expires_at_unix_secs ? new Date(c.expires_at_unix_secs * 1000).toLocaleTimeString("ja-JP", { hour12: false }) : "-";
-        card.appendChild(el("div", "meta", "expires: " + exp + (c.ref ? " | ref: " + c.ref : "")));
-        claimsEl.appendChild(card);
-      });
+    renderDsbot(dsbot);
+
+    var nextClaimsJson = JSON.stringify(activeClaims);
+    if (nextClaimsJson !== lastClaimsJson) {
+      lastClaimsJson = nextClaimsJson;
+      clear(claimsEl);
+      if (!activeClaims.length) {
+        claimsEl.appendChild(el("div", "empty", "アクティブな Lease はありません。"));
+      } else {
+        activeClaims.forEach(function(c) {
+          var card = el("div", "card lease-card");
+          var top = el("div", "row");
+          top.appendChild(el("strong", "job-id", c.resource_key || "-"));
+          top.appendChild(el("span", "badge b-running", c.holder || "-"));
+          card.appendChild(top);
+          var exp = c.expires_at_unix_secs ? new Date(c.expires_at_unix_secs * 1000).toLocaleTimeString("ja-JP", { hour12: false }) : "-";
+          card.appendChild(el("div", "meta", "expires: " + exp + (c.ref ? " | ref: " + c.ref : "")));
+          claimsEl.appendChild(card);
+        });
+      }
     }
+    updatePollInterval(data);
+  }
+
+  function updatePollInterval(data) {
+    var running = (data && data.jobs && data.jobs.running_count) || 0;
+    var dsbotRunning = (data && data.dsbot && data.dsbot.running_count) || 0;
+    var next = (running > 0 || dsbotRunning > 0) ? 3000 : 10000;
+    if (next === pollIntervalMs) return;
+    pollIntervalMs = next;
+    updateAutoUI();
+    schedule();
+  }
+
+  function renderDsbot(dsbot) {
+    var nextJson = JSON.stringify(dsbot);
+    if (nextJson === lastDsbotJson) return;
+    lastDsbotJson = nextJson;
+    clear(dsbotEl);
+    if (!dsbot) {
+      dsbotMetaEl.textContent = "unavailable";
+      dsbotEl.appendChild(el("div", "empty", "DS Bot の状態を取得できません。"));
+      return;
+    }
+    if (dsbot.status !== "ok") {
+      var reason = dsbot.reason ? " (" + dsbot.reason + ")" : "";
+      dsbotMetaEl.textContent = "unavailable" + reason;
+      dsbotEl.appendChild(el("div", "empty", "DS Bot は利用できません" + reason + "。"));
+      return;
+    }
+    var runs = Array.isArray(dsbot.runs) ? dsbot.runs : [];
+    dsbotMetaEl.textContent = "稼働中 " + (dsbot.running_count || 0) + " / 直近 " + runs.length + " 件（メタデータのみ）";
+    if (!runs.length) {
+      dsbotEl.appendChild(el("div", "empty", "DS Bot の実行履歴はありません。"));
+      return;
+    }
+    runs.forEach(function(r) {
+      var card = el("div", "card dsbot-card");
+      var top = el("div", "row");
+      var main = el("div", "job-main");
+      var badges = el("span", "badges");
+      badges.appendChild(el("span", "badge h-dsbot", "DSBOT"));
+      badges.appendChild(el("span", dsbotBadgeClass(r.status), r.status || "unknown"));
+      main.appendChild(badges);
+      main.appendChild(el("strong", "job-id", r.run_id || "-"));
+      var compactSummary = (r.target_kind || "unknown") + ":" + (r.target_name || "-")
+        + " / " + (r.mode || "-");
+      if (r.error) compactSummary += " / error: " + r.error;
+      main.appendChild(el("span", "compact-prompt compact-only", compactSummary));
+      top.appendChild(main);
+
+      var elapsed = (r.elapsed_secs !== null && r.elapsed_secs !== undefined) ? (r.elapsed_secs + "s") : "-";
+      var right = el("div", "job-right");
+      right.appendChild(el("span", "compact-elapsed", elapsed));
+      top.appendChild(right);
+      card.appendChild(top);
+
+      var meta = "target: " + (r.target_kind || "unknown") + ":" + (r.target_name || "-")
+        + " | mode: " + (r.mode || "-") + " | elapsed: " + elapsed;
+      card.appendChild(el("div", "meta", meta));
+      card.appendChild(el("div", "meta",
+        "created: " + (r.created_at || "-")
+        + " | started: " + (r.started_at || "-")
+        + " | finished: " + (r.finished_at || "-")));
+      if (r.error) {
+        card.appendChild(el("div", "meta", "error: " + r.error));
+      }
+      dsbotEl.appendChild(card);
+    });
   }
 
   function renderCi(data) {
     clear(ciEl);
     var s = data && data.summary ? data.summary : null;
+    if (data && data.error) {
+      setCiPill("取得エラー");
+    } else if (!s) {
+      setCiPill("未取得");
+    } else {
+      var pillParts = [
+        "全" + (s.total || 0),
+        "実行中" + (s.in_progress || 0),
+        "待機" + (s.queued || 0),
+        "失敗" + (s.failure || 0)
+      ];
+      setCiPill(pillParts.join(" / "));
+    }
     var parts = [];
     if (s) {
       parts.push("全" + (s.total || 0));
@@ -652,16 +872,17 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
     if (!force && nowMs - lastCiPollAt < 30000) return;
     ciInFlight = true;
     lastCiPollAt = nowMs;
-    fetch("/jobs/ci", { credentials: "same-origin", cache: "no-store" })
-      .then(function(r) {
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        return r.json();
-      })
+    fetchJsonWithTimeout("/jobs/ci", CI_FETCH_TIMEOUT_MS)
       .then(renderCi)
       .catch(function(e) {
-        ciMetaEl.textContent = "エラー";
-        clear(ciEl);
-        ciEl.appendChild(el("div", "ci-err", "CI 取得エラー: " + e.message));
+        var message = (e && e.message) ? e.message : "不明なエラー";
+        ciMetaEl.textContent = "エラー: " + message;
+        setCiPill("取得エラー");
+        if (!ciEl.querySelector(".ci-card")) {
+          clear(ciEl);
+          ciEl.appendChild(el("div", "ci-err", "CI 取得エラー: " + message));
+        }
+        lastCiPollAt = nowMs - 20000;
       })
       .finally(function() {
         ciInFlight = false;
@@ -672,11 +893,7 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
     pollCi(false);
     if (inFlight) return;
     inFlight = true;
-    fetch("/jobs/api", { credentials: "same-origin", cache: "no-store" })
-      .then(function(r) {
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        return r.json();
-      })
+    fetchJsonWithTimeout("/jobs/api", FETCH_TIMEOUT_MS)
       .then(render)
       .catch(function(e) {
         errBox.textContent = "取得エラー: " + e.message;
@@ -689,7 +906,7 @@ body.compact .ci-compact-title{display:block;flex:1;min-width:0;white-space:nowr
 
   function schedule() {
     if (timer) clearInterval(timer);
-    timer = (auto && !document.hidden) ? setInterval(poll, 3000) : null;
+    timer = (auto && !document.hidden) ? setInterval(poll, pollIntervalMs) : null;
   }
 
   compactBtn.addEventListener("click", function() {
@@ -776,6 +993,80 @@ mod tests {
         assert!(JOBS_UI_HTML.contains("pc_bridge_jobs_ui_compact"));
         assert!(JOBS_UI_HTML.contains("window.localStorage.setItem"));
         assert!(JOBS_UI_HTML.contains("body.compact"));
+        assert!(JOBS_UI_HTML.contains("id=\"dsbotList\""));
+        assert!(JOBS_UI_HTML.contains("id=\"dsbotMeta\""));
+        assert!(JOBS_UI_HTML.contains("renderDsbot"));
+    }
+
+    #[test]
+    fn test_jobs_ui_summary_ci_pill_preserves_state_across_render() {
+        assert!(JOBS_UI_HTML.contains("var ciPillText = \"読込中...\";"));
+        assert!(JOBS_UI_HTML.contains("ciPillValueEl = addPill(\"CI\", ciPillText);"));
+        assert!(JOBS_UI_HTML.contains("function setCiPill(text)"));
+        assert!(JOBS_UI_HTML.contains("setCiPill(\"取得エラー\")"));
+        assert!(JOBS_UI_HTML.contains("setCiPill(\"未取得\")"));
+        assert!(JOBS_UI_HTML.contains("\"実行中\" + (s.in_progress || 0)"));
+        assert!(JOBS_UI_HTML.contains("\"待機\" + (s.queued || 0)"));
+        assert!(JOBS_UI_HTML.contains("\"失敗\" + (s.failure || 0)"));
+        assert!(JOBS_UI_HTML.contains("nowMs - lastCiPollAt < 30000"));
+        assert!(JOBS_UI_HTML.contains("setInterval(poll, pollIntervalMs)"));
+        assert!(
+            JOBS_UI_HTML.contains("var next = (running > 0 || dsbotRunning > 0) ? 3000 : 10000;")
+        );
+    }
+
+    #[test]
+    fn test_jobs_ui_logs_are_fetched_on_demand_with_abort_timeout_and_render_cache() {
+        assert!(JOBS_UI_HTML.contains("fetchJsonWithTimeout(\"/jobs/api\", FETCH_TIMEOUT_MS)"));
+        assert!(JOBS_UI_HTML.contains("fetchJsonWithTimeout(\"/jobs/ci\", CI_FETCH_TIMEOUT_MS)"));
+        assert!(JOBS_UI_HTML.contains(
+            "fetchJsonWithTimeout(\"/jobs/log?id=\" + encodeURIComponent(jobId), FETCH_TIMEOUT_MS)"
+        ));
+        assert!(JOBS_UI_HTML.contains("encodeURIComponent(jobId)"));
+        assert!(JOBS_UI_HTML.contains("new AbortController()"));
+        assert!(JOBS_UI_HTML.contains("var FETCH_TIMEOUT_MS = 10000;"));
+        assert!(JOBS_UI_HTML.contains("var CI_FETCH_TIMEOUT_MS = 20000;"));
+        assert!(JOBS_UI_HTML.contains("function fetchJsonWithTimeout(url, timeoutMs)"));
+        assert!(JOBS_UI_HTML.contains(
+            "var timeoutError = new Error(\"タイムアウト (\" + Math.round(ms / 1000) + \"s)\");"
+        ));
+        assert!(JOBS_UI_HTML.contains("controller.abort(timeoutError)"));
+        assert!(!JOBS_UI_HTML.contains("controller.abort()"));
+        assert!(JOBS_UI_HTML.contains("if (e && e.name === \"AbortError\") throw timeoutError;"));
+        assert!(JOBS_UI_HTML.contains("lastCiPollAt = nowMs - 20000;"));
+        assert!(JOBS_UI_HTML.contains("if (!ciEl.querySelector(\".ci-card\")) {"));
+        assert!(JOBS_UI_HTML.contains("ciMetaEl.textContent = \"エラー: \" + message;"));
+        assert!(JOBS_UI_HTML.contains("if (nextJson === lastDsbotJson) return;"));
+        assert!(JOBS_UI_HTML.contains("if (nextClaimsJson !== lastClaimsJson) {"));
+        assert!(JOBS_UI_HTML.contains("maybeFetchJobLog"));
+        assert!(JOBS_UI_HTML.contains(
+            "if (!entry || !entry.fetched || status === \"running\" || entry.lastStatus === \"running\")"
+        ));
+        assert!(!JOBS_UI_HTML.contains("fetch(\"/jobs/api\""));
+        assert!(!JOBS_UI_HTML.contains("if (j.stderr) logParts.push"));
+    }
+
+    #[test]
+    fn test_jobs_ui_dsbot_card_applies_compact_mode() {
+        assert!(JOBS_UI_HTML.contains(
+            "body.compact .job-card .row,body.compact .lease-card .row,body.compact .ci-card .row,body.compact .dsbot-card .row{flex-wrap:nowrap;gap:6px;min-height:24px;}"
+        ));
+        assert!(JOBS_UI_HTML.contains(
+            "body.compact .lease-card .meta,body.compact .ci-card .prompt,body.compact .ci-card .meta,body.compact .ci-card .ci-checks,body.compact .dsbot-card .meta{display:none;}"
+        ));
+        assert!(JOBS_UI_HTML.contains(
+            "var compactSummary = (r.target_kind || \"unknown\") + \":\" + (r.target_name || \"-\")"
+        ));
+        assert!(JOBS_UI_HTML.contains("+ \" / \" + (r.mode || \"-\");"));
+        assert!(JOBS_UI_HTML.contains("if (r.error) compactSummary += \" / error: \" + r.error;"));
+        assert!(JOBS_UI_HTML.contains(
+            "main.appendChild(el(\"span\", \"compact-prompt compact-only\", compactSummary));"
+        ));
+        assert!(JOBS_UI_HTML.contains("var meta = \"target: \" + (r.target_kind || \"unknown\")"));
+        assert!(
+            JOBS_UI_HTML
+                .contains("card.appendChild(el(\"div\", \"meta\", \"error: \" + r.error));")
+        );
     }
 }
 

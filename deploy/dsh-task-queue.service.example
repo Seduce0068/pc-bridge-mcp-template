@@ -8,11 +8,13 @@ Wants=pc-bridge-mcp.service
 
 [Service]
 Type=oneshot
-TimeoutStartSec=60
+# Aligned with 30s gwscli timeout + up to DSH_TASK_QUEUE_MAX_DISPATCHES_PER_RUN (default 5) * 20s bridge calls.
+TimeoutStartSec=180
 EnvironmentFile=-%h/.config/pc-bridge-mcp/env
 Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 # Required (fail-closed): set DSH_TASK_QUEUE_TASK_LIST_ID to a dedicated Google Tasks list ID in env.
 # Optional: set DSH_TASK_QUEUE_ALLOW_WRITE=true in env if workspace-write jobs are needed.
+# Optional: set DSH_TASK_QUEUE_MAX_DISPATCHES_PER_RUN (1..=50, default 5) to bound dispatches per invocation.
 ExecStart=%h/pc-bridge-mcp/target/release/dsh-task-queue
 NoNewPrivileges=true
 PrivateTmp=true

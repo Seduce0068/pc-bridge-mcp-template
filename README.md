@@ -3,7 +3,7 @@
 Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
 （Rust, std + serde_json + Unix 限定 signal-hook, `#![forbid(unsafe_code)]`）。
 
-> 非公開 upstream と同期（最終同期日: 2026-12-28）
+> 非公開 upstream と同期（最終同期日: 2026-12-31）
 
 ## 構成
 
@@ -41,6 +41,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - `PC_BRIDGE_ALLOW_ACTIONS`（書き込み・実行系ツールを有効にする場合のみ `true` / `1`）
 - `PC_BRIDGE_ATOMIC_INSTALL_ALLOWLIST`（任意・カンマまたはコロン区切り。`pc.atomic_install_binary` で `~/.local/bin/<name>` への配置を許可するバイナリ名を追加する。先頭に `=` を付けると既定リストを置換する。不正エントリは `WARN:` を出して無視し、有効リストは起動バナーへ出力する）
 - `PC_BRIDGE_SYNC_UNIT_ALLOWLIST`（任意・カンマまたはコロン区切り。`pc.trigger_sync_unit` で起動を許可する systemd `--user` `.service` ユニット名。未設定時は既定 `all-repos-notebook.service`。明示空値や全エントリ不正時は空リストとなり fail-closed で拒否し、不正エントリは `WARN:` を出して無視する）
+- `PC_BRIDGE_READONLY_CURL_ALLOWLIST`（任意・カンマ区切りの `<port>:<path_prefix>` 形式。`pc.run_readonly_cmd` の `curl http://127.0.0.1` で許可するループバックポートとパスプレフィックス。未設定時は既定 `8088:/healthz,8088:/readyz,14490:/__health,14491:/__health,14181:/ping,14183:/ping`。明示空値や全エントリ不正時は空リストとなり fail-closed で拒否し、不正エントリは `WARN:` を出して無視する）
 - `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS`（既定 `false`。`pc.dsh_run_start` の `permission_mode: "danger-full-access"` を明示許可する場合のみ `true` / `1`）
 - `PC_BRIDGE_ALLOW_AGY_AUTO`（既定 `false`。`pc.agy_run_start` / `pc.agy_run_status` / `pc.agy_run_cancel` の公開（`PC_BRIDGE_ALLOW_ACTIONS=true` も必要）と `pc.quota_status` の `agy usage` 取得を有効化する場合のみ `true` / `1`）
 - `PC_BRIDGE_ALLOW_DSBOT_AUTO`（既定 `false`。`pc.dsbot_run_start` / `pc.dsbot_run_status` / `pc.dsbot_run_cancel` の公開（`PC_BRIDGE_ALLOW_ACTIONS=true` も必要）を有効化する場合のみ `true` / `1`）
@@ -54,10 +55,14 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - `PC_BRIDGE_DSH_SCOPE_MEMORY_HIGH`・`PC_BRIDGE_DSH_SCOPE_MEMORY_MAX`・`PC_BRIDGE_DSH_SCOPE_MEMORY_SWAP_MAX`（任意・上記 scope のメモリ値。未設定/空は既定値）・`PC_BRIDGE_DSH_SCOPE_SYSTEMD_RUN`（任意・`systemd-run` のパス。既定 `/usr/bin/systemd-run`）
 - `PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS`（非同期 agy ジョブの同時実行上限。既定 `10`、許容範囲 `1`〜`32`）
 - `PC_BRIDGE_NOTIFY_ON_JOB_FINISH`（既定 `true`。非同期 DSH ジョブ終了時のスマホ通知を無効化する場合は `false` / `0`）
-- `PC_BRIDGE_DSH_DONE_EMAIL_ENABLED`（既定 `false`。非同期 DSH / agy ジョブ完了時の `[DSH-DONE]` メール通知（`gwscli gmail send_message`）を有効化する場合のみ `true` / `1`。`pc.dsh_run_start` / `pc.agy_run_start` に任意パラメータ `notify_route` を渡すと件名末尾へ `[ROUTE:<TAG>]` を付与。`notify_route` 未指定（既定ルート）時は、メール送信ワーカーが LRF（Least-Recently-Fired）で無印 `[DSH-DONE]` と追加レーン（既定 `DSH-L2`, `DSH-L3`）を自動選択してクールダウン遅延を回避する。モデル障害分類時のみ件名末尾へ `[MODEL:<TAG>]` を追加し、本文末尾へ `model:` / `failure_category:` / `failure_detail:` の 3 行を追記する（通常時は従来の 6 行）。補助 CLI `pc-done-notify` は `pc-done` / `ci-watch` / `merge-watch` と `--route <TAG>` をサポート。`PC_BRIDGE_DSH_DONE_EMAIL_TO` 未設定または不正メール形式では無効）・`PC_BRIDGE_DSH_DONE_EMAIL_TO`・`PC_BRIDGE_DSH_DONE_GWSCLI_PATH`（未設定時は `$HOME/.local/bin/gwscli`、未存在なら `gwscli`）・`PC_BRIDGE_DSH_DONE_EMAIL_TIMEOUT_SECS`（既定 `15`、`1`〜`60` にクランプ。capacity 16 の直列キュー、ジョブ単位の重複送信防止、3 連続失敗で 600 秒 Open のサーキットブレーカー付き）・`PC_BRIDGE_DSH_DONE_LRF_LANES`（任意・既定ルート向け LRF 追加レーンのカンマ区切りリスト。既定 `"DSH-L2,DSH-L3"`。空文字 / `off` / `none`（大文字小文字不問）で追加レーン無効・無印のみ。各要素は `validate_notify_route` で検証し重複除去・不正値は警告スキップ）・`PC_BRIDGE_DSH_DONE_LRF_COOLDOWN_SECS`（任意・LRF レーンのクールダウン秒数。既定 `930`、`60`〜`3600` にクランプ）
+- `PC_BRIDGE_DSH_DONE_EMAIL_ENABLED`（既定 `false`。非同期 DSH / agy ジョブ完了時の `[DSH-DONE]` メール通知（`gwscli gmail send_message`）を有効化する場合のみ `true` / `1`。`pc.dsh_run_start` / `pc.agy_run_start` に任意パラメータ `notify_route`（単一タグ）または `notify_route_lanes`（1〜4 件の配列、`notify_route` と排他）を渡すと件名末尾へ `[ROUTE:<TAG>]` を付与（`notify_route_lanes` 指定時は送信ワーカーがスレッド専用の候補レーン群から LRF で自動選択してクールダウン遅延を回避）。`notify_route` 未指定（既定ルート）時は、メール送信ワーカーが LRF（Least-Recently-Fired）で無印 `[DSH-DONE]` と追加レーン（既定 `DSH-L2`, `DSH-L3`）を自動選択してクールダウン遅延を回避する。モデル障害分類時のみ件名末尾へ `[MODEL:<TAG>]` を追加し、本文末尾へ `model:` / `failure_category:` / `failure_detail:` の 3 行を追記する（通常時は従来の 6 行）。補助 CLI `pc-done-notify` は `pc-done` / `ci-watch` / `merge-watch` と `--route <TAG>` をサポート。`PC_BRIDGE_DSH_DONE_EMAIL_TO` 未設定または不正メール形式では無効）・`PC_BRIDGE_DSH_DONE_EMAIL_TO`・`PC_BRIDGE_DSH_DONE_GWSCLI_PATH`（未設定時は `$HOME/.local/bin/gwscli`、未存在なら `gwscli`）・`PC_BRIDGE_DSH_DONE_EMAIL_TIMEOUT_SECS`（既定 `15`、`1`〜`60` にクランプ。capacity 16 の直列キュー、ジョブ単位の重複送信防止、3 連続失敗で 600 秒 Open のサーキットブレーカー付き）・`PC_BRIDGE_DSH_DONE_LRF_LANES`（任意・既定ルート向け LRF 追加レーンのカンマ区切りリスト。既定 `"DSH-L2,DSH-L3"`。空文字 / `off` / `none`（大文字小文字不問）で追加レーン無効・無印のみ。各要素は `validate_notify_route` で検証し重複除去・不正値は警告スキップ）・`PC_BRIDGE_DSH_DONE_LRF_COOLDOWN_SECS`（任意・LRF レーンのクールダウン秒数。既定 `930`、`60`〜`3600` にクランプ）
 - `PC_BRIDGE_ADB_MODEL`（任意・優先する Android 端末モデル名。未指定時は最初に見つかった実機を選択）
 - `PC_BRIDGE_HA_URL`・`PC_BRIDGE_HA_TOKEN_FILE`・`PC_BRIDGE_NTFY_TOPIC_FILE`
 - `PC_BRIDGE_HUB_ROOT`（agent-hub のローカルパス。既定 `~/agent-hub`）
+
+### Jobs UI のアクセス
+
+`/jobs/`（監視 UI / API / PWA asset）は `X-Jobs-Token`（推奨）または `X-Bridge-Token` による認証が必要です。通常のブラウザ直接アクセスではこれらのヘッダを付与できないため、Caddy `forward_auth` 等のリバースプロキシで `/jobs*` にのみ `X-Jobs-Token` を注入して利用してください。`PC_BRIDGE_TOKEN`（フル権限）をブラウザや共有プロキシへ露出しない構成を推奨します。
 
 ## ツール
 
@@ -68,7 +73,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 | `pc.system_status` | PC の状態 |
 | `pc.list_dir` / `pc.read_file` | 許可ルート内（`PC_BRIDGE_ALLOW_WIDE_READ=true` 時は機微パス以外の任意パス）の一覧・読み取り |
 | `pc.git_status` / `pc.git_diff` | git 状態・差分（`PC_BRIDGE_ALLOW_WIDE_READ=true` 時は機微パス以外の任意リポジトリ可） |
-| `pc.run_readonly_cmd` | シェルなしの許可リスト診断コマンド（`systemctl --user` / `journalctl --user` / `readlink` / `ls` / `stat` / `sha256sum` / `ss` / `ps` / `df` / `free` / `curl http://127.0.0.1` のみ。`/usr/bin`・`/bin` 絶対パス＋固定 `PATH=/usr/bin:/bin`、正のフラグ許可リスト、32KB/ストリーム上限） |
+| `pc.run_readonly_cmd` | シェルなしの許可リスト診断コマンド（`systemctl --user` / `journalctl --user` / `readlink` / `ls` / `stat` / `sha256sum` / `ss` / `ps` / `df` / `free` / `curl http://127.0.0.1`（`PC_BRIDGE_READONLY_CURL_ALLOWLIST` 許可ポート・パスのみ）に限定。`/usr/bin`・`/bin` 絶対パス＋固定 `PATH=/usr/bin:/bin`、正のフラグ許可リスト、32KB/ストリーム上限） |
 | `pc.dsh_models` | DSH モデルカタログとクールダウン／`blocked` 健全性状態（`health_file` パスを含む） |
 | `pc.quota_status` | `agy usage`（120秒 TTL キャッシュ・15秒スロットル・single-flight・stderr 破棄）と `pc.dsh_models` 健全性状態を統合返却する読み取り専用ツール（`agy` 取得は `PC_BRIDGE_ALLOW_AGY_AUTO` でゲート） |
 | `phone.status` / `phone.list_files` | Android の状態・ファイル一覧 |
@@ -112,8 +117,8 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - `pc.dsh_run_*`（`start` / `status` / `cancel`）は一体で `PC_BRIDGE_ALLOW_ACTIONS` 必須（`false` 時はいずれも Fail-Closed で拒否）とし、`cwd` / `add_dirs` は許可ルート内に制限する（`cwd` 省略時の既定 `/tmp` も `PC_BRIDGE_ALLOWED_ROOTS` 内に含まれる場合のみ許可）。同時実行数（既定10、`PC_BRIDGE_MAX_CONCURRENT_DSH_JOBS` で1〜32または`0`/`unlimited`）・出力容量（ストリームあたり256KiB）・タイムアウト（既定 `0`＝無制限。`PC_BRIDGE_MAX_DSH_TIMEOUT_SECS` に `30` 以上を指定した場合のみ省略時既定・正値上限が適用され、`timeout_secs: 0` は常に無制限・負数は拒否）を強制し、`danger-full-access` は既定拒否（Fail-Closed）で `PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS=true` / `1` の場合のみ許可する。
 - `pc.dsbot_run_*`（`start` / `status` / `cancel`）は `PC_BRIDGE_ALLOW_ACTIONS=true` かつ `PC_BRIDGE_ALLOW_DSBOT_AUTO=true` の二重ゲートで公開し、接続先を `127.0.0.1` に固定する。`PC_BRIDGE_DSBOT_API_TOKEN` は 8 文字以上を必須として redaction 対象にし、`parse_http_response` / `decode_chunked_body` のエラー経路も含めて秘密をマスクする。宛先は bot/group allowlist で検証し、`vault-keeper` / `vault_keeper` は設定値に関わらず常に拒否する。
 - 監査ログ（`audit.jsonl`）の書き込み失敗は握り潰さず、`stderr` への `WARN:` 出力と失敗カウンタ（`pc.system_status` の `audit_log_failures`）で可視化する。
-- **子プロセス環境変数契約**: すべての本番サブプロセス起動は `security::scrubbed_command` を経由し、ブリッジ秘密変数（`PC_BRIDGE_TOKEN` / `PC_BRIDGE_TOKEN_FILE` / `PC_BRIDGE_JOBS_TOKEN` / `PC_BRIDGE_JOBS_TOKEN_FILE` / `PC_BRIDGE_HA_TOKEN_FILE` / `PC_BRIDGE_NTFY_TOPIC_FILE` / `NTFY_TOPIC` / `PC_CLI_TOKEN` および `PC_BRIDGE_*_{TOKEN,SECRET,KEY,PASSWORD}`、大文字小文字不問）のみを `env::vars_os()` ベースで除去する。非秘密設定（`PC_BRIDGE_ALLOWED_ROOTS` / `PC_BRIDGE_BIND` 等）および DSH/ユーザー環境変数（`DSH_*` / プロバイダ鍵 / `SSH_AUTH_SOCK` / `PATH` 等）は温存する。
-- **応答マスク境界**: ツール成功出力（`mcp.rs` の `Ok` 境界および `dsh_run_status` の `stdout` / `stderr`）は既知秘密のみを置換し、コード差分や設定例を破壊しない。`PC_BRIDGE_TOKEN` および `PC_BRIDGE_JOBS_TOKEN`（設定時）は起動時に 8 バイト以上を強制（Fail-Closed）し常にマスクする。`NTFY_TOPIC` は URL 形式（`https://ntfy.sh/<topic>`）を長さ問わず常にマスクするが、裸文字列置換は一般語句の誤破壊を避けるため 8 文字以上のみ適用する（8 文字未満では裸文字列置換をスキップし起動時 `WARN:` を出すため、運用上は 8 文字以上のランダムなトピック名を使用する）。エラー応答には汎用パターン（`Bearer` / `api_key=` / `token=` 等）および裸のプロバイダ鍵（`sk-...` / `AIza...` / `ghp_...` 等）を含む `redact_secrets` を適用する。DSH 障害理由の永続化時は `http://` / `https://`（大文字小文字不問）を `[REDACTED_URL]` に置換する。
+- **子プロセス環境変数契約**: すべての本番サブプロセス起動は `security::scrubbed_command` を経由し、ブリッジ秘密変数（`PC_BRIDGE_TOKEN` / `PC_BRIDGE_TOKEN_FILE` / `PC_BRIDGE_HA_TOKEN_FILE` / `PC_BRIDGE_NTFY_TOPIC_FILE` / `NTFY_TOPIC` / `PC_CLI_TOKEN` および `PC_BRIDGE_*_{TOKEN,SECRET,KEY,PASSWORD}`、大文字小文字不問）のみを `env::vars_os()` ベースで除去する。非秘密設定（`PC_BRIDGE_ALLOWED_ROOTS` / `PC_BRIDGE_BIND` 等）および DSH/ユーザー環境変数（`DSH_*` / プロバイダ鍵 / `SSH_AUTH_SOCK` / `PATH` 等）は温存する。
+- **応答マスク境界**: ツール成功出力（`mcp.rs` の `Ok` 境界および `dsh_run_status` の `stdout` / `stderr`）は既知秘密のみを置換し、コード差分や設定例を破壊しない。`PC_BRIDGE_TOKEN` は起動時に 8 文字以上を強制（Fail-Closed）し常にマスクする。`NTFY_TOPIC` は URL 形式（`https://ntfy.sh/<topic>`）を長さ問わず常にマスクするが、裸文字列置換は一般語句の誤破壊を避けるため 8 文字以上のみ適用する（8 文字未満では裸文字列置換をスキップし起動時 `WARN:` を出すため、運用上は 8 文字以上のランダムなトピック名を使用する）。エラー応答には汎用パターン（`Bearer` / `api_key=` / `token=` 等）および裸のプロバイダ鍵（`sk-...` / `AIza...` / `ghp_...` 等）を含む `redact_secrets` を適用する。DSH 障害理由の永続化時は `http://` / `https://`（大文字小文字不問）を `[REDACTED_URL]` に置換する。
 - Unix では `pc.dsh_run_*` のジョブを独立プロセスグループ（`pgid == pid`）で起動し、キャンセル・タイムアウト・シャットダウン時にグループ単位で `TERM` → `KILL` を送出する。加えて Phase 1 として、`systemd-run` が利用可能なら非同期 DSH ジョブを `systemd-run --user --scope`（`MemoryHigh=12G` / `MemoryMax=16G` / `MemorySwapMax=2G` / `OOMPolicy=kill`）で起動し、ユニット名を `JobRecord` に保持してキャンセル・終了・シャットダウン時に `systemctl --user stop <unit>.scope` を best-effort で実行する（`--scope` はクライアントの名前空間を継承するため `PrivateTmp=true` 下の一時 patch / consult auth ファイルも参照可能）。`terminate_child_group` の KILL 後 reap は期限付き `try_wait` で行い、未回収時は自動リースを解放せず TTL まで保持する。`setsid` 等で別セッション/別プロセスグループへ明示的に離脱した子孫プロセスは PGID シグナルによる封じ込め対象外であり、scope またはサービス停止時の systemd cgroup 回収（`KillMode=control-group`）に依存する。
 
 ## 運用（デプロイ・ロールバック・ヘルスチェック）
@@ -130,7 +135,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - **`blocked`（恒久停止）**: `402` 課金（`BillingRequired`）、`401`/`403` 認証（`AuthError`）、`410`／モデル廃止（`ModelUnavailable`）は `dsh-model-health.json`（既定 `~/.config/pc-bridge-mcp/dsh-model-health.json`、`PC_BRIDGE_DSH_MODEL_HEALTH_FILE` で変更可）へ `status: "blocked"` として永続化する。`blocked` は `apply_success` や後続の過渡的失敗（`429`／クォータ）では上書きされず、古い実行中ジョブの完了が新しい課金／認証ブロックを解除しない。`pc.dsh_models` の `health_file` に状態ファイルパス、`requires_manual_reset` にリセット要否を返す。
 - **手動リセット**: サーバ停止後または稼働中に `pc-bridge-mcp --reset-blocked-models [MODEL_ID]` を実行する（`MODEL_ID` 省略時は `blocked` の全モデルを `healthy` へ戻す。`PC_BRIDGE_DSH_MODEL_HEALTH_FILE` を尊重）。分類・`blocked` 遷移・無視された古い結果・手動リセットは `stderr` へ構造化ログ（`model=... category=... detail=...`）で出力し、非同期ジョブの `pc.dsh_run_status` には `failure_category` / `failure_detail` を追加する。
 - **スキーマ互換性**: 健康状態ファイルは `version: 2` で保存する（`version: 1` は後方互換で読込）。未知の `status` は `Healthy` へ fail-open せず `blocked`（`last_failure_category: "unknown_status"`）として扱い、未対応の `version` は Fail-Closed でエラーにする。旧バイナリへロールバックすると `version: 2` の `blocked` を解釈できず healthy 扱いになるため、ロールバック時は状態ファイルのバックアップ／手動確認を行う。
-- **通知ワイヤ形式**: メール件名は従来の `[DSH-DONE] <HARNESS> <status> <job_id> (<repo>)`（`notify_route` 時は末尾に `[ROUTE:<TAG>]`）を維持し、モデル障害時のみ末尾へ `[MODEL:<TAG>]` を追加する。本文は通常 6 行の末尾に `model:` / `failure_category:` / `failure_detail:` を追記（計 9 行）。スマホ通知はタイトル `"<LABEL> <status> [<TAG>] (<cwd>)"`（100 文字上限に収まるよう `cwd` を `...` で切り詰め）、本文は従来の `"<job_id> | <elapsed>s exit=<code>"` を維持しモデル障害時のみ末尾へ `" | model=<id> detail=<detail>"` を追加する。
+- **通知ワイヤ形式**: メール件名は従来の `[DSH-DONE] <HARNESS> <status> <job_id> (<repo>)`（`notify_route` / `notify_route_lanes` 時は末尾に `[ROUTE:<TAG>]`）を維持し、モデル障害時のみ末尾へ `[MODEL:<TAG>]` を追加する。本文は通常 6 行の末尾に `model:` / `failure_category:` / `failure_detail:` を追記（計 9 行）。スマホ通知はタイトル `"<LABEL> <status> [<TAG>] (<cwd>)"`（100 文字上限に収まるよう `cwd` を `...` で切り詰め）、本文は従来の `"<job_id> | <elapsed>s exit=<code>"` を維持しモデル障害時のみ末尾へ `" | model=<id> detail=<detail>"` を追加する。
 
 ### デプロイ（systemd user service・失敗時自動ロールバック付き）
 
@@ -227,7 +232,7 @@ curl -fsS --connect-timeout 2 --max-time 5 "http://${PC_BRIDGE_BIND:-127.0.0.1:8
 
 ```bash
 set -euo pipefail
-NAME="my-tool"
+NAME="policy-guard"
 BACKUP="$(ls -1t "$HOME/.local/share/pc-bridge-mcp/backups/${NAME}.prev-"* | head -n 1)"
 test -f "$BACKUP"
 install -m 755 "$BACKUP" "$HOME/.local/bin/.${NAME}.rollback.$$"
@@ -252,7 +257,7 @@ systemctl --user enable --now dsh-task-queue.timer
 ```
 
 - **停止・ロールバック**: `systemctl --user disable --now dsh-task-queue.timer`
-- **状態保持とリカバリ**: 処理済み ID は `~/.local/state/dsh-task-queue/seen.json`（`0600`、上限 500 件・`job_id` と `dispatched_at` のみ保存）に記録される。自動削除（prune）の対象は Google Tasks 側で完了・削除された ID のみとし、未完了タスクが 500 件を超える場合は誤再実行を防ぐため Fail-Closed でエラー停止する（Google Tasks 上で処理済みタスクを完了・削除すれば再開できる）。破損や再投入が必要な場合はタイマー停止後に該当エントリまたは同ファイルを削除して再開する。
+- **状態保持とリカバリ**: 処理済み ID は排他アドバイザリロック（`~/.local/state/dsh-task-queue/.seen.lock`、`0600`）の下で `~/.local/state/dsh-task-queue/seen.json`（`0600`、上限 500 件・`job_id` と `dispatched_at` のみ保存）に記録される。1 回の起動あたり最大 `DSH_TASK_QUEUE_MAX_DISPATCHES_PER_RUN` 件（既定 5 件）まで投入し、残余タスクは次回ポーリングへ繰り越す。`dispatching` のまま 300 秒以上滞留したエントリは `pc.dsh_run_status` / `/readyz` で照合して安全に自動確定または再投入可能化し、判別不能時は Fail-Closed のまま `dsh-task-queue --clear-dispatching <task_id>` で手動解除できる。自動削除（prune）の対象は Google Tasks 側で完了・削除された ID のみとし、未完了タスクが 500 件を超える場合は誤再実行を防ぐため Fail-Closed でエラー停止する（Google Tasks 上で処理済みタスクを完了・削除すれば再開できる）。
 
 ### claims.json（クロスハーネス Lease ストア）
 

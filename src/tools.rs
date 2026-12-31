@@ -358,7 +358,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "pc.dsh_run_start",
-            "description": "Start an asynchronous local DSH headless job (gated by PC_BRIDGE_ALLOW_ACTIONS) to avoid HTTP proxy timeouts.",
+            "description": "Start an asynchronous local DSH headless job (gated by PC_BRIDGE_ALLOW_ACTIONS) to avoid HTTP proxy timeouts. Non-orchestrator threads should pass 2-lane notify_route_lanes ([\"<TAG>\", \"<TAG>-L2\"]) with mutually exclusive email_based triggers; orchestrator/cron callers using the default route should pass allow_default_route: true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -384,14 +384,19 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 24,
-                        "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing (mutually exclusive with notify_route_lanes)"
+                        "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing (mutually exclusive with notify_route_lanes and allow_default_route: true; prefer 2-lane notify_route_lanes for repeated delegations within 15 min)"
                     },
                     "notify_route_lanes": {
                         "type": "array",
                         "items": { "type": "string", "minLength": 1, "maxLength": 24 },
                         "minItems": 1,
                         "maxItems": 4,
-                        "description": "Optional list of 1..=4 ASCII route tags ([A-Z0-9_-], normalized to uppercase, deduplicated) for per-thread LRF cooldown avoidance (mutually exclusive with notify_route)"
+                        "description": "Recommended 2-lane list of 1..=4 ASCII route tags (e.g. [\"<TAG>\", \"<TAG>-L2\"], [A-Z0-9_-], normalized to uppercase, deduplicated) for per-thread LRF cooldown avoidance; register mutually exclusive email_based triggers with L1 excluding -subject:\"[ROUTE:<TAG>-L2]\" and end_time (mutually exclusive with notify_route and allow_default_route: true)"
+                    },
+                    "allow_default_route": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Set true ONLY for orchestrator/cron callers intentionally using the default unrouted [DSH-DONE] route (bypasses PC_BRIDGE_REQUIRE_NOTIFY_ROUTE warn/enforce; mutually exclusive with notify_route and notify_route_lanes)"
                     }
                 },
                 "required": ["prompt"],
@@ -461,7 +466,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         if policy.allow_agy_auto {
             tools.push(json!({
                 "name": "pc.agy_run_start",
-                "description": "Start a single-shot asynchronous local agy -p job (gated by PC_BRIDGE_ALLOW_ACTIONS and PC_BRIDGE_ALLOW_AGY_AUTO; configurable concurrency limit, default 10).",
+                "description": "Start a single-shot asynchronous local agy -p job (gated by PC_BRIDGE_ALLOW_ACTIONS and PC_BRIDGE_ALLOW_AGY_AUTO; configurable concurrency limit, default 10). Non-orchestrator threads should pass 2-lane notify_route_lanes ([\"<TAG>\", \"<TAG>-L2\"]) with mutually exclusive email_based triggers; orchestrator/cron callers using the default route should pass allow_default_route: true.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -477,14 +482,19 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                             "type": "string",
                             "minLength": 1,
                             "maxLength": 24,
-                            "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing (mutually exclusive with notify_route_lanes)"
+                            "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing (mutually exclusive with notify_route_lanes and allow_default_route: true; prefer 2-lane notify_route_lanes for repeated delegations within 15 min)"
                         },
                         "notify_route_lanes": {
                             "type": "array",
                             "items": { "type": "string", "minLength": 1, "maxLength": 24 },
                             "minItems": 1,
                             "maxItems": 4,
-                            "description": "Optional list of 1..=4 ASCII route tags ([A-Z0-9_-], normalized to uppercase, deduplicated) for per-thread LRF cooldown avoidance (mutually exclusive with notify_route)"
+                            "description": "Recommended 2-lane list of 1..=4 ASCII route tags (e.g. [\"<TAG>\", \"<TAG>-L2\"], [A-Z0-9_-], normalized to uppercase, deduplicated) for per-thread LRF cooldown avoidance; register mutually exclusive email_based triggers with L1 excluding -subject:\"[ROUTE:<TAG>-L2]\" and end_time (mutually exclusive with notify_route and allow_default_route: true)"
+                        },
+                        "allow_default_route": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Set true ONLY for orchestrator/cron callers intentionally using the default unrouted [DSH-DONE] route (bypasses PC_BRIDGE_REQUIRE_NOTIFY_ROUTE warn/enforce; mutually exclusive with notify_route and notify_route_lanes)"
                         }
                     },
                     "required": ["prompt"],

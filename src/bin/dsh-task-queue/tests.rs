@@ -145,6 +145,7 @@ fn loopback_server_contract_verifies_x_bridge_token_200_and_401_and_localhost() 
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let buf = read_full_http_request(&mut stream);
             let req = String::from_utf8_lossy(&buf).to_lowercase();
+            assert!(req.contains("\"allow_default_route\":true"), "req={req}");
             let resp = if req.contains(&format!("x-bridge-token: {expected_token}")) {
                 let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"job_id\":\"dsh-ok-1\"}"}],"isError":false}}"#;
                 format!(

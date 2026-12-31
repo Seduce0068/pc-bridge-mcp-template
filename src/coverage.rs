@@ -410,6 +410,7 @@ mod tests {
             max_dsh_timeout_secs: 1800,
             max_concurrent_agy_jobs: 10,
             notify_on_job_finish: false,
+            require_notify_route: crate::dsh_jobs::RequireNotifyRouteMode::Warn,
             adb_model: String::new(),
             ha_url: "http://127.0.0.1:8123".to_string(),
             ha_token_file: base.join("ha-token"),

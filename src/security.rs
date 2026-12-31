@@ -74,6 +74,7 @@ pub struct Config {
     pub max_dsh_timeout_secs: u64,
     pub max_concurrent_agy_jobs: usize,
     pub notify_on_job_finish: bool,
+    pub require_notify_route: crate::dsh_jobs::RequireNotifyRouteMode,
     pub adb_model: String,
     pub ha_url: String,
     pub ha_token_file: PathBuf,
@@ -296,6 +297,9 @@ impl Config {
                 .ok()
                 .as_deref(),
         )?;
+        let require_notify_route = crate::dsh_jobs::RequireNotifyRouteMode::from_env_result(
+            env::var("PC_BRIDGE_REQUIRE_NOTIFY_ROUTE"),
+        )?;
         let adb_model = env::var("PC_BRIDGE_ADB_MODEL")
             .unwrap_or_default()
             .trim()
@@ -357,6 +361,7 @@ impl Config {
             max_dsh_timeout_secs,
             max_concurrent_agy_jobs,
             notify_on_job_finish,
+            require_notify_route,
             adb_model,
             ha_url,
             ha_token_file,
@@ -389,7 +394,7 @@ impl Config {
             .map(ToString::to_string)
             .collect();
         format!(
-            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, jobs_token_configured={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, allow_dsbot_auto={}, dsbot_port={}, dsbot_token_configured={}, dsbot_bot_allowlist=[{}], dsbot_group_allowlist=[{}], allow_wide_read={}, atomic_install_allowlist=[{}], sync_unit_allowlist=[{}], readonly_curl_allowlist=[{}], max_concurrent_dsh_jobs={}, max_concurrent_agy_jobs={}, ntfy_configured={})",
+            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, jobs_token_configured={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, allow_dsbot_auto={}, dsbot_port={}, dsbot_token_configured={}, dsbot_bot_allowlist=[{}], dsbot_group_allowlist=[{}], allow_wide_read={}, atomic_install_allowlist=[{}], sync_unit_allowlist=[{}], readonly_curl_allowlist=[{}], max_concurrent_dsh_jobs={}, max_concurrent_agy_jobs={}, require_notify_route={}, ntfy_configured={})",
             env!("CARGO_PKG_VERSION"),
             env!("PC_BRIDGE_GIT_SHA"),
             self.bind,
@@ -409,6 +414,7 @@ impl Config {
             readonly_curl_summary.join(","),
             self.max_concurrent_dsh_jobs,
             self.max_concurrent_agy_jobs,
+            self.require_notify_route.as_str(),
             self.ntfy_topic.is_some(),
         )
     }
@@ -446,6 +452,7 @@ impl Config {
             max_dsh_timeout_secs: DEFAULT_MAX_DSH_TIMEOUT_SECS,
             max_concurrent_agy_jobs: DEFAULT_MAX_CONCURRENT_AGY_JOBS,
             notify_on_job_finish: false,
+            require_notify_route: crate::dsh_jobs::RequireNotifyRouteMode::Warn,
             adb_model: "TEST-MODEL".to_string(),
             ha_url: "http://127.0.0.1:8123".to_string(),
             ha_token_file: PathBuf::from("/nonexistent"),

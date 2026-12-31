@@ -543,12 +543,12 @@ fn test_payload_appends_route_tag_when_configured() {
 
 #[test]
 fn test_extract_repo_and_pr_from_multiline_prompt_and_shorthand() {
-    let prompt_with_url = "以下の Gemini 作成 PR をレビューしてください。\n\n対象: example-owner/agent-hub PR #73 (https://github.com/example-owner/agent-hub/pull/73)\nhead SHA: af52031";
+    let prompt_with_url = "以下の Gemini 作成 PR をレビューしてください。\n\n対象: <owner>/agent-hub PR #73 (https://github.com/<owner>/agent-hub/pull/73)\nhead SHA: af52031";
     assert_eq!(
         extract_repo_and_pr_from_text(prompt_with_url),
         (
             Some("agent-hub".to_string()),
-            Some("https://github.com/example-owner/agent-hub/pull/73".to_string())
+            Some("https://github.com/<owner>/agent-hub/pull/73".to_string())
         )
     );
 

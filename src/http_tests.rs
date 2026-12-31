@@ -1,17 +1,13 @@
 use super::*;
+use crate::security::TestTempDir;
 use std::io::Cursor;
 use std::path::PathBuf;
 
-fn test_cfg() -> Config {
-    Config {
-        bind: "127.0.0.1:0".to_string(),
-        token: "test-http-token-12345".to_string(),
-        audit_log_path: PathBuf::from("/tmp/pc-bridge-http-test-audit.jsonl"),
-        hub_root: PathBuf::from("/tmp/pc-bridge-http-test-hub"),
-        dsh_models_file: PathBuf::from("/tmp/pc-bridge-http-test-dsh-models.json"),
-        dsh_model_health_file: PathBuf::from("/tmp/pc-bridge-http-test-dsh-model-health.json"),
-        ..Config::test_default()
-    }
+fn test_cfg() -> (Config, TestTempDir) {
+    let (mut cfg, tmp) = Config::test_with_temp_dir("pc-bridge-http-test");
+    cfg.bind = "127.0.0.1:0".to_string();
+    cfg.token = "test-http-token-12345".to_string();
+    (cfg, tmp)
 }
 
 fn send_raw_http_with_shutdown(cfg: &Config, raw_req: &str, shutting_down: bool) -> String {
@@ -150,7 +146,7 @@ fn test_read_exact_deadline_complete_short_and_expired() {
 
 #[test]
 fn test_read_request_bounds_unterminated_lines() {
-    let cfg = test_cfg();
+    let (cfg, _tmp) = test_cfg();
     let oversized = format!("GET /{} HTTP/1.1\r\n", "a".repeat(MAX_HEADER_BYTES + 64));
     let resp = send_raw_http(&cfg, &oversized);
     assert!(
@@ -161,7 +157,7 @@ fn test_read_request_bounds_unterminated_lines() {
 
 #[test]
 fn test_request_smuggling_headers_rejected() {
-    let cfg = test_cfg();
+    let (cfg, _tmp) = test_cfg();
     let te_and_cl = format!(
         "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n",
         cfg.token
@@ -228,6 +224,37 @@ fn test_request_smuggling_headers_rejected() {
         resp7.starts_with("HTTP/1.1 400 Bad Request\r\n"),
         "resp={resp7}"
     );
+
+    let dup_consult_auth = "POST /internal/agy-consult HTTP/1.1\r\nHost: localhost\r\nX-Agy-Consult-Token: first\r\nX-Agy-Consult-Token: second\r\nContent-Length: 2\r\n\r\n{}";
+    let resp8 = send_raw_http(&cfg, dup_consult_auth);
+    assert!(
+        resp8.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "resp={resp8}"
+    );
+}
+
+#[test]
+fn test_peer_disconnected_detects_close_and_keeps_live_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    server.set_nonblocking(true).unwrap();
+
+    assert!(
+        !peer_disconnected(&server),
+        "live peer must not look disconnected"
+    );
+    drop(client);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !peer_disconnected(&server) {
+        assert!(
+            Instant::now() < deadline,
+            "peer_disconnected did not observe client close"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -239,7 +266,7 @@ fn test_sanitize_log_field_strips_control_chars_and_truncates() {
 
 #[test]
 fn test_http_endpoints_and_auth() {
-    let cfg = test_cfg();
+    let (cfg, _tmp) = test_cfg();
 
     let health = send_raw_http(&cfg, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(health.starts_with("HTTP/1.1 200 OK\r\n"));
@@ -268,7 +295,7 @@ fn test_http_endpoints_and_auth() {
     assert!(draining.contains(env!("PC_BRIDGE_GIT_SHA")));
     assert!(draining.contains(r#""reason":"shutting_down""#));
 
-    let mut bad_roots_cfg = test_cfg();
+    let (mut bad_roots_cfg, _bad_roots_tmp) = test_cfg();
     bad_roots_cfg.allowed_roots = vec![PathBuf::from("/nonexistent-pc-bridge-readyz-dir")];
     let not_ready = send_raw_http(
         &bad_roots_cfg,
@@ -332,7 +359,7 @@ fn test_http_endpoints_and_auth() {
 
 #[test]
 fn test_jobs_ui_and_api_require_auth_and_serve_headers() {
-    let cfg = test_cfg();
+    let (cfg, _tmp) = test_cfg();
 
     let unauth_ui = send_raw_http(&cfg, "GET /jobs/ HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert!(unauth_ui.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
@@ -354,7 +381,11 @@ fn test_jobs_ui_and_api_require_auth_and_serve_headers() {
     assert!(ui.contains("Referrer-Policy: no-referrer"));
     assert!(ui.contains("X-Frame-Options: DENY"));
     assert!(ui.contains("DSH / Agy Jobs"));
-    assert!(ui.contains(r#"fetch("/jobs/api""#));
+    assert!(ui.contains(r#"fetchJsonWithTimeout("/jobs/api", FETCH_TIMEOUT_MS)"#));
+    assert!(ui.contains(r#"fetchJsonWithTimeout("/jobs/ci", CI_FETCH_TIMEOUT_MS)"#));
+    assert!(ui.contains(
+        r#"fetchJsonWithTimeout("/jobs/log?id=" + encodeURIComponent(jobId), FETCH_TIMEOUT_MS)"#
+    ));
 
     let api = send_raw_http(
         &cfg,
@@ -367,6 +398,7 @@ fn test_jobs_ui_and_api_require_auth_and_serve_headers() {
     assert!(api.contains("Content-Type: application/json"));
     assert!(api.contains("Cache-Control: no-store"));
     assert!(api.contains("\"jobs\""));
+    assert!(api.contains("\"dsbot\""));
     assert!(api.contains("\"claims\""));
 
     let post_jobs = send_raw_http(
@@ -381,7 +413,7 @@ fn test_jobs_ui_and_api_require_auth_and_serve_headers() {
 
 #[test]
 fn test_jobs_pwa_assets_require_auth_and_serve_headers() {
-    let cfg = test_cfg();
+    let (cfg, _tmp) = test_cfg();
 
     for path in [
         "/jobs/manifest.webmanifest",
@@ -455,7 +487,7 @@ fn test_jobs_pwa_assets_require_auth_and_serve_headers() {
 
 #[test]
 fn test_jobs_readonly_token_auth_boundary() {
-    let mut cfg = test_cfg();
+    let (mut cfg, _tmp) = test_cfg();
     cfg.jobs_token = Some("jobs-readonly-token-1234".to_string());
 
     // (a) Unauthenticated GET /jobs/ and /jobs/api remain 401.
@@ -463,6 +495,7 @@ fn test_jobs_readonly_token_auth_boundary() {
         "/jobs/",
         "/jobs/api",
         "/jobs/ci",
+        "/jobs/log?id=dsh-1",
         "/jobs/manifest.webmanifest",
         "/jobs/sw.js",
         "/jobs/icon-192.png",
@@ -502,6 +535,34 @@ fn test_jobs_readonly_token_auth_boundary() {
     );
     assert!(post_jobs.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
 
+    let post_log = send_raw_http(
+        &cfg,
+        "POST /jobs/log?id=dsh-1 HTTP/1.1\r\nHost: localhost\r\nX-Jobs-Token: jobs-readonly-token-1234\r\n\r\n",
+    );
+    assert!(post_log.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+    let invalid_log_id = send_raw_http(
+        &cfg,
+        "GET /jobs/log?id=bad%2Fid HTTP/1.1\r\nHost: localhost\r\nX-Jobs-Token: jobs-readonly-token-1234\r\n\r\n",
+    );
+    assert!(invalid_log_id.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(invalid_log_id.contains("Cache-Control: no-store"));
+
+    let missing_log_id = send_raw_http(
+        &cfg,
+        "GET /jobs/log HTTP/1.1\r\nHost: localhost\r\nX-Jobs-Token: jobs-readonly-token-1234\r\n\r\n",
+    );
+    assert!(missing_log_id.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(missing_log_id.contains("Cache-Control: no-store"));
+
+    let unknown_log_id = send_raw_http(
+        &cfg,
+        "GET /jobs/log?id=dsh-999999-999 HTTP/1.1\r\nHost: localhost\r\nX-Jobs-Token: jobs-readonly-token-1234\r\n\r\n",
+    );
+    assert!(unknown_log_id.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    assert!(unknown_log_id.contains("Cache-Control: no-store"));
+    assert!(unknown_log_id.contains(r#"{"error":"job not found"}"#));
+
     // (c) X-Jobs-Token must never grant access to /mcp (nor work as X-Bridge-Token).
     let mcp_with_jobs_header = send_raw_http(
         &cfg,
@@ -523,7 +584,7 @@ fn test_jobs_readonly_token_auth_boundary() {
     assert!(dup.starts_with("HTTP/1.1 400 Bad Request\r\n"));
 
     // When jobs_token is unset, X-Jobs-Token fails closed with 401.
-    let cfg_unset = test_cfg();
+    let (cfg_unset, _tmp_unset) = test_cfg();
     let unset_resp = send_raw_http(
         &cfg_unset,
         "GET /jobs/api HTTP/1.1\r\nHost: localhost\r\nX-Jobs-Token: jobs-readonly-token-1234\r\n\r\n",

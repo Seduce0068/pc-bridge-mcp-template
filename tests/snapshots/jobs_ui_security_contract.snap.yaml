@@ -10,6 +10,7 @@ html_structure:
   title: "DSH / Agy Jobs &amp; Leases"
   headings:
     - "Headless Jobs (DSH / Agy)"
+    - "DS Bot Runs"
     - "Active Leases"
     - "CI 進捗 (Seduce0068)"
   data_filters:
@@ -20,6 +21,15 @@ html_structure:
     - "pc_bridge_jobs_ui_compact"
     - "pc_bridge_jobs_ui_filter"
     - "pc_bridge_jobs_ui_auto"
+  summary_pills:
+    - "Running"
+    - "Starting"
+    - "Retained"
+    - "Leases"
+    - "DS Bot"
+    - "Updated"
+    - "Build"
+    - "CI"
 pwa_manifest:
   id: "/jobs/"
   name: "DSH / Agy Jobs & Leases"

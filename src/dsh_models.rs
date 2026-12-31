@@ -46,6 +46,103 @@ fn health_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+const HEALTH_LOCK_FILE: &str = ".dsh-model-health.lock";
+
+struct HealthFileLockGuard {
+    _file: Option<std::fs::File>,
+}
+
+fn health_lock_path(health_path: &Path) -> PathBuf {
+    health_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(HEALTH_LOCK_FILE)
+}
+
+fn ensure_health_dir(parent: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| {
+                format!(
+                    "failed to create DSH health dir ({}): {e}",
+                    parent.display()
+                )
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create DSH health dir ({}): {e}",
+                parent.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn lock_health_store_exclusive(health_path: &Path) -> Result<HealthFileLockGuard, String> {
+    reject_symlink(health_path)?;
+    let parent = health_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure_health_dir(parent)?;
+    let lock_path = health_lock_path(health_path);
+    reject_symlink(&lock_path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path).map_err(|e| {
+        format!(
+            "failed to open DSH health lock file ({}): {e}",
+            lock_path.display()
+        )
+    })?;
+    file.lock().map_err(|e| {
+        format!(
+            "failed to acquire exclusive DSH health lock ({}): {e}",
+            lock_path.display()
+        )
+    })?;
+    Ok(HealthFileLockGuard { _file: Some(file) })
+}
+
+fn lock_health_store_shared(health_path: &Path) -> Result<HealthFileLockGuard, String> {
+    reject_symlink(health_path)?;
+    let lock_path = health_lock_path(health_path);
+    reject_symlink(&lock_path)?;
+    let file = match OpenOptions::new().read(true).open(&lock_path) {
+        Ok(f) => {
+            f.lock_shared().map_err(|e| {
+                format!(
+                    "failed to acquire shared DSH health lock ({}): {e}",
+                    lock_path.display()
+                )
+            })?;
+            Some(f)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "failed to open DSH health lock file ({}): {e}",
+                lock_path.display()
+            ));
+        }
+    };
+    Ok(HealthFileLockGuard { _file: file })
+}
+
 pub fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -726,6 +823,13 @@ impl Drop for ProbeReservationGuard {
 
 pub fn release_probe(health_path: &Path, model_id: &str) {
     let _guard = health_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = match lock_health_store_exclusive(health_path) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("WARN: pc-bridge-mcp failed to lock DSH health before releasing probe: {e}");
+            return;
+        }
+    };
     let mut store = match load_health_store(health_path) {
         Ok(store) => store,
         Err(e) => {
@@ -749,12 +853,46 @@ pub fn resolve_and_reserve_model(
     now_unix_secs: u64,
 ) -> Result<(DshModelEntry, Option<ProbeReservationGuard>), String> {
     let catalog = load_catalog(catalog_path)?;
+    let requested_explicit = requested.is_some();
     let target = requested.unwrap_or(&catalog.default_model);
-    let entry = validate_model_against_catalog(&catalog, target)?;
+    let default_entry = validate_model_against_catalog(&catalog, target)?;
 
     let _guard = health_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = lock_health_store_exclusive(health_path)?;
     let mut store = load_health_store(health_path)?;
-    let is_probe = check_and_reserve_entry(&mut store, &entry.id, now_unix_secs)?;
+
+    // Try default/requested target first.
+    let mut selected: Option<(DshModelEntry, bool)> = None;
+    let mut default_err: Option<String> = None;
+    match check_and_reserve_entry(&mut store, &default_entry.id, now_unix_secs) {
+        Ok(is_probe) => selected = Some((default_entry.clone(), is_probe)),
+        Err(e) => default_err = Some(e),
+    }
+
+    // Auto mode only: when default is unavailable, fallback to other enabled free models
+    // in catalog order that are currently healthy or can claim a recovery probe.
+    if selected.is_none() && !requested_explicit {
+        for candidate in &catalog.models {
+            if !candidate.enabled
+                || candidate.tier != ModelTier::Free
+                || candidate.id == default_entry.id
+            {
+                continue;
+            }
+            if let Ok(is_probe) = check_and_reserve_entry(&mut store, &candidate.id, now_unix_secs)
+            {
+                selected = Some((candidate.clone(), is_probe));
+                break;
+            }
+        }
+    }
+
+    let Some((entry, is_probe)) = selected else {
+        return Err(default_err.unwrap_or_else(|| {
+            format!("model '{target}' is unavailable and no healthy enabled free fallback model was found")
+        }));
+    };
+
     if is_probe {
         save_health_store(health_path, &store)?;
     }
@@ -830,6 +968,13 @@ pub fn record_outcome(
         classify_dsh_failure(error_text)
     };
     let _guard = health_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = match lock_health_store_exclusive(health_path) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("WARN: pc-bridge-mcp failed to lock DSH model health: {e}");
+            return classification;
+        }
+    };
     let mut store = match load_health_store(health_path) {
         Ok(store) => store,
         Err(e) => {
@@ -985,6 +1130,7 @@ pub fn reset_blocked_models(
     now_unix_secs: u64,
 ) -> Result<Vec<String>, String> {
     let _guard = health_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = lock_health_store_exclusive(health_path)?;
     let mut store = load_health_store(health_path)?;
     let mut reset = Vec::new();
     match model_id {
@@ -1036,6 +1182,7 @@ pub fn models_status_json(
 ) -> Result<Value, String> {
     let catalog = load_catalog(catalog_path)?;
     let _guard = health_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _file_lock = lock_health_store_shared(health_path)?;
     let store = load_health_store(health_path)?;
 
     let items: Vec<Value> = catalog

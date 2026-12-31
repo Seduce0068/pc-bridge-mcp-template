@@ -36,6 +36,7 @@ fn fake_job(
             error: error.map(str::to_string),
             failure_category: None,
             failure_detail: None,
+            lease_warning: None,
         })),
         stdout: Arc::new(Mutex::new(out)),
         stderr: Arc::new(Mutex::new(StreamBuf::new())),
@@ -68,9 +69,10 @@ impl Drop for GlobalRegistryGuard {
 #[test]
 fn test_jobs_snapshot_and_api_merge_dsh_and_agy_jobs() {
     let secret = "tok-jobs-ui-integration-secret";
+    let (cfg, _tmp) = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
     let cfg = Config {
         token: secret.to_string(),
-        ..dummy_dsh_config(DangerFullAccessPolicy::Disabled)
+        ..cfg
     };
 
     let dsh_ids = vec!["dsh-100-5".to_string(), "dsh-200-2".to_string()];
@@ -167,6 +169,10 @@ fn test_jobs_snapshot_and_api_merge_dsh_and_agy_jobs() {
         "jobs API leaked secret: {api_text}"
     );
     let api: Value = serde_json::from_str(&api_text).unwrap();
+    assert_eq!(api["dsbot"]["status"], "unavailable");
+    assert_eq!(api["dsbot"]["reason"], "not_configured");
+    assert_eq!(api["dsbot"]["running_count"], 0);
+    assert_eq!(api["dsbot"]["runs"].as_array().unwrap().len(), 0);
     let api_jobs_val = &api["jobs"];
     assert_eq!(api_jobs_val["running_count"], 2);
     assert_eq!(api_jobs_val["reserved_slots"], 1);
@@ -181,6 +187,54 @@ fn test_jobs_snapshot_and_api_merge_dsh_and_agy_jobs() {
     for (job, (expected_id, expected_harness, _)) in api_jobs.iter().zip(expected_jobs) {
         assert_eq!(job["job_id"], expected_id);
         assert_eq!(job["harness"], expected_harness);
-        assert_eq!(job["tail_bytes_applied"], 8 * 1024);
+        assert_eq!(job["tail_bytes_applied"], 0);
+        assert_eq!(job["stdout"], "");
+        assert_eq!(job["stderr"], "");
+        assert!(job["stdout_total_bytes"].as_u64().unwrap() > 0);
     }
+
+    let log_text = jobs_log_json(&cfg, "id=dsh-100-5").unwrap();
+    assert!(
+        !log_text.contains(secret),
+        "jobs log leaked secret: {log_text}"
+    );
+    let log: Value = serde_json::from_str(&log_text).unwrap();
+    assert_eq!(log["job_id"], "dsh-100-5");
+    assert_eq!(log["stdout"], "dsh stdout [REDACTED]");
+    assert_eq!(log["stderr"], "");
+    assert_eq!(log["tail_bytes_applied"], DEFAULT_JOBS_LOG_TAIL_BYTES);
+
+    let agy_log_text = jobs_log_json(&cfg, "id=agy-300-1").unwrap();
+    let agy_log: Value = serde_json::from_str(&agy_log_text).unwrap();
+    assert_eq!(agy_log["job_id"], "agy-300-1");
+    assert_eq!(agy_log["stdout"], "agy failed stdout");
+}
+
+#[test]
+fn test_jobs_log_json_rejects_invalid_ids_and_unknown_jobs() {
+    let (cfg, _tmp) = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
+    for query in [
+        "",
+        "id=",
+        "id=bad/id",
+        "id=bad%2Fid",
+        "job_id=dsh-1",
+        "id=dsh-1&id=dsh-2",
+        "id=dsh-1&extra=1",
+        "id=dsh-1&",
+        " id=dsh-1",
+        "id=dsh 1",
+        "id=dsh-1?x=1",
+        "id=dsh-\u{3042}",
+    ] {
+        assert_eq!(
+            jobs_log_json(&cfg, query),
+            Err(JobLogError::InvalidId),
+            "query should be rejected: {query:?}"
+        );
+    }
+    assert_eq!(
+        jobs_log_json(&cfg, "id=dsh-999999-999"),
+        Err(JobLogError::NotFound)
+    );
 }

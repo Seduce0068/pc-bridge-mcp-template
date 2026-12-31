@@ -3,7 +3,10 @@ pub(super) use super::atomic_install::pc_atomic_install_binary;
 pub(super) use super::atomic_install::{atomic_install_into_dirs, sha256_hex};
 pub(super) use super::git_sanitize::{sanitize_git_diff, sanitize_git_stat};
 use super::{MAX_OUTPUT_BYTES, req_str};
-use crate::proc::{run_command_with_timeout, run_command_with_timeout_env_policy};
+use crate::proc::{
+    run_command_with_timeout, run_command_with_timeout_env_policy,
+    run_command_with_timeout_inherited_env,
+};
 use crate::security::{Config, is_sensitive_path, redact_secrets, resolve_readable_path};
 use serde_json::{Value, json};
 use std::fs;
@@ -436,7 +439,7 @@ pub(super) fn pc_dsh_ask(args: &Value, config: &Config) -> Result<String, String
         temp_patch.is_some()
     );
     let started = Instant::now();
-    let out = match run_command_with_timeout(
+    let out = match run_command_with_timeout_inherited_env(
         "dsh",
         &owned_args,
         Some(&cwd_buf),
@@ -539,17 +542,6 @@ pub(super) fn pc_notify(args: &Value) -> Result<String, String> {
 
 const MAX_READONLY_ARGS: usize = 16;
 const READONLY_FIXED_PATH: &str = "/usr/bin:/bin";
-const CURL_PROXY_REMOVE_ENVS: &[&str] = &[
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "CURL_HOME",
-];
 
 fn resolve_system_binary(program: &str) -> Result<String, String> {
     for dir in ["/usr/bin", "/bin"] {
@@ -563,38 +555,63 @@ fn resolve_system_binary(program: &str) -> Result<String, String> {
     ))
 }
 
-fn validate_loopback_http_url(url: &str) -> Result<(), String> {
+fn validate_loopback_http_url(
+    url: &str,
+    allowlist: &[crate::security::ReadonlyCurlEndpoint],
+) -> Result<(), String> {
     if url.contains('@')
         || url.contains('\\')
         || url.contains('#')
+        || url.contains('{')
+        || url.contains('}')
+        || url.contains('[')
+        || url.contains(']')
         || url.chars().any(char::is_whitespace)
         || url.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(
-            "curl URL must not contain userinfo, backslash, fragment, control chars, or whitespace"
+            "curl URL must not contain userinfo, backslash, fragment, globbing chars, control chars, or whitespace"
                 .to_string(),
         );
     }
     let Some(rest) = url.strip_prefix("http://127.0.0.1") else {
         return Err("curl only allows exact http://127.0.0.1 loopback URLs".to_string());
     };
-    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') {
-        return Ok(());
+    let (port, path_and_query) =
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') {
+            (80u16, rest)
+        } else if let Some(after_colon) = rest.strip_prefix(':') {
+            let port_end = after_colon.find(['/', '?']).unwrap_or(after_colon.len());
+            let port_str = &after_colon[..port_end];
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid loopback port in curl URL: '{port_str}'"));
+            }
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| format!("invalid loopback port in curl URL: '{port_str}'"))?;
+            if port == 0 {
+                return Err("loopback port must be 1..=65535".to_string());
+            }
+            (port, &after_colon[port_end..])
+        } else {
+            return Err("curl only allows exact http://127.0.0.1 loopback URLs".to_string());
+        };
+
+    let path = path_and_query.split('?').next().unwrap_or("");
+    if !crate::security::is_safe_readonly_curl_path(path) {
+        return Err(format!(
+            "invalid or unsafe loopback path in curl URL: '{path}'"
+        ));
     }
-    if let Some(after_colon) = rest.strip_prefix(':') {
-        let port_str = after_colon.split(['/', '?']).next().unwrap_or("");
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid loopback port in curl URL: '{port_str}'"));
-        }
-        let port: u16 = port_str
-            .parse()
-            .map_err(|_| format!("invalid loopback port in curl URL: '{port_str}'"))?;
-        if port == 0 {
-            return Err("loopback port must be 1..=65535".to_string());
-        }
-        return Ok(());
+    if allowlist.is_empty() {
+        return Err("curl readonly_curl_allowlist is empty (fail-closed)".to_string());
     }
-    Err("curl only allows exact http://127.0.0.1 loopback URLs".to_string())
+    if !allowlist.iter().any(|rule| rule.matches(port, path)) {
+        return Err(format!(
+            "loopback target 127.0.0.1:{port}{path} is not in readonly_curl_allowlist"
+        ));
+    }
+    Ok(())
 }
 
 fn is_safe_unit_or_value(s: &str) -> bool {
@@ -953,6 +970,7 @@ pub(super) fn validate_readonly_cmd(
                 "--disable".to_string(),
                 "--noproxy".to_string(),
                 "*".to_string(),
+                "--globoff".to_string(),
             ];
             for a in args {
                 if expect_max_time {
@@ -981,7 +999,7 @@ pub(super) fn validate_readonly_cmd(
                     continue;
                 }
                 if a.starts_with("http://") {
-                    validate_loopback_http_url(a)?;
+                    validate_loopback_http_url(a, &config.readonly_curl_allowlist)?;
                     url_count += 1;
                     normalized.push(a.clone());
                     continue;
@@ -1032,11 +1050,6 @@ pub(super) fn pc_run_readonly_cmd(args: &Value, config: &Config) -> Result<Strin
     let normalized_args = validate_readonly_cmd(program, &cmd_args, config)?;
     let bin_path = resolve_system_binary(program)?;
     let arg_refs: Vec<&str> = normalized_args.iter().map(String::as_str).collect();
-    let remove_envs: &[&str] = if program == "curl" {
-        CURL_PROXY_REMOVE_ENVS
-    } else {
-        &[]
-    };
     let out = run_command_with_timeout_env_policy(
         &bin_path,
         &arg_refs,
@@ -1045,7 +1058,7 @@ pub(super) fn pc_run_readonly_cmd(args: &Value, config: &Config) -> Result<Strin
         Duration::from_secs(timeout_secs),
         MAX_OUTPUT_BYTES / 2,
         &[("PATH", READONLY_FIXED_PATH)],
-        remove_envs,
+        &[],
     )?;
 
     serde_json::to_string_pretty(&json!({

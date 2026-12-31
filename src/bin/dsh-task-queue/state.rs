@@ -22,6 +22,92 @@ pub(crate) const MAX_SEEN_ENTRIES: usize = 500;
 pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_SEEN_FILE_BYTES: u64 = 512 * 1024;
 pub(crate) const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+pub(crate) const STALE_DISPATCHING_SECS: u64 = 300;
+pub(crate) const DEFAULT_MAX_DISPATCHES_PER_RUN: usize = 5;
+pub(crate) const MAX_DISPATCHES_PER_RUN_LIMIT: usize = 50;
+pub(crate) const BRIDGE_MAX_RETAINED_JOBS: usize = 32;
+
+pub(crate) struct SeenLockGuard {
+    _file: fs::File,
+}
+
+fn ensure_state_dir(parent: &Path) -> Result<(), String> {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| format!("create state dir {}: {e}", parent.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create state dir {}: {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
+fn open_seen_lock_file(state_path: &Path) -> Result<(fs::File, PathBuf), String> {
+    reject_symlink(state_path, "state file")?;
+    let parent = state_path.parent().ok_or_else(|| {
+        format!(
+            "state path {} has no parent directory",
+            state_path.display()
+        )
+    })?;
+    ensure_state_dir(parent)?;
+    let lock_path = parent.join(".seen.lock");
+    reject_symlink(&lock_path, "state lock file")?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| format!("open state lock {}: {e}", lock_path.display()))?;
+    Ok((file, lock_path))
+}
+
+pub(crate) fn try_lock_seen(state_path: &Path) -> Result<Option<SeenLockGuard>, String> {
+    let (file, lock_path) = open_seen_lock_file(state_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(SeenLockGuard { _file: file })),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => {
+            Err(format!("acquire state lock {}: {e}", lock_path.display()))
+        }
+    }
+}
+
+pub(crate) fn lock_seen_blocking(state_path: &Path) -> Result<SeenLockGuard, String> {
+    let (file, lock_path) = open_seen_lock_file(state_path)?;
+    file.lock()
+        .map_err(|e| format!("acquire state lock {}: {e}", lock_path.display()))?;
+    Ok(SeenLockGuard { _file: file })
+}
+
+pub(crate) fn parse_max_dispatches_per_run(raw: Option<&str>) -> Result<usize, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_MAX_DISPATCHES_PER_RUN);
+    };
+    let parsed = raw.parse::<usize>().map_err(|_| {
+        format!(
+            "DSH_TASK_QUEUE_MAX_DISPATCHES_PER_RUN must be an integer between 1 and {MAX_DISPATCHES_PER_RUN_LIMIT}"
+        )
+    })?;
+    if !(1..=MAX_DISPATCHES_PER_RUN_LIMIT).contains(&parsed) {
+        return Err(format!(
+            "DSH_TASK_QUEUE_MAX_DISPATCHES_PER_RUN must be between 1 and {MAX_DISPATCHES_PER_RUN_LIMIT}"
+        ));
+    }
+    Ok(parsed)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct QueueTask {

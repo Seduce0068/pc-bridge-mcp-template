@@ -113,14 +113,19 @@ fn test_quota_circuit_breaker_backoff_and_recovery() {
         false,
         1_000,
     );
-    let err = resolve_and_reserve_model(&catalog_path, &health_path, None, 1_100).unwrap_err();
+    let err =
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_100)
+            .unwrap_err();
     assert!(err.contains("cooldown"));
 
     // 3. After 300s -> half_open allows exactly 1 probe.
     let (_, mut probe) =
-        resolve_and_reserve_model(&catalog_path, &health_path, None, 1_300).unwrap();
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_300)
+            .unwrap();
     assert!(probe.is_some());
-    let err = resolve_and_reserve_model(&catalog_path, &health_path, None, 1_301).unwrap_err();
+    let err =
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_301)
+            .unwrap_err();
     assert!(err.contains("half_open"));
 
     // 4. Non-quota error during probe releases probe without extending backoff.
@@ -135,12 +140,15 @@ fn test_quota_circuit_breaker_backoff_and_recovery() {
         true,
         1_302,
     );
-    let (_, probe) = resolve_and_reserve_model(&catalog_path, &health_path, None, 1_303).unwrap();
+    let (_, probe) =
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_303)
+            .unwrap();
     assert!(probe.is_some());
     // Dropping guard without disarm simulates spawn/patch failure and releases probe!
     drop(probe);
     let (_, mut probe) =
-        resolve_and_reserve_model(&catalog_path, &health_path, None, 1_304).unwrap();
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_304)
+            .unwrap();
     assert!(probe.is_some());
 
     // 5. Quota failure during probe doubles cooldown to 600s.
@@ -155,11 +163,15 @@ fn test_quota_circuit_breaker_backoff_and_recovery() {
         true,
         1_310,
     );
-    assert!(resolve_and_reserve_model(&catalog_path, &health_path, None, 1_909).is_err());
+    assert!(
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_909)
+            .is_err()
+    );
 
     // 6. Probe after 600s succeeds -> back to healthy with persisted timestamp.
     let (_, mut probe) =
-        resolve_and_reserve_model(&catalog_path, &health_path, None, 1_910).unwrap();
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_910)
+            .unwrap();
     assert!(probe.is_some());
     if let Some(ref mut g) = probe {
         g.disarm();
@@ -214,7 +226,8 @@ fn test_stale_half_open_probe_is_reclaimed_after_restart() {
     );
     // Acquire probe at t=1300 and simulate process crash by disarming guard without recording outcome.
     let (_, mut probe) =
-        resolve_and_reserve_model(&catalog_path, &health_path, None, 1_300).unwrap();
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_300)
+            .unwrap();
     probe.as_mut().unwrap().disarm();
     drop(probe);
 
@@ -222,16 +235,20 @@ fn test_stale_half_open_probe_is_reclaimed_after_restart() {
     let err = resolve_and_reserve_model(
         &catalog_path,
         &health_path,
-        None,
+        Some(DEFAULT_DSH_MODEL),
         1_300 + PROBE_STALE_SECS - 1,
     )
     .unwrap_err();
     assert!(err.contains("half_open"));
 
     // Once PROBE_STALE_SECS elapses, the stale probe is reclaimed cleanly.
-    let (_, probe2) =
-        resolve_and_reserve_model(&catalog_path, &health_path, None, 1_300 + PROBE_STALE_SECS)
-            .unwrap();
+    let (_, probe2) = resolve_and_reserve_model(
+        &catalog_path,
+        &health_path,
+        Some(DEFAULT_DSH_MODEL),
+        1_300 + PROBE_STALE_SECS,
+    )
+    .unwrap();
     assert!(probe2.is_some());
     drop(probe2);
 
@@ -243,7 +260,9 @@ fn test_stale_half_open_probe_is_reclaimed_after_restart() {
             ),
         )
         .unwrap();
-    let (_, probe3) = resolve_and_reserve_model(&catalog_path, &health_path, None, 5_000).unwrap();
+    let (_, probe3) =
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 5_000)
+            .unwrap();
     assert!(probe3.is_some());
     drop(probe3);
 
@@ -359,7 +378,13 @@ fn test_classify_dsh_failure_categories_and_billing_block() {
     assert_eq!(ret.unwrap().category, FailureCategory::BillingRequired);
 
     // Even far in the future, Blocked model must stay rejected until manual reset.
-    let err = resolve_and_reserve_model(&catalog_path, &health_path, None, 100_000).unwrap_err();
+    let err = resolve_and_reserve_model(
+        &catalog_path,
+        &health_path,
+        Some(DEFAULT_DSH_MODEL),
+        100_000,
+    )
+    .unwrap_err();
     assert!(err.contains("blocked"), "err={err}");
     assert!(err.contains("billing_required"), "err={err}");
 
@@ -440,7 +465,13 @@ fn test_auth_and_model_unavailable_block_paths_and_manual_reset() {
     assert_eq!(auth.http_status, Some(401));
     assert_eq!(auth.code, Some("invalid_api_key"));
 
-    let err = resolve_and_reserve_model(&catalog_path, &health_path, None, 100_000).unwrap_err();
+    let err = resolve_and_reserve_model(
+        &catalog_path,
+        &health_path,
+        Some(DEFAULT_DSH_MODEL),
+        100_000,
+    )
+    .unwrap_err();
     assert!(err.contains("blocked"), "err={err}");
     assert!(err.contains("auth_error"), "err={err}");
     let status = models_status_json(&catalog_path, &health_path, 100_000).unwrap();
@@ -458,7 +489,15 @@ fn test_auth_and_model_unavailable_block_paths_and_manual_reset() {
 
     let reset = reset_blocked_models(&health_path, Some(DEFAULT_DSH_MODEL), 100_001).unwrap();
     assert_eq!(reset, vec![DEFAULT_DSH_MODEL.to_string()]);
-    assert!(resolve_and_reserve_model(&catalog_path, &health_path, None, 100_002).is_ok());
+    assert!(
+        resolve_and_reserve_model(
+            &catalog_path,
+            &health_path,
+            Some(DEFAULT_DSH_MODEL),
+            100_002
+        )
+        .is_ok()
+    );
 
     let unavailable = record_outcome(
         &health_path,
@@ -478,12 +517,28 @@ fn test_auth_and_model_unavailable_block_paths_and_manual_reset() {
         status["models"][0]["health"]["last_failure_category"],
         "model_unavailable"
     );
-    assert!(resolve_and_reserve_model(&catalog_path, &health_path, None, 100_005).is_err());
+    assert!(
+        resolve_and_reserve_model(
+            &catalog_path,
+            &health_path,
+            Some(DEFAULT_DSH_MODEL),
+            100_005
+        )
+        .is_err()
+    );
 
     // Reset-all also clears blocked entries.
     let reset_all = reset_blocked_models(&health_path, None, 100_006).unwrap();
     assert_eq!(reset_all, vec![DEFAULT_DSH_MODEL.to_string()]);
-    assert!(resolve_and_reserve_model(&catalog_path, &health_path, None, 100_007).is_ok());
+    assert!(
+        resolve_and_reserve_model(
+            &catalog_path,
+            &health_path,
+            Some(DEFAULT_DSH_MODEL),
+            100_007
+        )
+        .is_ok()
+    );
 
     let _ = fs::remove_file(&health_path);
 }
@@ -571,7 +626,10 @@ fn test_health_schema_unknown_status_and_version_fail_closed() {
         status["models"][0]["health"]["last_failure_category"],
         "unknown_status"
     );
-    assert!(resolve_and_reserve_model(&catalog_path, &health_path, None, 1_000).is_err());
+    assert!(
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_000)
+            .is_err()
+    );
 
     fs::write(
         &health_path,
@@ -580,7 +638,10 @@ fn test_health_schema_unknown_status_and_version_fail_closed() {
     .unwrap();
     let err = models_status_json(&catalog_path, &health_path, 1_000).unwrap_err();
     assert!(err.contains("unsupported"), "err={err}");
-    assert!(resolve_and_reserve_model(&catalog_path, &health_path, None, 1_000).is_err());
+    assert!(
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_000)
+            .is_err()
+    );
 
     let _ = fs::remove_file(&health_path);
 }
@@ -613,4 +674,156 @@ fn test_redaction_case_insensitive_urls_and_bare_provider_keys() {
     assert!(reason.contains("risk-assessment"), "reason={reason}");
 
     let _ = fs::remove_file(&health_path);
+}
+
+#[test]
+fn test_auto_mode_fallback_to_healthy_free_model_when_default_blocked() {
+    let catalog_path = temp_path("fallback-blocked-catalog");
+    let health_path = temp_path("fallback-blocked-health");
+
+    // Block the default model (billing/auth/model-unavailable class -> blocked).
+    record_outcome(
+        &health_path,
+        DEFAULT_DSH_MODEL,
+        false,
+        "HTTP 402 insufficient_balance",
+        false,
+        1_000,
+    );
+
+    // Auto mode (requested=None) should fallback to another enabled free model.
+    let (entry, probe) =
+        resolve_and_reserve_model(&catalog_path, &health_path, None, 1_001).unwrap();
+    assert_ne!(entry.id, DEFAULT_DSH_MODEL);
+    assert_eq!(entry.tier, ModelTier::Free);
+    assert!(entry.enabled);
+    assert!(probe.is_none(), "healthy fallback should not require probe");
+
+    // Explicit requested default remains strict/fail-closed.
+    let err =
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 1_001)
+            .unwrap_err();
+    assert!(err.contains("blocked"));
+
+    let _ = fs::remove_file(&health_path);
+}
+
+#[test]
+fn test_auto_mode_fallback_when_default_cooldown_or_half_open_inflight() {
+    let catalog_path = temp_path("fallback-cooldown-catalog");
+    let health_path = temp_path("fallback-cooldown-health");
+
+    // Put default into cooldown.
+    record_outcome(
+        &health_path,
+        DEFAULT_DSH_MODEL,
+        false,
+        "HTTP 429 Too Many Requests: quota exceeded",
+        false,
+        1_000,
+    );
+    // Auto mode should skip default cooldown and pick another free model.
+    let (entry, probe) =
+        resolve_and_reserve_model(&catalog_path, &health_path, None, 1_100).unwrap();
+    assert_ne!(entry.id, DEFAULT_DSH_MODEL);
+    assert!(probe.is_none());
+
+    // Make default half_open with in-flight probe (not stale).
+    let _ = fs::remove_file(&health_path);
+    record_outcome(
+        &health_path,
+        DEFAULT_DSH_MODEL,
+        false,
+        "HTTP 429 Too Many Requests: quota exceeded",
+        false,
+        2_000,
+    );
+    let (_default, mut probe_guard) =
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 2_300)
+            .unwrap();
+    assert!(probe_guard.is_some());
+
+    // While default probe is in-flight, auto mode should fallback.
+    let (fallback, fallback_probe) =
+        resolve_and_reserve_model(&catalog_path, &health_path, None, 2_301).unwrap();
+    assert_ne!(fallback.id, DEFAULT_DSH_MODEL);
+    assert!(fallback_probe.is_none());
+
+    // Explicit default still strict while probe in-flight.
+    let err =
+        resolve_and_reserve_model(&catalog_path, &health_path, Some(DEFAULT_DSH_MODEL), 2_301)
+            .unwrap_err();
+    assert!(err.contains("half_open"));
+
+    if let Some(ref mut g) = probe_guard {
+        g.disarm();
+    }
+    let _ = fs::remove_file(&health_path);
+}
+
+#[test]
+fn test_auto_mode_returns_error_when_no_fallback_available() {
+    let catalog_path = temp_path("fallback-none-catalog");
+    let health_path = temp_path("fallback-none-health");
+    // Catalog with only one enabled free model (default).
+    fs::write(
+        &catalog_path,
+        r#"{
+  "default_model": "opencode-go/deepseek-v4.1-flash",
+  "models": [
+    {"id":"opencode-go/deepseek-v4.1-flash","input_price":0,"output_price":0,"enabled":true,"tier":"free"}
+  ]
+}"#,
+    )
+    .unwrap();
+
+    record_outcome(
+        &health_path,
+        DEFAULT_DSH_MODEL,
+        false,
+        "HTTP 402 insufficient_balance",
+        false,
+        1_000,
+    );
+    let err = resolve_and_reserve_model(&catalog_path, &health_path, None, 1_001).unwrap_err();
+    assert!(err.contains("blocked"));
+
+    let _ = fs::remove_file(&catalog_path);
+    let _ = fs::remove_file(&health_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_health_file_lock_is_exclusive_and_shared() {
+    use std::os::unix::fs::PermissionsExt;
+    let health_path = temp_path("lock-health");
+    let lock_path = health_lock_path(&health_path);
+    let _ = fs::remove_file(&health_path);
+    let _ = fs::remove_file(&lock_path);
+
+    let _exclusive = lock_health_store_exclusive(&health_path).unwrap();
+    let meta = fs::metadata(&lock_path).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    let probe = opts.open(&lock_path).unwrap();
+    let err = probe.try_lock().unwrap_err();
+    assert!(matches!(err, std::fs::TryLockError::WouldBlock));
+    drop(probe);
+    drop(_exclusive);
+
+    let _shared = lock_health_store_shared(&health_path).unwrap();
+    let probe2 = std::fs::OpenOptions::new()
+        .read(true)
+        .open(&lock_path)
+        .unwrap();
+    // shared lock allows another shared lock
+    probe2.lock_shared().unwrap();
+    probe2.unlock().unwrap();
+    drop(probe2);
+    drop(_shared);
+
+    let _ = fs::remove_file(&health_path);
+    let _ = fs::remove_file(&lock_path);
 }

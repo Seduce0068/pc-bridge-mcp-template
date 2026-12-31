@@ -107,6 +107,7 @@ pub(super) struct JobState {
     pub(super) error: Option<String>,
     pub(super) failure_category: Option<String>,
     pub(super) failure_detail: Option<String>,
+    pub(super) lease_warning: Option<String>,
 }
 
 pub(super) struct JobRecord {
@@ -179,9 +180,18 @@ impl JobRegistry {
         }
     }
 
-    pub(super) fn find_conflicting_write_job(&self, write_paths: &[PathBuf]) -> Option<String> {
+    pub(super) fn find_conflicting_write_job_except(
+        &self,
+        write_paths: &[PathBuf],
+        exempt_holder: Option<&str>,
+    ) -> Option<String> {
         for job in &self.jobs {
             if !is_write_permission_mode(&job.permission_mode) {
+                continue;
+            }
+            if let Some(exempt) = exempt_holder
+                && format!("{}:{}", job.harness, job.id) == exempt
+            {
                 continue;
             }
             let running = job
@@ -390,14 +400,72 @@ impl Drop for SlotReservation<'_> {
     }
 }
 
+pub(super) fn sibling_registry_for(
+    registry: &Mutex<JobRegistry>,
+) -> Option<&'static Mutex<JobRegistry>> {
+    if std::ptr::eq(registry, global_registry()) {
+        Some(agy_registry())
+    } else if std::ptr::eq(registry, agy_registry()) {
+        Some(global_registry())
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
 pub(super) fn reserve_slot<'a>(
     registry: &'a Mutex<JobRegistry>,
     max_concurrent_jobs: usize,
     write_paths: &[PathBuf],
 ) -> Result<SlotReservation<'a>, String> {
-    let mut reg = registry
-        .lock()
-        .map_err(|_| "dsh job registry lock poisoned".to_string())?;
+    reserve_slot_with_peer(
+        registry,
+        sibling_registry_for(registry),
+        max_concurrent_jobs,
+        write_paths,
+        None,
+    )
+}
+
+pub(super) fn reserve_slot_with_peer<'a>(
+    registry: &'a Mutex<JobRegistry>,
+    peer_registry: Option<&Mutex<JobRegistry>>,
+    max_concurrent_jobs: usize,
+    write_paths: &[PathBuf],
+    exempt_holder: Option<&str>,
+) -> Result<SlotReservation<'a>, String> {
+    let peer = peer_registry.filter(|p| !std::ptr::eq(*p, registry));
+    // INVARIANT: Lock both registries in deterministic pointer-address order so
+    // concurrent DSH and Agy spawns can never deadlock while validating overlap.
+    let (mut reg, peer_guard) = match peer {
+        Some(peer_reg) => {
+            if (registry as *const Mutex<JobRegistry> as usize)
+                < (peer_reg as *const Mutex<JobRegistry> as usize)
+            {
+                let r = registry
+                    .lock()
+                    .map_err(|_| "dsh job registry lock poisoned".to_string())?;
+                let p = peer_reg
+                    .lock()
+                    .map_err(|_| "sibling job registry lock poisoned".to_string())?;
+                (r, Some(p))
+            } else {
+                let p = peer_reg
+                    .lock()
+                    .map_err(|_| "sibling job registry lock poisoned".to_string())?;
+                let r = registry
+                    .lock()
+                    .map_err(|_| "dsh job registry lock poisoned".to_string())?;
+                (r, Some(p))
+            }
+        }
+        None => (
+            registry
+                .lock()
+                .map_err(|_| "dsh job registry lock poisoned".to_string())?,
+            None,
+        ),
+    };
     if reg.shutting_down {
         return Err("server is shutting down; cannot start new dsh jobs".to_string());
     }
@@ -406,17 +474,27 @@ pub(super) fn reserve_slot<'a>(
             "too many concurrent dsh jobs (max {max_concurrent_jobs}); wait or cancel an active job"
         ));
     }
-    if !write_paths.is_empty()
-        && let Some(conflict_id) = reg.find_conflicting_write_job(write_paths)
-    {
-        return Err(format!(
-            "workspace write conflict: active dsh job '{conflict_id}' is already running on an overlapping directory; wait, cancel it, or use a dedicated git worktree"
-        ));
+    if !write_paths.is_empty() {
+        if let Some(conflict_id) = reg.find_conflicting_write_job_except(write_paths, exempt_holder)
+        {
+            return Err(format!(
+                "workspace write conflict: active job '{conflict_id}' is already running on an overlapping directory; wait, cancel it, or use a dedicated git worktree"
+            ));
+        }
+        if let Some(ref peer_reg) = peer_guard
+            && let Some(conflict_id) =
+                peer_reg.find_conflicting_write_job_except(write_paths, exempt_holder)
+        {
+            return Err(format!(
+                "workspace write conflict: active cross-harness job '{conflict_id}' is already running on an overlapping directory; wait, cancel it, or use a dedicated git worktree"
+            ));
+        }
     }
     reg.reserved_slots += 1;
     let tracked_paths = write_paths.to_vec();
     reg.reserved_write_paths
         .extend(tracked_paths.iter().cloned());
+    drop(peer_guard);
     Ok(SlotReservation {
         registry,
         active: true,

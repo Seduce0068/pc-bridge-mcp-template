@@ -8,13 +8,46 @@ jobs:
     harness: "dsh"
     status: "running"
     prompt_summary: "Review PR with token [REDACTED]"
-    stdout: "Authorization: Bearer [REDACTED]\nstatus=ok"
+    stdout: ""
+    stdout_total_bytes: 128
+    stderr_total_bytes: 32
+    stdout_dropped_bytes: 0
+    stderr_dropped_bytes: 0
     error: null
   - job_id: "agy-1700000001-2"
     harness: "agy"
     status: "failed"
     prompt_summary: "Audit config"
-    stdout: "done"
+    stdout: ""
+    stdout_total_bytes: 64
+    stderr_total_bytes: 16
+    stdout_dropped_bytes: 4
+    stderr_dropped_bytes: 0
     error: "rejected [REDACTED]"
 claims_summary:
   active_count: 0
+dsbot_summary:
+  status: "ok"
+  reason: null
+  running_count: 0
+  runs:
+    - run_id: "run_1700000000_1"
+      target_kind: "bot"
+      target_name: "local-builder"
+      status: "completed"
+      mode: "task"
+      created_at: "2026-01-01T00:00:00.000Z"
+      started_at: "2026-01-01T00:00:01.000Z"
+      finished_at: "2026-01-01T00:01:01.000Z"
+      elapsed_secs: 60
+      error: null
+    - run_id: "run_1700000060_2"
+      target_kind: "group"
+      target_name: "dev-office"
+      status: "failed"
+      mode: "chat"
+      created_at: "2026-01-01T00:02:00.000Z"
+      started_at: "2026-01-01T00:02:01.000Z"
+      finished_at: "2026-01-01T00:02:31.000Z"
+      elapsed_secs: 30
+      error: "bot/turn-failed: rejected [REDACTED]"

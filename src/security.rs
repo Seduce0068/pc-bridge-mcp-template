@@ -69,6 +69,7 @@ pub struct Config {
     pub allow_wide_read: bool,
     pub atomic_install_allowlist: Vec<String>,
     pub sync_unit_allowlist: Vec<String>,
+    pub readonly_curl_allowlist: Vec<ReadonlyCurlEndpoint>,
     pub max_concurrent_dsh_jobs: usize,
     pub max_dsh_timeout_secs: u64,
     pub max_concurrent_agy_jobs: usize,
@@ -269,6 +270,11 @@ impl Config {
         );
         let sync_unit_allowlist =
             parse_sync_unit_allowlist(env::var("PC_BRIDGE_SYNC_UNIT_ALLOWLIST").ok().as_deref());
+        let readonly_curl_allowlist = parse_readonly_curl_allowlist(
+            env::var("PC_BRIDGE_READONLY_CURL_ALLOWLIST")
+                .ok()
+                .as_deref(),
+        );
         let notify_on_job_finish = env::var("PC_BRIDGE_NOTIFY_ON_JOB_FINISH")
             .ok()
             .map(|v| {
@@ -346,6 +352,7 @@ impl Config {
             allow_wide_read,
             atomic_install_allowlist,
             sync_unit_allowlist,
+            readonly_curl_allowlist,
             max_concurrent_dsh_jobs,
             max_dsh_timeout_secs,
             max_concurrent_agy_jobs,
@@ -376,8 +383,13 @@ impl Config {
 
     /// Non-secret single-line startup summary for operational logs.
     pub fn startup_banner(&self) -> String {
+        let readonly_curl_summary: Vec<String> = self
+            .readonly_curl_allowlist
+            .iter()
+            .map(ToString::to_string)
+            .collect();
         format!(
-            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, jobs_token_configured={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, allow_dsbot_auto={}, dsbot_port={}, dsbot_token_configured={}, dsbot_bot_allowlist=[{}], dsbot_group_allowlist=[{}], allow_wide_read={}, atomic_install_allowlist=[{}], sync_unit_allowlist=[{}], max_concurrent_dsh_jobs={}, max_concurrent_agy_jobs={}, ntfy_configured={})",
+            "pc-bridge-mcp v{} (sha={}) listening on http://{} (allowed_roots={}, jobs_token_configured={}, allow_actions={}, allow_danger_full_access={}, allow_agy_auto={}, allow_dsbot_auto={}, dsbot_port={}, dsbot_token_configured={}, dsbot_bot_allowlist=[{}], dsbot_group_allowlist=[{}], allow_wide_read={}, atomic_install_allowlist=[{}], sync_unit_allowlist=[{}], readonly_curl_allowlist=[{}], max_concurrent_dsh_jobs={}, max_concurrent_agy_jobs={}, ntfy_configured={})",
             env!("CARGO_PKG_VERSION"),
             env!("PC_BRIDGE_GIT_SHA"),
             self.bind,
@@ -394,6 +406,7 @@ impl Config {
             self.allow_wide_read,
             self.atomic_install_allowlist.join(","),
             self.sync_unit_allowlist.join(","),
+            readonly_curl_summary.join(","),
             self.max_concurrent_dsh_jobs,
             self.max_concurrent_agy_jobs,
             self.ntfy_topic.is_some(),
@@ -428,6 +441,7 @@ impl Config {
             allow_wide_read: false,
             atomic_install_allowlist: default_atomic_install_allowlist(),
             sync_unit_allowlist: default_sync_unit_allowlist(),
+            readonly_curl_allowlist: default_readonly_curl_allowlist(),
             max_concurrent_dsh_jobs: DEFAULT_MAX_CONCURRENT_DSH_JOBS,
             max_dsh_timeout_secs: DEFAULT_MAX_DSH_TIMEOUT_SECS,
             max_concurrent_agy_jobs: DEFAULT_MAX_CONCURRENT_AGY_JOBS,
@@ -441,6 +455,57 @@ impl Config {
             dsh_models_file: PathBuf::from("/tmp/pc-bridge-mcp-test-dsh-models.json"),
             dsh_model_health_file: PathBuf::from("/tmp/pc-bridge-mcp-test-dsh-model-health.json"),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_temp_dir(prefix: &str) -> (Self, TestTempDir) {
+        let tmp = TestTempDir::new(prefix);
+        let cfg = Self {
+            audit_log_path: tmp.join("audit.jsonl"),
+            hub_root: tmp.join("hub"),
+            dsh_models_file: tmp.join("dsh-models.json"),
+            dsh_model_health_file: tmp.join("dsh-model-health.json"),
+            ..Self::test_default()
+        };
+        (cfg, tmp)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestTempDir(PathBuf);
+
+#[cfg(test)]
+impl TestTempDir {
+    pub(crate) fn new(prefix: &str) -> Self {
+        Self::new_in(&std::env::temp_dir(), prefix)
+    }
+
+    pub(crate) fn new_in(parent: &Path, prefix: &str) -> Self {
+        static TEST_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TEST_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = parent.join(format!("{prefix}-{}-{uniq}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub(crate) fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
+        self.0.join(rel)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -1044,6 +1109,107 @@ pub fn parse_sync_unit_allowlist(raw: Option<&str>) -> Vec<String> {
         }
         if !list.iter().any(|v| v == trimmed) {
             list.push(trimmed.to_string());
+        }
+    }
+    list
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadonlyCurlEndpoint {
+    pub port: u16,
+    pub path_prefix: String,
+}
+
+impl std::fmt::Display for ReadonlyCurlEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.port, self.path_prefix)
+    }
+}
+
+impl ReadonlyCurlEndpoint {
+    pub fn matches(&self, port: u16, path: &str) -> bool {
+        if self.port != port {
+            return false;
+        }
+        if self.path_prefix == "/" {
+            return path.starts_with('/');
+        }
+        path == self.path_prefix
+            || path
+                .strip_prefix(&self.path_prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+pub fn default_readonly_curl_allowlist() -> Vec<ReadonlyCurlEndpoint> {
+    [
+        (8088, "/healthz"),
+        (8088, "/readyz"),
+        (14490, "/__health"),
+        (14491, "/__health"),
+        (14181, "/ping"),
+        (14183, "/ping"),
+    ]
+    .into_iter()
+    .map(|(port, path_prefix)| ReadonlyCurlEndpoint {
+        port,
+        path_prefix: path_prefix.to_string(),
+    })
+    .collect()
+}
+
+pub fn is_safe_readonly_curl_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.len() > 256 {
+        return false;
+    }
+    if path.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '?' | '#' | '%' | '\\' | '@' | '{' | '}' | '[' | ']')
+    }) || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if path == "/" {
+        return true;
+    }
+    for seg in path[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn parse_readonly_curl_endpoint(raw: &str) -> Option<ReadonlyCurlEndpoint> {
+    let (port_str, path) = raw.split_once(':')?;
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 || !is_safe_readonly_curl_path(path) {
+        return None;
+    }
+    Some(ReadonlyCurlEndpoint {
+        port,
+        path_prefix: path.to_string(),
+    })
+}
+
+pub fn parse_readonly_curl_allowlist(raw: Option<&str>) -> Vec<ReadonlyCurlEndpoint> {
+    let Some(raw) = raw else {
+        return default_readonly_curl_allowlist();
+    };
+    let mut list = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(endpoint) = parse_readonly_curl_endpoint(trimmed) else {
+            eprintln!("WARN: ignoring invalid PC_BRIDGE_READONLY_CURL_ALLOWLIST entry: {trimmed}");
+            continue;
+        };
+        if !list.iter().any(|v| v == &endpoint) {
+            list.push(endpoint);
         }
     }
     list

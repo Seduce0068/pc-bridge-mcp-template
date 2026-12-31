@@ -405,38 +405,19 @@ fn resolve_loopback_addrs(bind: &str) -> Result<Vec<SocketAddr>, String> {
     Ok(addrs)
 }
 
-fn post_dsh_run_start(bind: &str, token: &str, spec: &DispatchSpec) -> Result<String, String> {
+fn send_loopback_http(
+    bind: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<String, String> {
     let bind = bind.trim();
-    let tok = validate_token(token)?;
+    let tok = match token {
+        Some(raw) => Some(validate_token(raw)?),
+        None => None,
+    };
     let addrs = resolve_loopback_addrs(bind)?;
-
-    let mut args = Map::new();
-    args.insert("cwd".to_string(), Value::String(spec.cwd.clone()));
-    args.insert(
-        "permission_mode".to_string(),
-        Value::String(spec.permission_mode.clone()),
-    );
-    args.insert("prompt".to_string(), Value::String(spec.prompt.clone()));
-    if let Some(dirs) = &spec.add_dirs {
-        args.insert(
-            "add_dirs".to_string(),
-            Value::Array(dirs.iter().cloned().map(Value::String).collect()),
-        );
-    }
-    if let Some(t) = spec.timeout_secs {
-        args.insert("timeout_secs".to_string(), json!(t));
-    }
-
-    let rpc = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "pc.dsh_run_start",
-            "arguments": Value::Object(args)
-        }
-    });
-    let body = serde_json::to_vec(&rpc).map_err(|e| format!("encode rpc: {e}"))?;
 
     let mut stream_opt = None;
     let mut last_connect_err = None;
@@ -467,13 +448,29 @@ fn post_dsh_run_start(bind: &str, token: &str, spec: &DispatchSpec) -> Result<St
         .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| format!("set_write_timeout: {e}"))?;
 
-    let req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: {bind}\r\nX-Bridge-Token: {tok}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {bind}\r\n");
+    if let Some(ref t) = tok {
+        req.push_str(&format!("X-Bridge-Token: {t}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n",
+            b.len()
+        ));
+    } else {
+        req.push_str("Accept: application/json\r\n");
+    }
+    req.push_str("Connection: close\r\n\r\n");
+
     stream
         .write_all(req.as_bytes())
-        .and_then(|_| stream.write_all(&body))
+        .and_then(|_| {
+            if let Some(b) = body {
+                stream.write_all(b)
+            } else {
+                Ok(())
+            }
+        })
         .and_then(|_| stream.flush())
         .map_err(|e| format!("write HTTP request: {e}"))?;
 
@@ -497,13 +494,325 @@ fn post_dsh_run_start(bind: &str, token: &str, spec: &DispatchSpec) -> Result<St
     if !status_line.contains(" 200 ") {
         return Err(sanitize_log(
             &format!("pc-bridge-mcp returned {status_line}: {}", resp_body.trim()),
-            Some(&tok),
+            tok.as_deref(),
         ));
     }
+    Ok(resp_body.trim().to_string())
+}
 
-    let parsed: Value = serde_json::from_str(resp_body.trim())
-        .map_err(|e| format!("invalid JSON-RPC response: {e}"))?;
+fn post_dsh_run_start(bind: &str, token: &str, spec: &DispatchSpec) -> Result<String, String> {
+    let tok = validate_token(token)?;
+    let mut args = Map::new();
+    args.insert("cwd".to_string(), Value::String(spec.cwd.clone()));
+    args.insert(
+        "permission_mode".to_string(),
+        Value::String(spec.permission_mode.clone()),
+    );
+    args.insert("prompt".to_string(), Value::String(spec.prompt.clone()));
+    if let Some(dirs) = &spec.add_dirs {
+        args.insert(
+            "add_dirs".to_string(),
+            Value::Array(dirs.iter().cloned().map(Value::String).collect()),
+        );
+    }
+    if let Some(t) = spec.timeout_secs {
+        args.insert("timeout_secs".to_string(), json!(t));
+    }
+
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "pc.dsh_run_start",
+            "arguments": Value::Object(args)
+        }
+    });
+    let body = serde_json::to_vec(&rpc).map_err(|e| format!("encode rpc: {e}"))?;
+    let resp_body = send_loopback_http(bind, "POST", "/mcp", Some(&tok), Some(&body))?;
+    let parsed: Value =
+        serde_json::from_str(&resp_body).map_err(|e| format!("invalid JSON-RPC response: {e}"))?;
     extract_job_id_from_mcp_response(&parsed).map_err(|e| sanitize_log(&e, Some(&tok)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BridgeJobSummary {
+    job_id: String,
+    cwd: String,
+    permission_mode: String,
+    started_at_unix_secs: u64,
+    prompt_summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BridgeStatusSnapshot {
+    jobs: Vec<BridgeJobSummary>,
+    retained_count: usize,
+    uptime_secs: Option<u64>,
+}
+
+fn prompt_summary_from_prompt(prompt: &str) -> String {
+    prompt
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().chars().take(120).collect())
+        .unwrap_or_default()
+}
+
+fn parse_dsh_status_response(parsed: &Value) -> Result<(Vec<BridgeJobSummary>, usize), String> {
+    if let Some(err) = parsed.get("error") {
+        return Err(format!("pc-bridge-mcp JSON-RPC error: {err}"));
+    }
+    let result = parsed
+        .get("result")
+        .ok_or_else(|| "pc-bridge-mcp response missing result".to_string())?;
+    if result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let detail = result
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or("tool returned isError=true");
+        return Err(format!("pc.dsh_run_status error: {detail}"));
+    }
+    let text = result
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "pc.dsh_run_status response missing result.content[0].text".to_string())?;
+    let payload: Value = serde_json::from_str(text)
+        .map_err(|e| format!("pc.dsh_run_status content text is not valid JSON: {e}"))?;
+    let retained_count = payload
+        .get("retained_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(BRIDGE_MAX_RETAINED_JOBS as u64) as usize;
+    let jobs_arr = payload
+        .get("jobs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "pc.dsh_run_status payload missing jobs array".to_string())?;
+    let mut jobs = Vec::with_capacity(jobs_arr.len());
+    for item in jobs_arr {
+        let Some(job_id) = item.get("job_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(cwd) = item.get("cwd").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(permission_mode) = item.get("permission_mode").and_then(Value::as_str) else {
+            continue;
+        };
+        let started_at_unix_secs = item
+            .get("started_at_unix_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let prompt_summary = item
+            .get("prompt_summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        jobs.push(BridgeJobSummary {
+            job_id: job_id.to_string(),
+            cwd: cwd.to_string(),
+            permission_mode: permission_mode.to_string(),
+            started_at_unix_secs,
+            prompt_summary,
+        });
+    }
+    Ok((jobs, retained_count))
+}
+
+fn fetch_bridge_status_snapshot(bind: &str, token: &str) -> Result<BridgeStatusSnapshot, String> {
+    let tok = validate_token(token)?;
+    let rpc = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "pc.dsh_run_status",
+            "arguments": {}
+        }
+    });
+    let body = serde_json::to_vec(&rpc).map_err(|e| format!("encode rpc: {e}"))?;
+    let resp_body = send_loopback_http(bind, "POST", "/mcp", Some(&tok), Some(&body))?;
+    let parsed: Value = serde_json::from_str(&resp_body)
+        .map_err(|e| format!("invalid JSON-RPC status response: {e}"))?;
+    let (jobs, retained_count) =
+        parse_dsh_status_response(&parsed).map_err(|e| sanitize_log(&e, Some(&tok)))?;
+    let uptime_secs = send_loopback_http(bind, "GET", "/readyz", None, None)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("uptime_secs").and_then(Value::as_u64));
+    Ok(BridgeStatusSnapshot {
+        jobs,
+        retained_count,
+        uptime_secs,
+    })
+}
+
+fn paths_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Reconciles stale `dispatching` markers against `pc.dsh_run_status`:
+/// - If a matching bridge job is found within the dispatch window, finalizes
+///   the marker to that real `job_id` (no duplicate dispatch).
+/// - If no matching job exists AND the bridge has been continuously up since
+///   before `dispatched_at` with `retained_count < BRIDGE_MAX_RETAINED_JOBS`,
+///   clears the stale marker so the task can be dispatched cleanly.
+/// - Otherwise stays fail-closed and logs `--clear-dispatching <task_id>`.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_stale_dispatching(
+    tasks: &[QueueTask],
+    seen: &mut BTreeMap<String, SeenEntry>,
+    state_path: &Path,
+    token: Option<&str>,
+    allow_write: bool,
+    dry_run: bool,
+    now: u64,
+    stale_after_secs: u64,
+    mut fetch_status: impl FnMut() -> Result<BridgeStatusSnapshot, String>,
+) -> usize {
+    let active_ids: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    let stale_tasks: Vec<(QueueTask, u64)> = tasks
+        .iter()
+        .filter_map(|task| {
+            let entry = seen.get(&task.id)?;
+            if entry.job_id == DISPATCHING_JOB_ID
+                && now.saturating_sub(entry.dispatched_at) >= stale_after_secs
+            {
+                Some((task.clone(), entry.dispatched_at))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if stale_tasks.is_empty() {
+        return 0;
+    }
+
+    let snapshot = match fetch_status() {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!(
+                "dsh-task-queue: cannot reconcile {} stale dispatching task(s) (bridge status unavailable, staying fail-closed): {}",
+                stale_tasks.len(),
+                sanitize_log(&err, token)
+            );
+            return 0;
+        }
+    };
+
+    let mut reconciled = 0usize;
+    let mut dirty = false;
+    for (task, dispatched_at) in stale_tasks {
+        let Ok(spec) = parse_dispatch_spec(&task.body, allow_write) else {
+            continue;
+        };
+        let expected_summary = prompt_summary_from_prompt(&spec.prompt);
+        let window_start = dispatched_at.saturating_sub(5);
+        let window_end = dispatched_at.saturating_add(stale_after_secs);
+
+        if let Some(matched) = snapshot.jobs.iter().find(|job| {
+            job.permission_mode == spec.permission_mode
+                && job.prompt_summary == expected_summary
+                && job.started_at_unix_secs >= window_start
+                && job.started_at_unix_secs <= window_end
+                && paths_match(&job.cwd, &spec.cwd)
+        }) {
+            println!(
+                "dsh-task-queue: reconciled stale dispatching task {} -> job_id={}",
+                sanitize_log(&task.id, token),
+                sanitize_log(&matched.job_id, token)
+            );
+            if !dry_run {
+                seen.insert(
+                    task.id.clone(),
+                    SeenEntry {
+                        job_id: matched.job_id.clone(),
+                        dispatched_at: matched.started_at_unix_secs,
+                    },
+                );
+                dirty = true;
+            }
+            reconciled += 1;
+            continue;
+        }
+
+        let age = now.saturating_sub(dispatched_at);
+        let proved_unstarted = snapshot.retained_count < BRIDGE_MAX_RETAINED_JOBS
+            && snapshot
+                .uptime_secs
+                .is_some_and(|up| up > age.saturating_add(10));
+        if proved_unstarted {
+            println!(
+                "dsh-task-queue: clearing unstarted stale dispatching marker for task {} (age={}s, bridge_retained={})",
+                sanitize_log(&task.id, token),
+                age,
+                snapshot.retained_count
+            );
+            if !dry_run {
+                seen.remove(&task.id);
+                dirty = true;
+            }
+            reconciled += 1;
+        } else {
+            eprintln!(
+                "dsh-task-queue: stale dispatching task {} (age={}s) could not be reconciled safely (retained={}, uptime={:?}); run 'dsh-task-queue --clear-dispatching {}' after verifying",
+                sanitize_log(&task.id, token),
+                age,
+                snapshot.retained_count,
+                snapshot.uptime_secs,
+                sanitize_log(&task.id, token)
+            );
+        }
+    }
+
+    if dirty && let Err(err) = save_seen(state_path, seen, &active_ids) {
+        eprintln!(
+            "dsh-task-queue: failed to persist reconciled state: {}",
+            sanitize_log(&err, token)
+        );
+    }
+    reconciled
+}
+
+fn clear_dispatching_entry(state_path: &Path, task_id: &str) -> Result<(), String> {
+    let trimmed = task_id.trim();
+    if trimmed.is_empty() {
+        return Err("--clear-dispatching requires a non-empty task_id".to_string());
+    }
+    let _lock = lock_seen_blocking(state_path)?;
+    let mut seen = load_seen(state_path)?;
+    match seen.get(trimmed) {
+        None => Err(format!(
+            "task '{}' not found in {}",
+            sanitize_log(trimmed, None),
+            state_path.display()
+        )),
+        Some(entry) if entry.job_id != DISPATCHING_JOB_ID => Err(format!(
+            "task '{}' is not in '{}' state (current job_id='{}'); refusing to clear confirmed dispatch",
+            sanitize_log(trimmed, None),
+            DISPATCHING_JOB_ID,
+            sanitize_log(&entry.job_id, None)
+        )),
+        Some(_) => {
+            seen.remove(trimmed);
+            let active_ids: HashSet<String> = seen.keys().cloned().collect();
+            save_seen(state_path, &mut seen, &active_ids)?;
+            println!(
+                "dsh-task-queue: cleared stale dispatching marker for task {}",
+                sanitize_log(trimmed, None)
+            );
+            Ok(())
+        }
+    }
 }
 
 const DISPATCHING_JOB_ID: &str = "dispatching";
@@ -512,15 +821,17 @@ const DISPATCHING_JOB_ID: &str = "dispatching";
 struct DispatchOutcome {
     dispatched: usize,
     skipped: usize,
+    deferred: usize,
     failures: usize,
 }
 
-/// Dispatch every not-yet-seen task exactly once.
+/// Dispatch every not-yet-seen task exactly once, up to `max_dispatches` per run.
 ///
 /// A `dispatching` marker is persisted *before* the side-effecting dispatch and
 /// finalized with the real job id afterwards. If the final write fails, the
 /// marker stays on disk and the task is skipped on the next run (at-most-once)
 /// instead of being dispatched twice.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_pending_tasks(
     tasks: Vec<QueueTask>,
     seen: &mut BTreeMap<String, SeenEntry>,
@@ -528,21 +839,28 @@ fn dispatch_pending_tasks(
     token: Option<&str>,
     allow_write: bool,
     dry_run: bool,
+    max_dispatches: usize,
     mut dispatch: impl FnMut(&DispatchSpec) -> Result<String, String>,
 ) -> Result<DispatchOutcome, String> {
     let mut outcome = DispatchOutcome::default();
     let active_ids: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    let mut attempted = 0usize;
 
     for task in tasks {
         if let Some(entry) = seen.get(&task.id) {
             if entry.job_id == DISPATCHING_JOB_ID {
                 eprintln!(
-                    "dsh-task-queue: skipping task {}: previous dispatch is unconfirmed (dispatching marker from {}); verify the job and complete the Google Task or remove the state entry",
+                    "dsh-task-queue: skipping task {}: previous dispatch is unconfirmed (dispatching marker from {}); verify the job and complete the Google Task or run 'dsh-task-queue --clear-dispatching {}'",
                     sanitize_log(&task.id, token),
-                    entry.dispatched_at
+                    entry.dispatched_at,
+                    sanitize_log(&task.id, token)
                 );
             }
             outcome.skipped += 1;
+            continue;
+        }
+        if max_dispatches > 0 && attempted >= max_dispatches {
+            outcome.deferred += 1;
             continue;
         }
         let spec = match parse_dispatch_spec(&task.body, allow_write) {
@@ -565,6 +883,7 @@ fn dispatch_pending_tasks(
                 sanitize_log(&spec.cwd, None),
                 spec.permission_mode
             );
+            attempted += 1;
             outcome.dispatched += 1;
             continue;
         }
@@ -595,6 +914,7 @@ fn dispatch_pending_tasks(
             continue;
         }
 
+        attempted += 1;
         match dispatch(&spec) {
             Ok(job_id) => {
                 println!(
@@ -643,7 +963,24 @@ fn dispatch_pending_tasks(
         }
     }
 
+    if outcome.deferred > 0 {
+        println!(
+            "dsh-task-queue: reached per-run dispatch cap ({max_dispatches}); deferred {} task(s) to next poll",
+            outcome.deferred
+        );
+    }
+
     Ok(outcome)
+}
+
+fn resolve_state_path() -> PathBuf {
+    env::var("DSH_TASK_QUEUE_STATE")
+        .map(|s| expand_tilde(&s))
+        .unwrap_or_else(|_| {
+            home_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(".local/state/dsh-task-queue/seen.json")
+        })
 }
 
 fn run_once(dry_run: bool) -> Result<(), String> {
@@ -655,29 +992,65 @@ fn run_once(dry_run: bool) -> Result<(), String> {
             "DSH_TASK_QUEUE_TASK_LIST_ID is required (fail-closed: configure a dedicated Google Tasks list ID)".to_string()
         })?;
 
-    let state_path = env::var("DSH_TASK_QUEUE_STATE")
-        .map(|s| expand_tilde(&s))
-        .unwrap_or_else(|_| {
-            home_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(".local/state/dsh-task-queue/seen.json")
-        });
+    let state_path = resolve_state_path();
     let bind = env::var("PC_BRIDGE_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
     let gwscli = env::var("GWSCLI_BIN").unwrap_or_else(|_| DEFAULT_GWSCLI.to_string());
     let allow_write = env_flag("DSH_TASK_QUEUE_ALLOW_WRITE");
+    let max_dispatches = parse_max_dispatches_per_run(
+        env::var("DSH_TASK_QUEUE_MAX_DISPATCHES_PER_RUN")
+            .ok()
+            .as_deref(),
+    )?;
+
+    let _lock = if dry_run {
+        None
+    } else {
+        match try_lock_seen(&state_path)? {
+            Some(guard) => Some(guard),
+            None => {
+                println!(
+                    "dsh-task-queue: another instance holds the state lock for {}; skipping run",
+                    state_path.display()
+                );
+                return Ok(());
+            }
+        }
+    };
 
     let mut seen = load_seen(&state_path)?;
     let tasks = fetch_all_queue_tasks(&gwscli, &required_list_id)?;
     let active_ids: HashSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
     prune_seen(&mut seen, &active_ids, MAX_SEEN_ENTRIES)?;
 
-    let token = if dry_run || tasks.iter().all(|t| seen.contains_key(&t.id)) {
-        None
-    } else {
+    let now = now_unix_secs();
+    let has_stale_dispatching = tasks.iter().any(|t| {
+        seen.get(&t.id).is_some_and(|e| {
+            e.job_id == DISPATCHING_JOB_ID
+                && now.saturating_sub(e.dispatched_at) >= STALE_DISPATCHING_SECS
+        })
+    });
+    let has_unseen = tasks.iter().any(|t| !seen.contains_key(&t.id));
+    let token = if (!dry_run && has_unseen) || has_stale_dispatching {
         Some(load_token()?)
+    } else {
+        None
     };
 
     let tok = token.as_deref().unwrap_or("");
+    if has_stale_dispatching {
+        reconcile_stale_dispatching(
+            &tasks,
+            &mut seen,
+            &state_path,
+            token.as_deref(),
+            allow_write,
+            dry_run,
+            now,
+            STALE_DISPATCHING_SECS,
+            || fetch_bridge_status_snapshot(&bind, tok),
+        );
+    }
+
     let outcome = dispatch_pending_tasks(
         tasks,
         &mut seen,
@@ -685,13 +1058,14 @@ fn run_once(dry_run: bool) -> Result<(), String> {
         token.as_deref(),
         allow_write,
         dry_run,
+        max_dispatches,
         |spec| post_dsh_run_start(&bind, tok, spec),
     )?;
 
-    if outcome.dispatched > 0 || dry_run {
+    if outcome.dispatched > 0 || outcome.deferred > 0 || dry_run {
         println!(
-            "dsh-task-queue: dispatched={} skipped={} failures={}",
-            outcome.dispatched, outcome.skipped, outcome.failures
+            "dsh-task-queue: dispatched={} skipped={} deferred={} failures={}",
+            outcome.dispatched, outcome.skipped, outcome.deferred, outcome.failures
         );
     }
     if outcome.failures > 0 {
@@ -702,23 +1076,47 @@ fn run_once(dry_run: bool) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let mut dry_run = false;
-    for arg in env::args().skip(1) {
+    let mut clear_dispatching: Option<String> = None;
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("Usage: dsh-task-queue [--dry-run]");
+                println!("Usage: dsh-task-queue [--dry-run] [--clear-dispatching <task_id>]");
                 return ExitCode::SUCCESS;
             }
             "--dry-run" => dry_run = true,
+            "--clear-dispatching" => match args.next() {
+                Some(task_id) if !task_id.trim().is_empty() => {
+                    clear_dispatching = Some(task_id);
+                }
+                _ => {
+                    eprintln!("dsh-task-queue: --clear-dispatching requires a <task_id> argument");
+                    return ExitCode::from(2);
+                }
+            },
+            other if other.starts_with("--clear-dispatching=") => {
+                let task_id = &other["--clear-dispatching=".len()..];
+                if task_id.trim().is_empty() {
+                    eprintln!("dsh-task-queue: --clear-dispatching requires a non-empty <task_id>");
+                    return ExitCode::from(2);
+                }
+                clear_dispatching = Some(task_id.to_string());
+            }
             other => {
                 eprintln!(
-                    "dsh-task-queue: unknown argument '{}' (usage: dsh-task-queue [--dry-run])",
+                    "dsh-task-queue: unknown argument '{}' (usage: dsh-task-queue [--dry-run] [--clear-dispatching <task_id>])",
                     sanitize_log(other, None)
                 );
                 return ExitCode::from(2);
             }
         }
     }
-    match run_once(dry_run) {
+    let res = if let Some(task_id) = clear_dispatching {
+        clear_dispatching_entry(&resolve_state_path(), &task_id)
+    } else {
+        run_once(dry_run)
+    };
+    match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("dsh-task-queue: {}", sanitize_log(&err, None));

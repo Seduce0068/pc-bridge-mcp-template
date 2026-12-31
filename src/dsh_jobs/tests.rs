@@ -1,5 +1,5 @@
 use super::*;
-use crate::security::DangerFullAccessPolicy;
+use crate::security::{DangerFullAccessPolicy, TestTempDir};
 use std::env;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -11,9 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) fn wait_until_terminal(registry: &Mutex<JobRegistry>, job_id: &str) -> Value {
+    let (cfg, _tmp) = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let cfg = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
         let text =
             dsh_run_status_in_registry(registry, &json!({ "job_id": job_id }), &cfg).unwrap();
         let v: Value = serde_json::from_str(&text).unwrap();
@@ -53,17 +53,12 @@ fn test_validate_permission_mode() {
     assert!(validate_permission_mode("full-access", DangerFullAccessPolicy::Disabled).is_err());
 }
 
-pub(super) fn dummy_dsh_config(danger_policy: DangerFullAccessPolicy) -> Config {
-    Config {
-        token: "secret".to_string(),
-        allow_actions: true,
-        allow_danger_full_access: danger_policy.is_allowed(),
-        audit_log_path: PathBuf::from("/tmp/pc-bridge-dsh-test-audit.jsonl"),
-        hub_root: PathBuf::from("/tmp/pc-bridge-dsh-test-hub"),
-        dsh_models_file: PathBuf::from("/tmp/pc-bridge-dsh_jobs-test-dsh-models.json"),
-        dsh_model_health_file: PathBuf::from("/tmp/pc-bridge-dsh_jobs-test-dsh-model-health.json"),
-        ..Config::test_default()
-    }
+pub(super) fn dummy_dsh_config(danger_policy: DangerFullAccessPolicy) -> (Config, TestTempDir) {
+    let (mut cfg, tmp) = Config::test_with_temp_dir("pc-bridge-dsh-test");
+    cfg.token = "secret".to_string();
+    cfg.allow_actions = true;
+    cfg.allow_danger_full_access = danger_policy.is_allowed();
+    (cfg, tmp)
 }
 
 #[test]
@@ -80,7 +75,7 @@ fn test_danger_full_access_rejected_when_not_allowed() {
 
 #[test]
 fn test_dsh_run_start_rejects_danger_full_access_when_disabled() {
-    let cfg = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
+    let (cfg, _tmp) = dummy_dsh_config(DangerFullAccessPolicy::Disabled);
     let err = dsh_run_start(
         &json!({ "prompt": "hello", "permission_mode": "danger-full-access" }),
         &cfg,
@@ -137,11 +132,9 @@ fn test_renew_auto_lease_holder_scoped() {
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = home.join(format!(".pc-bridge-mcp-renew-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut cfg = crate::security::Config::test_default();
-    cfg.hub_root = dir.clone();
+    let dir = TestTempDir::new_in(&home, ".pc-bridge-mcp-renew-test");
+    let (mut cfg, _tmp) = Config::test_with_temp_dir("pc-bridge-renew-test");
+    cfg.hub_root = dir.path().to_path_buf();
 
     let key = "cwd:test#0123456789abcdef";
     assert!(crate::claims::acquire_auto_lease(&cfg, key, "dsh:job-1", 60, "test").unwrap());
@@ -158,7 +151,6 @@ fn test_renew_auto_lease_holder_scoped() {
         crate::claims::renew_auto_lease(&cfg, key, "dsh:job-1", crate::claims::MAX_TTL_SECS),
         Ok(false)
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -166,22 +158,12 @@ fn test_auto_lease_renew_failure_warn_continues_and_recovers() {
     let home = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = home.join(format!(
-        ".pc-bridge-mcp-renew-fail-test-{}",
-        std::process::id()
-    ));
-    let bad_root = home.join(format!(
-        ".pc-bridge-mcp-renew-bad-test-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&bad_root);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::create_dir_all(&bad_root).unwrap();
+    let dir = TestTempDir::new_in(&home, ".pc-bridge-mcp-renew-fail-test");
+    let bad_root = TestTempDir::new_in(&home, ".pc-bridge-mcp-renew-bad-test");
     std::fs::write(bad_root.join("state"), b"not-a-directory").unwrap();
 
-    let mut cfg = crate::security::Config::test_default();
-    cfg.hub_root = dir.clone();
+    let (mut cfg, _tmp) = Config::test_with_temp_dir("pc-bridge-renew-fail-test");
+    cfg.hub_root = dir.path().to_path_buf();
     let key = "cwd:test#0123456789abcdef";
     assert!(crate::claims::acquire_auto_lease(&cfg, key, "dsh:job-9", 60, "test").unwrap());
     let mut leases = vec![AutoLeaseGuard {
@@ -208,14 +190,12 @@ fn test_auto_lease_renew_failure_warn_continues_and_recovers() {
     assert_eq!(renew_auto_leases_once(&mut leases, "dsh-job-9"), 0);
     assert_eq!(leases[0].renew_failures, 0);
 
-    leases[0].config.hub_root = bad_root.clone();
+    leases[0].config.hub_root = bad_root.path().to_path_buf();
     assert_eq!(renew_auto_leases_once(&mut leases, "dsh-job-9"), 1);
     assert_eq!(leases[0].renew_failures, 1);
 
-    leases[0].config.hub_root = dir.clone();
+    leases[0].config.hub_root = dir.path().to_path_buf();
     leases[0].release();
-    let _ = std::fs::remove_dir_all(&bad_root);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -293,6 +273,7 @@ fn test_format_job_status_reports_total_dropped_and_lease() {
             error: None,
             failure_category: None,
             failure_detail: None,
+            lease_warning: None,
         })),
         stdout: Arc::new(Mutex::new({
             let mut b = StreamBuf::new();
@@ -304,7 +285,8 @@ fn test_format_job_status_reports_total_dropped_and_lease() {
         cleanup_done: Arc::new(AtomicBool::new(true)),
         agy_consult: Arc::new(Mutex::new(super::agy_consult::AgyConsultState::disabled())),
     };
-    let status = format_job_status(&record, 1024, &Config::test_default()).unwrap();
+    let (cfg, _tmp) = Config::test_with_temp_dir("pc-bridge-dsh-status-test");
+    let status = format_job_status(&record, 1024, &cfg).unwrap();
     assert_eq!(status["stdout_bytes"], 4);
     assert_eq!(status["stdout_total_bytes"], 10);
     assert_eq!(status["stdout_dropped_bytes"], 6);
@@ -925,6 +907,7 @@ fn test_shutdown_aborts_and_waits_for_in_flight_spawn() {
                 error: None,
                 failure_category: None,
                 failure_detail: None,
+                lease_warning: None,
             })),
             stdout: Arc::new(Mutex::new(StreamBuf::new())),
             stderr: Arc::new(Mutex::new(StreamBuf::new())),
@@ -1147,4 +1130,69 @@ fn test_read_stderr_into_with_fail_fast_disabled_without_flag() {
     super::spawn::read_stderr_into_with_fail_fast(cursor, Arc::clone(&buf), None);
     let saved = String::from_utf8_lossy(&buf.lock().unwrap().bytes).into_owned();
     assert_eq!(saved, "HTTP 402 Payment Required\n");
+}
+
+#[test]
+fn test_email_target_stdout_fallback_prefers_prompt_and_fills_missing_pr() {
+    let stdout = "created https://github.com/Seduce0068/pc-bridge-mcp/pull/147\n";
+    assert_eq!(
+        super::spawn::email_target_with_stdout_fallback(None, None, stdout),
+        (
+            Some("pc-bridge-mcp".to_string()),
+            Some("https://github.com/Seduce0068/pc-bridge-mcp/pull/147".to_string())
+        )
+    );
+    assert_eq!(
+        super::spawn::email_target_with_stdout_fallback(
+            Some("prompt-repo".to_string()),
+            Some("https://github.com/Seduce0068/other/pull/12".to_string()),
+            stdout
+        ),
+        (
+            Some("prompt-repo".to_string()),
+            Some("https://github.com/Seduce0068/other/pull/12".to_string())
+        )
+    );
+    assert_eq!(
+        super::spawn::email_target_with_stdout_fallback(
+            Some("prompt-repo".to_string()),
+            None,
+            stdout
+        ),
+        (
+            Some("prompt-repo".to_string()),
+            Some("https://github.com/Seduce0068/pc-bridge-mcp/pull/147".to_string())
+        )
+    );
+    assert_eq!(
+        super::spawn::email_target_with_stdout_fallback(None, None, "no pr reference here"),
+        (None, None)
+    );
+}
+
+#[test]
+fn test_parse_notify_route_config_accepts_single_or_lanes_and_rejects_both() {
+    let (r, l) = parse_notify_route_config(&json!({})).unwrap();
+    assert_eq!(r, None);
+    assert!(l.is_empty());
+
+    let (r, l) = parse_notify_route_config(&json!({"notify_route": "opt-1"})).unwrap();
+    assert_eq!(r.as_deref(), Some("OPT-1"));
+    assert!(l.is_empty());
+
+    let (r, l) =
+        parse_notify_route_config(&json!({"notify_route_lanes": ["opt-1", "opt-2", "OPT-1"]}))
+            .unwrap();
+    assert_eq!(r, None);
+    assert_eq!(l, vec!["OPT-1".to_string(), "OPT-2".to_string()]);
+
+    let err = parse_notify_route_config(
+        &json!({"notify_route": "opt-1", "notify_route_lanes": ["opt-1", "opt-2"]}),
+    )
+    .unwrap_err();
+    assert!(err.contains("not both"));
+
+    assert!(parse_notify_route_config(&json!({"notify_route_lanes": []})).is_err());
+    assert!(parse_notify_route_config(&json!({"notify_route_lanes": "opt-1"})).is_err());
+    assert!(parse_notify_route_config(&json!({"notify_route_lanes": [123]})).is_err());
 }

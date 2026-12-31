@@ -18,9 +18,13 @@ Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
+# Recommended: bound swap so a runaway DSH job cannot thrash the host indefinitely.
+# DSH headless jobs are further isolated in transient scopes (MemoryHigh=12G,
+# MemoryMax=16G, MemorySwapMax=2G, OOMPolicy=kill) when systemd-run is available.
+MemorySwapMax=2G
 # Matches pc-bridge-mcp graceful shutdown (SIGTERM -> PGID termination) with cgroup fallback.
 KillMode=control-group
-TimeoutStopSec=15
+TimeoutStopSec=20
 
 [Install]
 WantedBy=default.target

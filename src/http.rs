@@ -164,6 +164,7 @@ pub fn serve(config: Arc<Config>) -> Result<(), String> {
 struct HttpRequest {
     method: String,
     path: String,
+    query: String,
     headers: HashMap<String, String>,
     body: String,
 }
@@ -293,11 +294,10 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
         .split_whitespace();
     let method = parts.next().ok_or((400, "missing method"))?.to_string();
     let raw_target = parts.next().ok_or((400, "missing target"))?;
-    let path = raw_target
-        .split('?')
-        .next()
-        .unwrap_or(raw_target)
-        .to_string();
+    let (path, query) = match raw_target.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
 
     let mut headers = HashMap::new();
     let mut total_header_bytes = request_line.len();
@@ -338,7 +338,11 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
         if key == "transfer-encoding" && headers.contains_key(&key) {
             return Err((400, "duplicate transfer-encoding header"));
         }
-        if (key == "x-bridge-token" || key == "x-jobs-token") && headers.contains_key(&key) {
+        if matches!(
+            key.as_str(),
+            "x-bridge-token" | "x-jobs-token" | "x-agy-consult-token"
+        ) && headers.contains_key(&key)
+        {
             return Err((400, "duplicate auth header"));
         }
         headers.insert(key, val);
@@ -378,6 +382,7 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
     Ok(HttpRequest {
         method,
         path,
+        query,
         headers,
         body,
     })
@@ -459,6 +464,16 @@ fn read_chunked<R: BufRead>(
         }
     }
     Ok(out)
+}
+
+fn peer_disconnected(stream: &TcpStream) -> bool {
+    let mut buf = [0u8; 1];
+    match stream.peek(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => false,
+        Err(_) => true,
+    }
 }
 
 fn send_response(
@@ -624,7 +639,26 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
                 return;
             }
         };
-        let (status, body) = crate::dsh_jobs::agy_consult_sync(consult_token, &args, config);
+        struct RestoreBlockingGuard<'a> {
+            stream: &'a TcpStream,
+            restore: bool,
+        }
+        impl Drop for RestoreBlockingGuard<'_> {
+            fn drop(&mut self) {
+                if self.restore {
+                    let _ = self.stream.set_nonblocking(false);
+                }
+            }
+        }
+        let nonblocking_ok = stream.set_nonblocking(true).is_ok();
+        let (status, body) = {
+            let _restore_guard = RestoreBlockingGuard {
+                stream: &stream,
+                restore: nonblocking_ok,
+            };
+            let check_disconnected = || nonblocking_ok && peer_disconnected(&stream);
+            crate::dsh_jobs::agy_consult_sync(consult_token, &args, config, &check_disconnected)
+        };
         send_response(
             &mut stream,
             status,
@@ -642,6 +676,7 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
     let is_jobs_ui = req.path == "/jobs" || req.path == "/jobs/";
     let is_jobs_api = req.path == "/jobs/api";
     let is_jobs_ci = req.path == "/jobs/ci";
+    let is_jobs_log = req.path == "/jobs/log";
     let is_jobs_manifest = req.path == "/jobs/manifest.webmanifest";
     let is_jobs_sw = req.path == "/jobs/sw.js";
     let is_jobs_icon_192 = req.path == "/jobs/icon-192.png";
@@ -649,6 +684,7 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
     let is_jobs_route = is_jobs_ui
         || is_jobs_api
         || is_jobs_ci
+        || is_jobs_log
         || is_jobs_manifest
         || is_jobs_sw
         || is_jobs_icon_192
@@ -782,6 +818,71 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
             Some("application/json"),
             body.as_bytes(),
         );
+        return;
+    }
+
+    if is_jobs_log {
+        if req.method != "GET" {
+            send_response(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &[
+                    ("Allow", "GET"),
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("application/json"),
+                br#"{"error":"method not allowed"}"#,
+            );
+            return;
+        }
+        match crate::dsh_jobs::jobs_log_json(config, &req.query) {
+            Ok(body) => send_response(
+                &mut stream,
+                200,
+                "OK",
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("application/json"),
+                body.as_bytes(),
+            ),
+            Err(crate::dsh_jobs::JobLogError::InvalidId) => send_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("application/json"),
+                br#"{"error":"invalid job_id"}"#,
+            ),
+            Err(crate::dsh_jobs::JobLogError::NotFound) => send_response(
+                &mut stream,
+                404,
+                "Not Found",
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("application/json"),
+                br#"{"error":"job not found"}"#,
+            ),
+            Err(crate::dsh_jobs::JobLogError::Unavailable) => send_response(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("application/json"),
+                br#"{"error":"job log unavailable"}"#,
+            ),
+        }
         return;
     }
 

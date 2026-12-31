@@ -543,12 +543,12 @@ fn test_payload_appends_route_tag_when_configured() {
 
 #[test]
 fn test_extract_repo_and_pr_from_multiline_prompt_and_shorthand() {
-    let prompt_with_url = "以下の Gemini 作成 PR をレビューしてください。\n\n対象: example-org/agent-hub PR #73 (https://github.com/example-org/agent-hub/pull/73)\nhead SHA: af52031";
+    let prompt_with_url = "以下の Gemini 作成 PR をレビューしてください。\n\n対象: example-owner/agent-hub PR #73 (https://github.com/example-owner/agent-hub/pull/73)\nhead SHA: af52031";
     assert_eq!(
         extract_repo_and_pr_from_text(prompt_with_url),
         (
             Some("agent-hub".to_string()),
-            Some("https://github.com/example-org/agent-hub/pull/73".to_string())
+            Some("https://github.com/example-owner/agent-hub/pull/73".to_string())
         )
     );
 
@@ -858,6 +858,242 @@ fn test_worker_lrf_rotation_explicit_route_skip_and_failure_preserves_lane() {
             "[DSH-DONE] DSH failed dsh-lrf-3 (pc-bridge-mcp) [ROUTE:DSH-L2] [MODEL:RATE_LIMIT]",
             "[DSH-DONE] DSH completed dsh-lrf-4 (pc-bridge-mcp) [ROUTE:DSH-L3]",
             "[DSH-DONE] DSH completed dsh-lrf-5 (pc-bridge-mcp)",
+        ]
+    );
+}
+
+#[test]
+fn test_validate_notify_route_lanes_normalizes_dedups_and_rejects_invalid() {
+    let lanes = validate_notify_route_lanes(&[
+        " opt-1 ".to_string(),
+        "OPT-2".to_string(),
+        "opt-1".to_string(),
+    ])
+    .unwrap();
+    assert_eq!(lanes, vec!["OPT-1".to_string(), "OPT-2".to_string()]);
+
+    assert!(validate_notify_route_lanes(&[]).is_err());
+    assert!(
+        validate_notify_route_lanes(&[
+            "L1".to_string(),
+            "L2".to_string(),
+            "L3".to_string(),
+            "L4".to_string(),
+            "L5".to_string(),
+        ])
+        .is_err()
+    );
+    assert!(validate_notify_route_lanes(&["bad:tag".to_string()]).is_err());
+}
+
+#[test]
+fn test_lrf_explicit_lanes_selection_recovery_and_bounded_eviction() {
+    let mut selector = LrfLaneSelector::new(Vec::new(), Duration::from_secs(930));
+    let candidates = vec!["OPT-L1".to_string(), "OPT-L2".to_string()];
+    let t0 = Instant::now();
+
+    // Untried first -> index 0
+    assert_eq!(selector.select_explicit(&candidates, t0), Some("OPT-L1"));
+    selector.record_explicit_success("OPT-L1", t0);
+
+    // Within cooldown -> index 1
+    let t1 = t0 + Duration::from_secs(60);
+    assert_eq!(selector.select_explicit(&candidates, t1), Some("OPT-L2"));
+    selector.record_explicit_success("OPT-L2", t1);
+
+    // All cooling down -> oldest sent (OPT-L1)
+    let t2 = t0 + Duration::from_secs(120);
+    assert_eq!(selector.select_explicit(&candidates, t2), Some("OPT-L1"));
+
+    // After cooldown expires for OPT-L1 -> recovers to index 0
+    let t3 = t0 + Duration::from_secs(930);
+    assert_eq!(selector.select_explicit(&candidates, t3), Some("OPT-L1"));
+
+    // Bounded tracking map does not grow unbounded beyond MAX_EXPLICIT_LRF_TRACKED_ROUTES
+    for i in 0..(MAX_EXPLICIT_LRF_TRACKED_ROUTES + 20) {
+        selector
+            .record_explicit_success(&format!("R-{i}"), t3 + Duration::from_millis(i as u64 + 1));
+    }
+    assert!(selector.last_sent.len() <= MAX_EXPLICIT_LRF_TRACKED_ROUTES + selector.lanes.len());
+}
+
+#[test]
+fn test_worker_explicit_notify_route_lanes_rotation_failure_and_single_route_sharing() {
+    let cfg = test_config();
+    let single_cfg = active_config(&cfg).with_notify_route(Some("opt-1".to_string()));
+    let lanes_cfg =
+        active_config(&cfg).with_notify_route_lanes(vec!["OPT-1".to_string(), "OPT-2".to_string()]);
+    let (tx, rx) = mpsc::sync_channel(EMAIL_QUEUE_CAPACITY);
+
+    let subjects = Arc::new(Mutex::new(Vec::<String>::new()));
+    let subjects_for_sender = Arc::clone(&subjects);
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let attempt_for_sender = Arc::clone(&attempt);
+
+    // Fail attempt #2 (index 1, first OPT-2) to verify lane timestamp is NOT recorded on failure
+    let sender: EmailSender = Arc::new(move |_cfg, message| {
+        let idx = attempt_for_sender.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        subjects_for_sender
+            .lock()
+            .unwrap()
+            .push(message.subject.clone());
+        if idx == 1 {
+            Err("transient failure".to_string())
+        } else {
+            Ok(())
+        }
+    });
+
+    let handle = thread::spawn(move || {
+        run_worker(
+            rx,
+            sender,
+            CircuitBreaker::new(CIRCUIT_FAILURE_THRESHOLD, CIRCUIT_COOLDOWN),
+            LrfLaneSelector::from_raw_values(None, None),
+        )
+    });
+
+    // 1. Single explicit notify_route OPT-1 succeeds -> records OPT-1 cooldown
+    let g0 = EmailOnceGuard::new();
+    assert_eq!(
+        dispatch_job_email(&single_cfg, &g0, &sample_fields("dsh-exp-0"), &tx),
+        EnqueueOutcome::Queued
+    );
+    // 2. Explicit lanes [OPT-1, OPT-2] -> picks OPT-2 (OPT-1 cooling down), fails
+    let g1 = EmailOnceGuard::new();
+    assert_eq!(
+        dispatch_job_email(&lanes_cfg, &g1, &sample_fields("dsh-exp-1"), &tx),
+        EnqueueOutcome::Queued
+    );
+    // 3. Explicit lanes [OPT-1, OPT-2] -> retries OPT-2 (previous attempt failed) with [MODEL:...]
+    let g2 = EmailOnceGuard::new();
+    let mut fields_with_model = sample_fields("dsh-exp-2");
+    fields_with_model.status = "failed".to_string();
+    fields_with_model.failure = Some(DoneFailureMeta {
+        model: "test-model".to_string(),
+        classification: crate::dsh_models::FailureClassification {
+            category: crate::dsh_models::FailureCategory::RateLimited,
+            http_status: Some(429),
+            code: Some("rate_limit"),
+        },
+    });
+    assert_eq!(
+        dispatch_job_email(&lanes_cfg, &g2, &fields_with_model, &tx),
+        EnqueueOutcome::Queued
+    );
+    // 4. Both OPT-1 and OPT-2 cooling down -> picks oldest (OPT-1)
+    let g3 = EmailOnceGuard::new();
+    assert_eq!(
+        dispatch_job_email(&lanes_cfg, &g3, &sample_fields("dsh-exp-3"), &tx),
+        EnqueueOutcome::Queued
+    );
+
+    drop(tx);
+    handle.join().unwrap();
+
+    let sent = subjects.lock().unwrap();
+    assert_eq!(
+        sent.as_slice(),
+        &[
+            "[DSH-DONE] DSH completed dsh-exp-0 (pc-bridge-mcp) [ROUTE:OPT-1]",
+            "[DSH-DONE] DSH completed dsh-exp-1 (pc-bridge-mcp) [ROUTE:OPT-2]",
+            "[DSH-DONE] DSH failed dsh-exp-2 (pc-bridge-mcp) [ROUTE:OPT-2] [MODEL:RATE_LIMIT]",
+            "[DSH-DONE] DSH completed dsh-exp-3 (pc-bridge-mcp) [ROUTE:OPT-1]",
+        ]
+    );
+}
+
+#[test]
+fn test_worker_shared_cooldown_between_default_lrf_and_explicit_routes() {
+    let cfg = test_config();
+    let default_cfg = active_config(&cfg);
+    let mixed_lanes_cfg = active_config(&cfg)
+        .with_notify_route_lanes(vec!["dsh-l2".to_string(), "OPT-2".to_string()]);
+    let explicit_dsh_l3 = active_config(&cfg).with_notify_route(Some("DSH-L3".to_string()));
+    let (tx, rx) = mpsc::sync_channel(EMAIL_QUEUE_CAPACITY);
+
+    let subjects = Arc::new(Mutex::new(Vec::<String>::new()));
+    let subjects_for_sender = Arc::clone(&subjects);
+    let sender: EmailSender = Arc::new(move |_cfg, message| {
+        subjects_for_sender
+            .lock()
+            .unwrap()
+            .push(message.subject.clone());
+        Ok(())
+    });
+
+    let handle = thread::spawn(move || {
+        run_worker(
+            rx,
+            sender,
+            CircuitBreaker::new(CIRCUIT_FAILURE_THRESHOLD, CIRCUIT_COOLDOWN),
+            LrfLaneSelector::from_raw_values(None, None),
+        )
+    });
+
+    // 1. Default route -> Lane 0 (untagged)
+    assert_eq!(
+        dispatch_job_email(
+            &default_cfg,
+            &EmailOnceGuard::new(),
+            &sample_fields("dsh-share-0"),
+            &tx
+        ),
+        EnqueueOutcome::Queued
+    );
+    // 2. Default route -> Lane 1 (DSH-L2)
+    assert_eq!(
+        dispatch_job_email(
+            &default_cfg,
+            &EmailOnceGuard::new(),
+            &sample_fields("dsh-share-1"),
+            &tx
+        ),
+        EnqueueOutcome::Queued
+    );
+    // 3. Explicit lanes ["dsh-l2", "OPT-2"] -> must see DSH-L2 cooling down and pick OPT-2
+    assert_eq!(
+        dispatch_job_email(
+            &mixed_lanes_cfg,
+            &EmailOnceGuard::new(),
+            &sample_fields("dsh-share-2"),
+            &tx
+        ),
+        EnqueueOutcome::Queued
+    );
+    // 4. Single explicit notify_route DSH-L3 -> records DSH-L3 cooldown
+    assert_eq!(
+        dispatch_job_email(
+            &explicit_dsh_l3,
+            &EmailOnceGuard::new(),
+            &sample_fields("dsh-share-3"),
+            &tx
+        ),
+        EnqueueOutcome::Queued
+    );
+    // 5. Default route -> all default lanes (untagged, DSH-L2, DSH-L3) cooling down -> rotates to oldest (untagged)
+    assert_eq!(
+        dispatch_job_email(
+            &default_cfg,
+            &EmailOnceGuard::new(),
+            &sample_fields("dsh-share-4"),
+            &tx
+        ),
+        EnqueueOutcome::Queued
+    );
+
+    drop(tx);
+    handle.join().unwrap();
+
+    let sent = subjects.lock().unwrap();
+    assert_eq!(
+        sent.as_slice(),
+        &[
+            "[DSH-DONE] DSH completed dsh-share-0 (pc-bridge-mcp)",
+            "[DSH-DONE] DSH completed dsh-share-1 (pc-bridge-mcp) [ROUTE:DSH-L2]",
+            "[DSH-DONE] DSH completed dsh-share-2 (pc-bridge-mcp) [ROUTE:OPT-2]",
+            "[DSH-DONE] DSH completed dsh-share-3 (pc-bridge-mcp) [ROUTE:DSH-L3]",
+            "[DSH-DONE] DSH completed dsh-share-4 (pc-bridge-mcp)",
         ]
     );
 }

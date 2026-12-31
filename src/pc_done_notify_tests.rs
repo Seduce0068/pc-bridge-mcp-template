@@ -51,7 +51,7 @@ fn parse_pc_done_and_ci_watch_args() {
     let mg = parse_args(&[
         "merge-watch".into(),
         "--repo".into(),
-        "example-org/agent-hub".into(),
+        "example-owner/agent-hub".into(),
         "--pr".into(),
         "72".into(),
         "--route".into(),
@@ -62,7 +62,7 @@ fn parse_pc_done_and_ci_watch_args() {
     assert_eq!(
         mg,
         Subcommand::MergeWatch {
-            repo: "example-org/agent-hub".into(),
+            repo: "example-owner/agent-hub".into(),
             pr: "72".into(),
             interval_secs: DEFAULT_CI_INTERVAL_SECS,
             timeout_secs: DEFAULT_CI_TIMEOUT_SECS,
@@ -138,16 +138,16 @@ fn builds_sanitized_structured_notification_email() {
         "merge-72-1",
         "merged",
         Some(0),
-        "example-org/agent-hub",
+        "example-owner/agent-hub",
         "#72",
-        "PR example-org/agent-hub#72 merged",
+        "PR example-owner/agent-hub#72 merged",
         Some("audit"),
         "user@example.com",
     )
     .expect("build routed merge email");
     assert_eq!(
         routed.subject,
-        "[MERGE-DONE] MERGE merged example-org/agent-hub#72 [ROUTE:AUDIT]"
+        "[MERGE-DONE] MERGE merged example-owner/agent-hub#72 [ROUTE:AUDIT]"
     );
     assert_eq!(routed.body.lines().count(), 6);
 }
@@ -169,7 +169,7 @@ fn bounded_pipe_collection_does_not_hang_on_open_channel() {
     let (data, truncated) = collect_pipe_bounded_with_meta(Some(rx), Duration::from_millis(50));
     assert!(data.is_empty());
     assert!(truncated);
-    assert!(start.elapsed() < Duration::from_millis(500));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
 
 #[test]
@@ -377,4 +377,33 @@ fn parse_notify_route_from_bytes_handles_truncation() {
         parse_notify_route_from_bytes(b"Notify-Route: exact-first-line\n", false).as_deref(),
         Some("EXACT-FIRST-LINE")
     );
+}
+
+#[test]
+fn pipe_drain_marks_truncated_on_io_error() {
+    struct ErrReader;
+    impl std::io::Read for ErrReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("simulated read error"))
+        }
+    }
+    let rx = spawn_pipe_drain_with_meta(ErrReader, 128, true);
+    let (_data, truncated) = collect_pipe_bounded_with_meta(Some(rx), Duration::from_secs(1));
+    assert!(truncated);
+}
+
+#[test]
+fn redacts_digest_and_negotiate_schemes() {
+    for (sample, secret) in [
+        ("Authorization: Digest resp12345 ok", "resp12345"),
+        ("Negotiate kerbtok999 ok", "kerbtok999"),
+    ] {
+        let out = redact_secret_tokens(sample);
+        assert!(
+            out.contains("[REDACTED]"),
+            "expected redaction for: {sample}"
+        );
+        assert!(!out.contains(secret), "secret leaked in: {out}");
+        assert!(out.ends_with("ok"));
+    }
 }

@@ -26,6 +26,7 @@ pub(super) struct ClaimRecord {
     pub(super) base_sha: Option<String>,
     pub(super) worktree: Option<String>,
     pub(super) reference: Option<String>,
+    pub(super) ancestor_hashes: Vec<String>,
 }
 
 fn opt_json_str(v: &Value, key: &str) -> Result<Option<String>, String> {
@@ -46,16 +47,25 @@ fn opt_json_bool(v: &Value, key: &str, default: bool) -> Result<bool, String> {
 
 impl ClaimRecord {
     pub(super) fn to_json(&self) -> Value {
-        json!({
-            "resource_key": self.resource_key,
-            "holder": self.holder,
-            "acquired_at_unix_secs": self.acquired_at_unix_secs,
-            "expires_at_unix_secs": self.expires_at_unix_secs,
-            "idempotency_key": self.idempotency_key,
-            "base_sha": self.base_sha,
-            "worktree": self.worktree,
-            "ref": self.reference,
-        })
+        let mut obj = Map::new();
+        obj.insert("resource_key".to_string(), json!(self.resource_key));
+        obj.insert("holder".to_string(), json!(self.holder));
+        obj.insert(
+            "acquired_at_unix_secs".to_string(),
+            json!(self.acquired_at_unix_secs),
+        );
+        obj.insert(
+            "expires_at_unix_secs".to_string(),
+            json!(self.expires_at_unix_secs),
+        );
+        obj.insert("idempotency_key".to_string(), json!(self.idempotency_key));
+        obj.insert("base_sha".to_string(), json!(self.base_sha));
+        obj.insert("worktree".to_string(), json!(self.worktree));
+        obj.insert("ref".to_string(), json!(self.reference));
+        if !self.ancestor_hashes.is_empty() {
+            obj.insert("ancestor_hashes".to_string(), json!(self.ancestor_hashes));
+        }
+        Value::Object(obj)
     }
 
     pub(super) fn from_json(v: &Value) -> Result<Self, String> {
@@ -77,6 +87,20 @@ impl ClaimRecord {
             .get("expires_at_unix_secs")
             .and_then(Value::as_u64)
             .ok_or_else(|| "missing u64 field 'expires_at_unix_secs'".to_string())?;
+        let ancestor_hashes = match v.get("ancestor_hashes") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item.as_str().ok_or_else(|| {
+                        "field 'ancestor_hashes' entries must be strings".to_string()
+                    })?;
+                    out.push(s.to_string());
+                }
+                out
+            }
+            Some(_) => return Err("field 'ancestor_hashes' must be an array or null".to_string()),
+        };
         Ok(Self {
             resource_key,
             holder,
@@ -86,6 +110,7 @@ impl ClaimRecord {
             base_sha: opt_json_str(v, "base_sha")?,
             worktree: opt_json_str(v, "worktree")?,
             reference: opt_json_str(v, "ref")?,
+            ancestor_hashes,
         })
     }
 }

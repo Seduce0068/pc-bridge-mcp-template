@@ -15,7 +15,7 @@ use crate::hub::{contains_forbidden, int_arg, req_str, require_actions};
 use crate::security::Config;
 use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use store::{
     ClaimRecord, CompletedRecord, MAX_ACTIVE_CLAIMS, MAX_COMPLETED_HISTORY, OUTCOMES, claims_path,
@@ -306,6 +306,10 @@ fn claim_acquire_at(config: &Config, args: &Value, now: u64) -> Result<String, S
         base_sha: inherit(base_sha, previous.as_ref(), |r| &r.base_sha),
         worktree: inherit(worktree, previous.as_ref(), |r| &r.worktree),
         reference: inherit(reference, previous.as_ref(), |r| &r.reference),
+        ancestor_hashes: previous
+            .as_ref()
+            .map(|r| r.ancestor_hashes.clone())
+            .unwrap_or_default(),
     };
     store.active.insert(resource_key, record.clone());
     save_store(&path, &store)?;
@@ -504,6 +508,58 @@ pub(crate) fn workspace_resource_key(cwd: &Path) -> String {
     format!("cwd:{final_slug}#{hash:016x}")
 }
 
+pub(crate) fn workspace_ancestor_hashes(cwd: &Path) -> Vec<String> {
+    let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut out = Vec::new();
+    for ancestor in canonical.ancestors().skip(1) {
+        let hash = fnv1a_64(ancestor.as_os_str().as_encoded_bytes());
+        out.push(format!("{hash:016x}"));
+    }
+    out
+}
+
+fn find_git_worktree_root(canonical: &Path) -> Option<PathBuf> {
+    let home = crate::security::home_dir()
+        .ok()
+        .and_then(|h| fs::canonicalize(&h).ok().or(Some(h)));
+    for ancestor in canonical.ancestors() {
+        if home.as_deref() == Some(ancestor) || ancestor.parent().is_none() {
+            break;
+        }
+        if fs::symlink_metadata(ancestor.join(".git")).is_ok() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Returns `(resource_key, ancestor_hashes)` pairs that must be leased for a
+/// write job rooted at `cwd`. Always includes `cwd` first, plus its enclosing
+/// git worktree root (when `cwd` is a subdirectory inside a git working tree).
+pub(crate) fn workspace_lease_targets(cwd: &Path) -> Vec<(String, Vec<String>)> {
+    let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut targets = vec![(
+        workspace_resource_key(&canonical),
+        workspace_ancestor_hashes(&canonical),
+    )];
+    if let Some(git_root) = find_git_worktree_root(&canonical)
+        && git_root != canonical
+    {
+        let root_key = workspace_resource_key(&git_root);
+        if !targets.iter().any(|(k, _)| k == &root_key) {
+            targets.push((root_key, workspace_ancestor_hashes(&git_root)));
+        }
+    }
+    targets
+}
+
+fn extract_cwd_key_hash(resource_key: &str) -> Option<&str> {
+    let rest = resource_key.strip_prefix("cwd:")?;
+    let (_, hash) = rest.rsplit_once('#')?;
+    (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hash)
+}
+
+#[cfg(test)]
 pub(crate) fn acquire_auto_lease(
     config: &Config,
     resource_key: &str,
@@ -511,15 +567,21 @@ pub(crate) fn acquire_auto_lease(
     ttl_secs: u64,
     reference: &str,
 ) -> Result<bool, String> {
+    acquire_auto_lease_with_ancestors(config, resource_key, &[], holder, ttl_secs, reference)
+}
+
+pub(crate) fn acquire_auto_lease_with_ancestors(
+    config: &Config,
+    resource_key: &str,
+    ancestor_hashes: &[String],
+    holder: &str,
+    ttl_secs: u64,
+    reference: &str,
+) -> Result<bool, String> {
     let key = validate_resource_key(resource_key)?;
     let holder = validate_holder(holder)?;
-    let path = match claims_path(config) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("WARN: pc-bridge-mcp auto-lease skipped for '{key}': {e}");
-            return Ok(false);
-        }
-    };
+    let path = claims_path(config)
+        .map_err(|e| format!("workspace auto-lease store unavailable for '{key}': {e}"))?;
     let now = current_unix_secs();
     let ttl = ttl_secs.clamp(MIN_TTL_SECS, MAX_TTL_SECS);
     let ref_val = (!reference.trim().is_empty() && !contains_forbidden(reference))
@@ -543,6 +605,29 @@ pub(crate) fn acquire_auto_lease(
             now,
         ));
     }
+    let new_hash = extract_cwd_key_hash(&key);
+    for existing in store.active.values() {
+        if existing.holder == holder {
+            continue;
+        }
+        let existing_hash = extract_cwd_key_hash(&existing.resource_key);
+        let new_is_ancestor =
+            new_hash.is_some_and(|h| existing.ancestor_hashes.iter().any(|a| a == h));
+        let existing_is_ancestor =
+            existing_hash.is_some_and(|h| ancestor_hashes.iter().any(|a| a == h));
+        if new_is_ancestor || existing_is_ancestor {
+            return Err(claim_denied_error(
+                "conflict",
+                format!(
+                    "workspace lease conflict: resource '{}' overlaps active resource '{}' held by '{}' until {}",
+                    key, existing.resource_key, existing.holder, existing.expires_at_unix_secs
+                ),
+                &key,
+                existing,
+                now,
+            ));
+        }
+    }
     if !store.active.contains_key(&key) && store.active.len() >= MAX_ACTIVE_CLAIMS {
         return Err(too_many_active_error(store.active.len()));
     }
@@ -556,6 +641,7 @@ pub(crate) fn acquire_auto_lease(
         base_sha: None,
         worktree: None,
         reference: ref_val,
+        ancestor_hashes: ancestor_hashes.to_vec(),
     };
     store.active.insert(key, record);
     save_store(&path, &store)?;

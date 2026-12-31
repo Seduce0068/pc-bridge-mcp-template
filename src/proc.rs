@@ -1,9 +1,10 @@
 use crate::security::{scrubbed_command, trim_incomplete_utf8_tail};
+use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -11,9 +12,52 @@ use std::time::{Duration, Instant};
 const TIMEOUT_PIPE_REAP_GRACE: Duration = Duration::from_millis(200);
 const GROUP_TERM_GRACE: Duration = Duration::from_millis(500);
 const GROUP_KILL_REAP_GRACE: Duration = Duration::from_secs(1);
+const DIAGNOSTIC_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "USER",
+    "LOGNAME",
+    "TZ",
+];
 
 type Captured = (String, bool);
 type StdinWriter = (thread::JoinHandle<()>, mpsc::Receiver<()>);
+
+fn is_diagnostic_env_allowed(key: &OsStr) -> bool {
+    key.to_str()
+        .is_some_and(|key| DIAGNOSTIC_ENV_ALLOWLIST.contains(&key))
+}
+
+fn diagnostic_command_with_env(
+    program: &str,
+    inherited_env: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    for (key, value) in inherited_env {
+        if is_diagnostic_env_allowed(&key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
+fn diagnostic_command(program: &str) -> Command {
+    diagnostic_command_with_env(program, std::env::vars_os())
+}
+
+#[derive(Clone, Copy)]
+enum CommandEnvPolicy {
+    DiagnosticAllowlist,
+    InheritedScrubbed,
+}
 
 #[derive(Debug)]
 pub struct CmdOutput {
@@ -67,7 +111,7 @@ fn signal_process_group(pgid: i32, signal: &str) -> bool {
         return false;
     }
     for program in ["/bin/kill", "/usr/bin/kill"] {
-        match scrubbed_command(program)
+        match diagnostic_command(program)
             .arg(format!("-{signal}"))
             .arg("--")
             .arg(format!("-{pgid}"))
@@ -196,7 +240,57 @@ pub fn run_command_with_timeout_env_policy(
     envs: &[(&str, &str)],
     remove_envs: &[&str],
 ) -> Result<CmdOutput, String> {
-    let mut cmd = scrubbed_command(prog);
+    run_command_with_timeout_inner(
+        prog,
+        args,
+        cwd,
+        stdin_data,
+        timeout,
+        max_bytes,
+        envs,
+        remove_envs,
+        CommandEnvPolicy::DiagnosticAllowlist,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_command_with_timeout_inherited_env(
+    prog: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<CmdOutput, String> {
+    run_command_with_timeout_inner(
+        prog,
+        args,
+        cwd,
+        stdin_data,
+        timeout,
+        max_bytes,
+        &[],
+        &[],
+        CommandEnvPolicy::InheritedScrubbed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_command_with_timeout_inner(
+    prog: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_data: Option<&[u8]>,
+    timeout: Duration,
+    max_bytes: usize,
+    envs: &[(&str, &str)],
+    remove_envs: &[&str],
+    env_policy: CommandEnvPolicy,
+) -> Result<CmdOutput, String> {
+    let mut cmd = match env_policy {
+        CommandEnvPolicy::DiagnosticAllowlist => diagnostic_command(prog),
+        CommandEnvPolicy::InheritedScrubbed => scrubbed_command(prog),
+    };
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     for key in remove_envs {
         cmd.env_remove(key);
@@ -553,6 +647,102 @@ mod tests {
         assert!(out.stdout_truncated);
         assert!(out.stderr_truncated);
         assert_eq!(out.stderr, "01234567");
+    }
+
+    #[test]
+    fn test_diagnostic_command_allowlist_strips_secrets_and_preserves_runtime_env() {
+        let mut cmd = diagnostic_command_with_env(
+            "/bin/sh",
+            [
+                (
+                    OsString::from("PATH"),
+                    OsString::from("/allowed/bin:/usr/bin"),
+                ),
+                (OsString::from("HOME"), OsString::from("/allowed/home")),
+                (OsString::from("LANG"), OsString::from("ja_JP.UTF-8")),
+                (OsString::from("LC_ALL"), OsString::from("C.UTF-8")),
+                (OsString::from("LC_CTYPE"), OsString::from("C.UTF-8")),
+                (OsString::from("TERM"), OsString::from("xterm-256color")),
+                (OsString::from("TMPDIR"), OsString::from("/tmp/allowed")),
+                (
+                    OsString::from("XDG_RUNTIME_DIR"),
+                    OsString::from("/run/user/1000"),
+                ),
+                (
+                    OsString::from("DBUS_SESSION_BUS_ADDRESS"),
+                    OsString::from("unix:path=/run/user/1000/bus"),
+                ),
+                (OsString::from("USER"), OsString::from("tester")),
+                (OsString::from("LOGNAME"), OsString::from("tester")),
+                (OsString::from("TZ"), OsString::from("Asia/Tokyo")),
+                (
+                    OsString::from("OPENDESIGN_API_KEY"),
+                    OsString::from("secret-opendesign"),
+                ),
+                (
+                    OsString::from("CUSTOM_PROVIDER_API_KEY"),
+                    OsString::from("secret-custom"),
+                ),
+                (
+                    OsString::from("PC_BRIDGE_TOKEN"),
+                    OsString::from("secret-bridge"),
+                ),
+                (
+                    OsString::from("HTTP_PROXY"),
+                    OsString::from("http://proxy.invalid"),
+                ),
+            ],
+        );
+        cmd.args([
+            "-c",
+            r#"printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' "$PATH" "$HOME" "$LANG" "${LC_ALL:-}" "${TERM:-}" "${XDG_RUNTIME_DIR:-}" "${DBUS_SESSION_BUS_ADDRESS:-}" "${OPENDESIGN_API_KEY:-}" "${CUSTOM_PROVIDER_API_KEY:-}" "${HTTP_PROXY:-}""#,
+        ]);
+
+        let out = cmd.output().expect("spawn /bin/sh");
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "/allowed/bin:/usr/bin|/allowed/home|ja_JP.UTF-8|C.UTF-8|xterm-256color|/run/user/1000|unix:path=/run/user/1000/bus|||"
+        );
+    }
+
+    #[test]
+    fn test_run_command_with_timeout_env_policy_uses_diagnostic_allowlist() {
+        let out = run_command_with_timeout_env_policy(
+            "/bin/sh",
+            &[
+                "-c",
+                r#"printf '%s|%s|%s|%s' "$PATH" "${HOME:-}" "${LANG:-}" "${OPENDESIGN_API_KEY:-unset}""#,
+            ],
+            None,
+            None,
+            Duration::from_secs(5),
+            1024,
+            &[("PATH", "/usr/bin:/bin"), ("LC_ALL", "C.UTF-8")],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(out.status_code, 0);
+        let expected_home = std::env::var("HOME").unwrap_or_default();
+        let expected_lang = std::env::var("LANG").unwrap_or_default();
+        assert_eq!(
+            out.stdout,
+            format!("/usr/bin:/bin|{expected_home}|{expected_lang}|unset")
+        );
+
+        let mut probe = diagnostic_command("env");
+        let output = probe.output().expect("spawn env");
+        let env_dump = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !env_dump
+                .lines()
+                .any(|line| line.starts_with("OPENDESIGN_API_KEY=")),
+            "allowlisted env must not contain provider API keys"
+        );
+        assert!(
+            env_dump.lines().any(|line| line.starts_with("PATH=")),
+            "allowlisted env must preserve PATH"
+        );
     }
 
     #[cfg(unix)]

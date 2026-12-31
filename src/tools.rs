@@ -384,7 +384,14 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 24,
-                        "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing"
+                        "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing (mutually exclusive with notify_route_lanes)"
+                    },
+                    "notify_route_lanes": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1, "maxLength": 24 },
+                        "minItems": 1,
+                        "maxItems": 4,
+                        "description": "Optional list of 1..=4 ASCII route tags ([A-Z0-9_-], normalized to uppercase, deduplicated) for per-thread LRF cooldown avoidance (mutually exclusive with notify_route)"
                     }
                 },
                 "required": ["prompt"],
@@ -470,7 +477,14 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                             "type": "string",
                             "minLength": 1,
                             "maxLength": 24,
-                            "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing"
+                            "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing (mutually exclusive with notify_route_lanes)"
+                        },
+                        "notify_route_lanes": {
+                            "type": "array",
+                            "items": { "type": "string", "minLength": 1, "maxLength": 24 },
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "description": "Optional list of 1..=4 ASCII route tags ([A-Z0-9_-], normalized to uppercase, deduplicated) for per-thread LRF cooldown avoidance (mutually exclusive with notify_route)"
                         }
                     },
                     "required": ["prompt"],

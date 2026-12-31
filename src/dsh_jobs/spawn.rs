@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PIPE_REAP_GRACE: Duration = Duration::from_millis(200);
 const AUTO_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(3600);
+const AUTO_LEASE_RENEW_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_PHONE_TITLE_CHARS: usize = 100;
 
 fn truncate_notification_field(value: &str, max_chars: usize) -> String {
@@ -497,6 +498,19 @@ fn join_stream_bounded(
     }
 }
 
+pub(super) fn email_target_with_stdout_fallback(
+    prompt_repo: Option<String>,
+    prompt_pr: Option<String>,
+    stdout_tail: &str,
+) -> (Option<String>, Option<String>) {
+    if prompt_pr.is_some() {
+        return (prompt_repo, prompt_pr);
+    }
+    let (stdout_repo, stdout_pr) =
+        crate::dsh_jobs::email_notify::extract_repo_and_pr_from_text(stdout_tail);
+    (prompt_repo.or(stdout_repo), stdout_pr)
+}
+
 fn cleanup_spawned_child(child: &mut Child, scope_unit: Option<&str>) {
     let _ = terminate_child_group(child);
     if let Some(unit) = scope_unit {
@@ -602,6 +616,35 @@ pub(super) fn spawn_job_in_registry_full(
     agy_consult: Option<(String, String)>,
     borrowed_lease_holder: Option<String>,
 ) -> Result<Arc<JobRecord>, String> {
+    spawn_job_in_registry_with_peer(
+        registry,
+        super::registry::sibling_registry_for(registry),
+        spec,
+        max_concurrent_jobs,
+        job_prefix,
+        prompt_summary_override,
+        lease_ref_override,
+        temp_patch,
+        model_health,
+        agy_consult,
+        borrowed_lease_holder,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_job_in_registry_with_peer(
+    registry: &Mutex<JobRegistry>,
+    peer_registry: Option<&Mutex<JobRegistry>>,
+    spec: SpawnSpec,
+    max_concurrent_jobs: usize,
+    job_prefix: &'static str,
+    prompt_summary_override: Option<String>,
+    lease_ref_override: Option<String>,
+    temp_patch: Option<TempFileGuard>,
+    model_health: Option<ModelHealthHook>,
+    agy_consult: Option<(String, String)>,
+    borrowed_lease_holder: Option<String>,
+) -> Result<Arc<JobRecord>, String> {
     // Phase 1 (short lock): reserve a slot, then release the registry lock
     // before spawning so a slow spawn/stdin write cannot block other jobs.
     // The reservation guard frees the slot on any early return (RAII).
@@ -612,14 +655,22 @@ pub(super) fn spawn_job_in_registry_full(
     };
     let mut write_paths = Vec::new();
     if is_write_permission_mode(&spec.permission_mode) {
-        write_paths.push(spec.cwd.clone());
+        let canon_cwd = std::fs::canonicalize(&spec.cwd).unwrap_or_else(|_| spec.cwd.clone());
+        write_paths.push(canon_cwd);
         for dir in &record_add_dirs {
-            if !write_paths.iter().any(|existing| existing == dir) {
-                write_paths.push(dir.clone());
+            let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            if !write_paths.iter().any(|existing| existing == &canon_dir) {
+                write_paths.push(canon_dir);
             }
         }
     }
-    let mut reservation = reserve_slot(registry, max_concurrent_jobs, &write_paths)?;
+    let mut reservation = super::registry::reserve_slot_with_peer(
+        registry,
+        peer_registry,
+        max_concurrent_jobs,
+        &write_paths,
+        borrowed_lease_holder.as_deref(),
+    )?;
     let job_id = next_job_id_with_prefix(job_prefix);
     let mut auto_leases: Vec<AutoLeaseGuard> = Vec::new();
     let mut lease_resource_key: Option<String> = None;
@@ -629,20 +680,21 @@ pub(super) fn spawn_job_in_registry_full(
         if let Some(parent_holder) = borrowed_lease_holder.as_deref() {
             let mut seen_keys = Vec::new();
             for dir in &write_paths {
-                let key = crate::claims::workspace_resource_key(dir);
-                if seen_keys.iter().any(|existing| existing == &key) {
-                    continue;
-                }
-                seen_keys.push(key.clone());
-                let held = crate::claims::auto_lease_held_by(cfg, &key, parent_holder)
-                    .map_err(|e| format!("failed to verify parent workspace lease: {e}"))?;
-                if !held {
-                    return Err(format!(
-                        "parent workspace lease is no longer held for '{key}'; refusing agy consult"
-                    ));
-                }
-                if lease_resource_key.is_none() {
-                    lease_resource_key = Some(key);
+                for (key, _) in crate::claims::workspace_lease_targets(dir) {
+                    if seen_keys.iter().any(|existing| existing == &key) {
+                        continue;
+                    }
+                    seen_keys.push(key.clone());
+                    let held = crate::claims::auto_lease_held_by(cfg, &key, parent_holder)
+                        .map_err(|e| format!("failed to verify parent workspace lease: {e}"))?;
+                    if !held {
+                        return Err(format!(
+                            "parent workspace lease is no longer held for '{key}'; refusing agy consult"
+                        ));
+                    }
+                    if lease_resource_key.is_none() {
+                        lease_resource_key = Some(key);
+                    }
                 }
             }
         } else {
@@ -658,14 +710,19 @@ pub(super) fn spawn_job_in_registry_full(
             };
             let mut seen_keys = Vec::new();
             for dir in &write_paths {
-                let key = crate::claims::workspace_resource_key(dir);
-                if seen_keys.iter().any(|existing| existing == &key) {
-                    continue;
-                }
-                seen_keys.push(key.clone());
-                let acquired =
-                    crate::claims::acquire_auto_lease(cfg, &key, &holder, ttl, &reference)?;
-                if acquired {
+                for (key, ancestors) in crate::claims::workspace_lease_targets(dir) {
+                    if seen_keys.iter().any(|existing| existing == &key) {
+                        continue;
+                    }
+                    seen_keys.push(key.clone());
+                    let acquired = crate::claims::acquire_auto_lease_with_ancestors(
+                        cfg, &key, &ancestors, &holder, ttl, &reference,
+                    )?;
+                    if !acquired {
+                        return Err(format!(
+                            "failed to acquire workspace auto-lease for '{key}'"
+                        ));
+                    }
                     if lease_resource_key.is_none() {
                         lease_resource_key = Some(key.clone());
                     }
@@ -780,6 +837,7 @@ pub(super) fn spawn_job_in_registry_full(
         error: None,
         failure_category: None,
         failure_detail: None,
+        lease_warning: None,
     }));
     let stdout = Arc::new(Mutex::new(StreamBuf::new()));
     let stderr = Arc::new(Mutex::new(StreamBuf::new()));
@@ -809,6 +867,7 @@ pub(super) fn spawn_job_in_registry_full(
             consult_token,
         ))),
     });
+    let email_stdout = Arc::clone(&stdout);
 
     // Phase 3 (short lock): publish the job and convert the reservation in
     // the same critical section so the slot is never lost or double-counted.
@@ -872,6 +931,7 @@ pub(super) fn spawn_job_in_registry_full(
     let timeout = (spec.timeout_secs > 0).then(|| Duration::from_secs(spec.timeout_secs));
     thread::spawn(move || {
         let mut last_lease_renew = Instant::now();
+        let mut next_lease_renew_interval = AUTO_LEASE_RENEW_INTERVAL;
         let (final_status, exit_code, err_msg) = loop {
             if cancel_requested.load(Ordering::Relaxed) {
                 terminate_child_group(&mut child);
@@ -918,9 +978,13 @@ pub(super) fn spawn_job_in_registry_full(
                     if !auto_leases.is_empty()
                         && (spec.timeout_secs == 0
                             || spec.timeout_secs > crate::claims::MAX_TTL_SECS.saturating_sub(60))
-                        && last_lease_renew.elapsed() >= AUTO_LEASE_RENEW_INTERVAL
+                        && last_lease_renew.elapsed() >= next_lease_renew_interval
                     {
-                        renew_auto_leases_once(&mut auto_leases, &job_id);
+                        let outcome = renew_auto_leases_detailed(&mut auto_leases, &job_id);
+                        if let Ok(mut st) = state.lock() {
+                            st.lease_warning = outcome.warning_message();
+                        }
+                        next_lease_renew_interval = outcome.next_interval();
                         last_lease_renew = Instant::now();
                     }
                     thread::sleep(Duration::from_millis(100));
@@ -1044,6 +1108,15 @@ pub(super) fn spawn_job_in_registry_full(
         }
 
         if let Some(email_cfg) = email_notify {
+            let (email_target_repo, email_target_pr) = if email_target_pr.is_none() {
+                let stdout_tail = email_stdout
+                    .lock()
+                    .map(|buf| buf.tail_utf8(MAX_JOB_OUTPUT_BYTES).0)
+                    .unwrap_or_default();
+                email_target_with_stdout_fallback(email_target_repo, email_target_pr, &stdout_tail)
+            } else {
+                (email_target_repo, email_target_pr)
+            };
             let fields = crate::dsh_jobs::email_notify::DoneEmailFields {
                 harness: job_prefix.to_string(),
                 status: final_status.as_str().to_string(),
@@ -1072,8 +1145,54 @@ pub(super) fn spawn_job_in_registry_full(
     Ok(record)
 }
 
-pub(super) fn renew_auto_leases_once(leases: &mut [AutoLeaseGuard], job_id: &str) -> u64 {
-    let mut failed = 0u64;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LeaseRenewOutcome {
+    pub(super) renewed: u64,
+    pub(super) not_held: u64,
+    pub(super) store_errors: u64,
+    pub(super) max_consecutive_failures: u64,
+}
+
+impl LeaseRenewOutcome {
+    pub(super) fn failed(self) -> u64 {
+        self.not_held + self.store_errors
+    }
+
+    pub(super) fn next_interval(self) -> Duration {
+        if self.failed() > 0 {
+            AUTO_LEASE_RENEW_RETRY_INTERVAL
+        } else {
+            AUTO_LEASE_RENEW_INTERVAL
+        }
+    }
+
+    pub(super) fn warning_message(self) -> Option<String> {
+        if self.not_held > 0 {
+            Some(format!(
+                "workspace auto-lease no longer held (not_held={}, consecutive_failures={})",
+                self.not_held, self.max_consecutive_failures
+            ))
+        } else if self.store_errors > 0 {
+            Some(format!(
+                "workspace auto-lease renewal store error (store_errors={}, consecutive_failures={})",
+                self.store_errors, self.max_consecutive_failures
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn renew_auto_leases_detailed(
+    leases: &mut [AutoLeaseGuard],
+    job_id: &str,
+) -> LeaseRenewOutcome {
+    let mut outcome = LeaseRenewOutcome {
+        renewed: 0,
+        not_held: 0,
+        store_errors: 0,
+        max_consecutive_failures: 0,
+    };
     for lease in leases.iter_mut() {
         match crate::claims::renew_auto_lease(
             &lease.config,
@@ -1089,18 +1208,23 @@ pub(super) fn renew_auto_leases_once(leases: &mut [AutoLeaseGuard], job_id: &str
                     );
                 }
                 lease.renew_failures = 0;
+                outcome.renewed += 1;
             }
             Ok(false) => {
-                failed += 1;
+                outcome.not_held += 1;
                 lease.renew_failures = lease.renew_failures.saturating_add(1);
+                outcome.max_consecutive_failures =
+                    outcome.max_consecutive_failures.max(lease.renew_failures);
                 eprintln!(
                     "WARN: pc-bridge-mcp auto-lease renew failed (reason=lease_not_held, job_id={job_id}, resource={}, holder={}, consecutive_failures={})",
                     lease.resource_key, lease.holder, lease.renew_failures
                 );
             }
             Err(e) => {
-                failed += 1;
+                outcome.store_errors += 1;
                 lease.renew_failures = lease.renew_failures.saturating_add(1);
+                outcome.max_consecutive_failures =
+                    outcome.max_consecutive_failures.max(lease.renew_failures);
                 eprintln!(
                     "WARN: pc-bridge-mcp auto-lease renew failed (reason=store_error, job_id={job_id}, resource={}, holder={}, consecutive_failures={}, error={e})",
                     lease.resource_key, lease.holder, lease.renew_failures
@@ -1108,5 +1232,10 @@ pub(super) fn renew_auto_leases_once(leases: &mut [AutoLeaseGuard], job_id: &str
             }
         }
     }
-    failed
+    outcome
+}
+
+#[cfg(test)]
+pub(super) fn renew_auto_leases_once(leases: &mut [AutoLeaseGuard], job_id: &str) -> u64 {
+    renew_auto_leases_detailed(leases, job_id).failed()
 }

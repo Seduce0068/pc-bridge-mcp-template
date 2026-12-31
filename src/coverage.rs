@@ -393,6 +393,7 @@ mod tests {
             allow_wide_read: false,
             atomic_install_allowlist: crate::security::default_atomic_install_allowlist(),
             sync_unit_allowlist: crate::security::default_sync_unit_allowlist(),
+            readonly_curl_allowlist: crate::security::default_readonly_curl_allowlist(),
             bind: "127.0.0.1:8088".to_string(),
             token: "test-token-with-sufficient-length-32chars".to_string(),
             jobs_token: None,

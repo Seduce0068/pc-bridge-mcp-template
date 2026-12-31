@@ -26,16 +26,42 @@ use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-fn parse_notify_route(args: &Value) -> Result<Option<String>, String> {
-    match args.get("notify_route") {
-        None | Some(Value::Null) => Ok(None),
+fn parse_notify_route_config(args: &Value) -> Result<(Option<String>, Vec<String>), String> {
+    let notify_route = match args.get("notify_route") {
+        None | Some(Value::Null) => None,
         Some(v) => {
             let raw = v
                 .as_str()
                 .ok_or_else(|| "parameter 'notify_route' must be a string".to_string())?;
-            email_notify::validate_notify_route(raw).map(Some)
+            Some(email_notify::validate_notify_route(raw)?)
         }
+    };
+    let notify_route_lanes = match args.get("notify_route_lanes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                "parameter 'notify_route_lanes' must be an array of strings".to_string()
+            })?;
+            if arr.is_empty() || arr.len() > email_notify::MAX_NOTIFY_ROUTE_LANES {
+                return Err(format!(
+                    "notify_route_lanes must contain 1..={} route tags",
+                    email_notify::MAX_NOTIFY_ROUTE_LANES
+                ));
+            }
+            let mut raw_lanes = Vec::with_capacity(arr.len());
+            for item in arr {
+                let raw = item
+                    .as_str()
+                    .ok_or_else(|| "notify_route_lanes entries must be strings".to_string())?;
+                raw_lanes.push(raw.to_string());
+            }
+            email_notify::validate_notify_route_lanes(&raw_lanes)?
+        }
+    };
+    if notify_route.is_some() && !notify_route_lanes.is_empty() {
+        return Err("specify either 'notify_route' or 'notify_route_lanes', not both".to_string());
     }
+    Ok((notify_route, notify_route_lanes))
 }
 
 pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
@@ -58,7 +84,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
     let wide_read = false;
     let cwd = resolve_dsh_cwd_for_mode(args, &config.allowed_roots, wide_read)?;
     let timeout_secs = parse_dsh_timeout_secs(args, config.max_dsh_timeout_secs)?;
-    let notify_route = parse_notify_route(args)?;
+    let (notify_route, notify_route_lanes) = parse_notify_route_config(args)?;
 
     let mut add_dirs = Vec::new();
     if let Some(raw_dirs) = args.get("add_dirs")
@@ -136,8 +162,12 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         cmd_args.push(dir.display().to_string());
     }
     cmd_args.push("-".to_string());
-    let done_email =
-        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone());
+    let done_email = if !notify_route_lanes.is_empty() {
+        email_notify::EmailNotifyConfig::from_env(config)
+            .with_notify_route_lanes(notify_route_lanes.clone())
+    } else {
+        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone())
+    };
 
     let agy_consult = if config.allow_agy_auto && is_write_permission_mode(permission_mode) {
         agy_consult::generate_consult_token()
@@ -180,6 +210,9 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
     });
     if let Some(route) = notify_route {
         resp["notify_route"] = json!(route);
+    }
+    if !notify_route_lanes.is_empty() {
+        resp["notify_route_lanes"] = json!(notify_route_lanes);
     }
     Ok(resp.to_string())
 }
@@ -224,6 +257,7 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Res
         "error": redacted_error,
         "failure_category": st.failure_category,
         "failure_detail": st.failure_detail,
+        "lease_warning": st.lease_warning,
         "stdout": redacted_stdout,
         "stderr": redacted_stderr,
         "stdout_bytes": stdout_bytes,
@@ -304,6 +338,7 @@ fn dsh_run_status_in_registry(
                 "error": redacted_error,
                 "failure_category": st.failure_category,
                 "failure_detail": st.failure_detail,
+                "lease_warning": st.lease_warning,
                 "stdout_bytes": stdout_bytes,
                 "stderr_bytes": stderr_bytes,
                 "stdout_total_bytes": stdout_total,
@@ -413,6 +448,108 @@ pub(crate) fn jobs_snapshot_json(config: &Config, tail_bytes: usize) -> String {
     jobs_snapshot_json_from_registries(global_registry(), agy_registry(), config, tail_bytes)
 }
 
+pub(crate) const DEFAULT_JOBS_LOG_TAIL_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobLogError {
+    InvalidId,
+    NotFound,
+    Unavailable,
+}
+
+fn is_valid_jobs_log_job_id(job_id: &str) -> bool {
+    !job_id.is_empty()
+        && job_id.len() <= 64
+        && job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn parse_jobs_log_query_job_id(query: &str) -> Result<&str, JobLogError> {
+    if query.is_empty() {
+        return Err(JobLogError::InvalidId);
+    }
+    let mut found: Option<&str> = None;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(JobLogError::InvalidId);
+        };
+        if key != "id" || found.is_some() {
+            return Err(JobLogError::InvalidId);
+        }
+        found = Some(value);
+    }
+    let job_id = found.ok_or(JobLogError::InvalidId)?;
+    if !is_valid_jobs_log_job_id(job_id) {
+        return Err(JobLogError::InvalidId);
+    }
+    Ok(job_id)
+}
+
+fn find_job_by_id(job_id: &str) -> Option<Arc<JobRecord>> {
+    let dsh = global_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.find(job_id));
+    if dsh.is_some() {
+        return dsh;
+    }
+    agy_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.find(job_id))
+}
+
+fn format_job_log(job: &JobRecord, tail_bytes: usize, config: &Config) -> Result<String, String> {
+    let st = job
+        .state
+        .lock()
+        .map_err(|_| "job state lock poisoned".to_string())?;
+    let (stdout, stdout_truncated, stdout_bytes, stdout_total, stdout_dropped) = job
+        .stdout
+        .lock()
+        .map(|b| {
+            let (s, trunc) = b.tail_utf8(tail_bytes);
+            (s, trunc, b.bytes.len(), b.total_bytes, b.dropped_bytes)
+        })
+        .unwrap_or_else(|_| (String::new(), false, 0, 0, 0));
+    let (stderr, stderr_truncated, stderr_bytes, stderr_total, stderr_dropped) = job
+        .stderr
+        .lock()
+        .map(|b| {
+            let (s, trunc) = b.tail_utf8(tail_bytes);
+            (s, trunc, b.bytes.len(), b.total_bytes, b.dropped_bytes)
+        })
+        .unwrap_or_else(|_| (String::new(), false, 0, 0, 0));
+
+    let redacted_stdout = redact_known_secrets(&stdout, config);
+    let redacted_stderr = redact_known_secrets(&stderr, config);
+    Ok(json!({
+        "job_id": job.id,
+        "harness": job.harness,
+        "status": st.status.as_str(),
+        "elapsed_secs": job.elapsed_secs(&st),
+        "stdout": redacted_stdout,
+        "stderr": redacted_stderr,
+        "stdout_truncated": stdout_truncated,
+        "stderr_truncated": stderr_truncated,
+        "stdout_bytes": stdout_bytes,
+        "stderr_bytes": stderr_bytes,
+        "stdout_total_bytes": stdout_total,
+        "stderr_total_bytes": stderr_total,
+        "stdout_dropped_bytes": stdout_dropped,
+        "stderr_dropped_bytes": stderr_dropped,
+        "tail_bytes_applied": tail_bytes,
+    })
+    .to_string())
+}
+
+pub(crate) fn jobs_log_json(config: &Config, query: &str) -> Result<String, JobLogError> {
+    let job_id = parse_jobs_log_query_job_id(query)?;
+    let job = find_job_by_id(job_id).ok_or(JobLogError::NotFound)?;
+    format_job_log(&job, DEFAULT_JOBS_LOG_TAIL_BYTES, config).map_err(|_| JobLogError::Unavailable)
+}
+
 pub fn dsh_run_status(args: &Value, config: &Config) -> Result<String, String> {
     require_actions_enabled(config)?;
     dsh_run_status_in_registry(global_registry(), args, config)
@@ -505,11 +642,15 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
         .unwrap_or(DEFAULT_AGY_MODEL);
     let model = validate_agy_model(model_raw)?;
     let timeout_secs = parse_dsh_timeout_secs(args, config.max_dsh_timeout_secs)?;
-    let notify_route = parse_notify_route(args)?;
+    let (notify_route, notify_route_lanes) = parse_notify_route_config(args)?;
 
     let summary = prompt_summary_from_stdin(prompt.as_bytes());
-    let done_email =
-        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone());
+    let done_email = if !notify_route_lanes.is_empty() {
+        email_notify::EmailNotifyConfig::from_env(config)
+            .with_notify_route_lanes(notify_route_lanes.clone())
+    } else {
+        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone())
+    };
     let (cmd_args, stdin_data) = agy_args_and_stdin(prompt, &model);
 
     let record = spawn_job_in_registry_with_meta(
@@ -543,6 +684,9 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
     if let Some(route) = notify_route {
         resp["notify_route"] = json!(route);
     }
+    if !notify_route_lanes.is_empty() {
+        resp["notify_route_lanes"] = json!(notify_route_lanes);
+    }
     Ok(resp.to_string())
 }
 
@@ -562,3 +706,5 @@ mod tests;
 mod tests_jobs_ui;
 #[cfg(test)]
 mod tests_leases;
+#[cfg(test)]
+mod tests_leases_overlap;

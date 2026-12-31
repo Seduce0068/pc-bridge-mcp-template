@@ -1,0 +1,7 @@
+compact_mode:
+  dsbot_row_compact: true
+  dsbot_meta_hidden: true
+  dsbot_compact_prompt: true
+  dsbot_compact_target_mode: true
+  dsbot_compact_error: true
+  standard_meta_preserved: true

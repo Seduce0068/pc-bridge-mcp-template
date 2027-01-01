@@ -1,6 +1,7 @@
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1278,9 +1279,11 @@ pub fn try_write_audit_log(
     if let Some(parent) = audit_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
             .create(parent)
             .map_err(|e| {
                 format!(
@@ -1305,10 +1308,11 @@ pub fn try_write_audit_log(
         "ok": ok,
         "elapsed_ms": elapsed_ms,
     });
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
         .open(audit_path)
         .map_err(|e| format!("failed to open audit log ({}): {e}", audit_path.display()))?;
     writeln!(file, "{entry}")

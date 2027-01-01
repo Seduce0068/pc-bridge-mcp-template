@@ -5,7 +5,8 @@ Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
 
 ## 対応プラットフォーム
 
-本リポジトリは Linux / systemd 環境（Unix 限定 `std::os::unix` / `signal-hook` / mode `0o600`・`0o700` 前提）を対象としており、Windows でのビルド・実行は非対応です。
+本リポジトリの本運用対象は Linux / systemd 環境（Unix 限定 `signal-hook` / mode `0o600`・`0o700` / プロセスグループ管理 / `systemd --user` タイマー前提）です。
+Windows 向けには `#[cfg(unix)]` / `#[cfg(target_os = "linux")]` ガードによりビルド・非 Unix テストの移植性を確保していますが、ACL 保護・プロセスグループ終了・systemd 連携などの本運用機能は未実装です。
 
 ## 構成
 

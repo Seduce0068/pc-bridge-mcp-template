@@ -2,6 +2,7 @@ use super::*;
 use crate::dsh_jobs::registry::{JobRegistry, SpawnSpec};
 use crate::dsh_jobs::spawn::spawn_job_in_registry_full;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
@@ -428,6 +429,7 @@ fn test_worker_respects_open_circuit_breaker() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn test_spawn_finish_dispatches_stub_gwscli_for_dsh_and_agy() {
     let cfg = test_config();

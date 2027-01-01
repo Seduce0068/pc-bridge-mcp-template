@@ -482,6 +482,7 @@ fn test_fetch_ci_retries_once_only_on_transient_transport_error() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn test_run_gh_ci_force_http1_merges_godebug_and_propagates_env() {
     use std::os::unix::fs::PermissionsExt;

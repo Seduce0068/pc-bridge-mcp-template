@@ -1,4 +1,6 @@
-use super::tests::{dummy_dsh_config, wait_pid_dead, wait_until_terminal};
+#[cfg(target_os = "linux")]
+use super::tests::wait_pid_dead;
+use super::tests::{dummy_dsh_config, wait_until_terminal};
 use super::*;
 use crate::security::{DangerFullAccessPolicy, TestTempDir};
 use std::path::PathBuf;

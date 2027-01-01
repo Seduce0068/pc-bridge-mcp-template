@@ -648,8 +648,16 @@ mod tests {
             }),
         )
         .expect("append");
-        assert!(result.contains("appended"));
-        let text = fs::read_to_string(root.join("ledger/2026-12.jsonl")).unwrap_or_default();
+        let resp: Value = serde_json::from_str(&result).expect("response json");
+        assert_eq!(resp["status"], "appended");
+        let rel_path = resp["path"].as_str().expect("path");
+        assert!(
+            rel_path.starts_with("ledger/")
+                && rel_path.ends_with(".jsonl")
+                && rel_path.len() == "ledger/YYYY-MM.jsonl".len(),
+            "unexpected ledger path: {rel_path}"
+        );
+        let text = fs::read_to_string(root.join(rel_path)).unwrap_or_default();
         let line = text.lines().last().expect("line");
         let value: Value = serde_json::from_str(line).expect("json");
         assert_eq!(value["summary"], "dsh=active");

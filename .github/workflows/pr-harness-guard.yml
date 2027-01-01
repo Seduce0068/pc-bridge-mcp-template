@@ -1,0 +1,15 @@
+name: pr-harness-guard
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  guard:
+    uses: Seduce0068/workflows/.github/workflows/pr-harness-guard.yml@1f414990afb6a3fdc2c790806e87bce5770d1dc2 # v1
+    with:
+      runner: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}

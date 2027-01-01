@@ -16,6 +16,6 @@ jobs:
     with:
       enable_secret_gates: false
       enable_lint_gates: true
-      enable_pr_harness_guard: false
+      enable_pr_harness_guard: true
       lint_mode: diff
       runner: ubuntu-26.04

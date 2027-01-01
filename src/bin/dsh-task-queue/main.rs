@@ -509,6 +509,7 @@ fn post_dsh_run_start(bind: &str, token: &str, spec: &DispatchSpec) -> Result<St
         Value::String(spec.permission_mode.clone()),
     );
     args.insert("prompt".to_string(), Value::String(spec.prompt.clone()));
+    args.insert("allow_default_route".to_string(), Value::Bool(true));
     if let Some(dirs) = &spec.add_dirs {
         args.insert(
             "add_dirs".to_string(),

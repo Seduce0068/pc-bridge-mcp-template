@@ -1,9 +1,11 @@
 mod agy_consult;
 mod email_notify;
 mod registry;
+mod route_guard;
 mod scope;
 mod spawn;
 pub(crate) use agy_consult::agy_consult_sync;
+pub use route_guard::RequireNotifyRouteMode;
 pub(crate) use spawn::{AGY_ALLOWED_MODELS_SUMMARY, resolve_agy_program};
 
 pub use registry::{AGY_AUTO_DISABLED_ERROR, DEFAULT_AGY_MODEL, JobStatus};
@@ -26,42 +28,10 @@ use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
 fn parse_notify_route_config(args: &Value) -> Result<(Option<String>, Vec<String>), String> {
-    let notify_route = match args.get("notify_route") {
-        None | Some(Value::Null) => None,
-        Some(v) => {
-            let raw = v
-                .as_str()
-                .ok_or_else(|| "parameter 'notify_route' must be a string".to_string())?;
-            Some(email_notify::validate_notify_route(raw)?)
-        }
-    };
-    let notify_route_lanes = match args.get("notify_route_lanes") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(v) => {
-            let arr = v.as_array().ok_or_else(|| {
-                "parameter 'notify_route_lanes' must be an array of strings".to_string()
-            })?;
-            if arr.is_empty() || arr.len() > email_notify::MAX_NOTIFY_ROUTE_LANES {
-                return Err(format!(
-                    "notify_route_lanes must contain 1..={} route tags",
-                    email_notify::MAX_NOTIFY_ROUTE_LANES
-                ));
-            }
-            let mut raw_lanes = Vec::with_capacity(arr.len());
-            for item in arr {
-                let raw = item
-                    .as_str()
-                    .ok_or_else(|| "notify_route_lanes entries must be strings".to_string())?;
-                raw_lanes.push(raw.to_string());
-            }
-            email_notify::validate_notify_route_lanes(&raw_lanes)?
-        }
-    };
-    if notify_route.is_some() && !notify_route_lanes.is_empty() {
-        return Err("specify either 'notify_route' or 'notify_route_lanes', not both".to_string());
-    }
-    Ok((notify_route, notify_route_lanes))
+    let parsed = route_guard::parse_notify_route_args(args)?;
+    Ok((parsed.notify_route, parsed.notify_route_lanes))
 }
 
 pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
@@ -84,7 +54,12 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
     let wide_read = false;
     let cwd = resolve_dsh_cwd_for_mode(args, &config.allowed_roots, wide_read)?;
     let timeout_secs = parse_dsh_timeout_secs(args, config.max_dsh_timeout_secs)?;
-    let (notify_route, notify_route_lanes) = parse_notify_route_config(args)?;
+    let parsed_route = route_guard::parse_notify_route_args(args)?;
+    let route_guard_outcome = route_guard::evaluate_route_guard(
+        "pc.dsh_run_start",
+        &parsed_route,
+        config.require_notify_route,
+    )?;
 
     let mut add_dirs = Vec::new();
     if let Some(raw_dirs) = args.get("add_dirs")
@@ -162,11 +137,12 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         cmd_args.push(dir.display().to_string());
     }
     cmd_args.push("-".to_string());
-    let done_email = if !notify_route_lanes.is_empty() {
+    let done_email = if !parsed_route.notify_route_lanes.is_empty() {
         email_notify::EmailNotifyConfig::from_env(config)
-            .with_notify_route_lanes(notify_route_lanes.clone())
+            .with_notify_route_lanes(parsed_route.notify_route_lanes.clone())
     } else {
-        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone())
+        email_notify::EmailNotifyConfig::from_env(config)
+            .with_notify_route(parsed_route.notify_route.clone())
     };
 
     let agy_consult = if config.allow_agy_auto && is_write_permission_mode(permission_mode) {
@@ -208,12 +184,8 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         "timeout_secs": timeout_secs,
         "lease_resource_key": record.lease_resource_key,
     });
-    if let Some(route) = notify_route {
-        resp["notify_route"] = json!(route);
-    }
-    if !notify_route_lanes.is_empty() {
-        resp["notify_route_lanes"] = json!(notify_route_lanes);
-    }
+    route_guard::emit_route_guard_warning("pc.dsh_run_start", &route_guard_outcome);
+    route_guard::apply_route_fields_to_response(&mut resp, &parsed_route, &route_guard_outcome);
     Ok(resp.to_string())
 }
 
@@ -642,14 +614,20 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
         .unwrap_or(DEFAULT_AGY_MODEL);
     let model = validate_agy_model(model_raw)?;
     let timeout_secs = parse_dsh_timeout_secs(args, config.max_dsh_timeout_secs)?;
-    let (notify_route, notify_route_lanes) = parse_notify_route_config(args)?;
+    let parsed_route = route_guard::parse_notify_route_args(args)?;
+    let route_guard_outcome = route_guard::evaluate_route_guard(
+        "pc.agy_run_start",
+        &parsed_route,
+        config.require_notify_route,
+    )?;
 
     let summary = prompt_summary_from_stdin(prompt.as_bytes());
-    let done_email = if !notify_route_lanes.is_empty() {
+    let done_email = if !parsed_route.notify_route_lanes.is_empty() {
         email_notify::EmailNotifyConfig::from_env(config)
-            .with_notify_route_lanes(notify_route_lanes.clone())
+            .with_notify_route_lanes(parsed_route.notify_route_lanes.clone())
     } else {
-        email_notify::EmailNotifyConfig::from_env(config).with_notify_route(notify_route.clone())
+        email_notify::EmailNotifyConfig::from_env(config)
+            .with_notify_route(parsed_route.notify_route.clone())
     };
     let (cmd_args, stdin_data) = agy_args_and_stdin(prompt, &model);
 
@@ -681,12 +659,8 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
         "timeout_secs": timeout_secs,
         "lease_resource_key": record.lease_resource_key,
     });
-    if let Some(route) = notify_route {
-        resp["notify_route"] = json!(route);
-    }
-    if !notify_route_lanes.is_empty() {
-        resp["notify_route_lanes"] = json!(notify_route_lanes);
-    }
+    route_guard::emit_route_guard_warning("pc.agy_run_start", &route_guard_outcome);
+    route_guard::apply_route_fields_to_response(&mut resp, &parsed_route, &route_guard_outcome);
     Ok(resp.to_string())
 }
 

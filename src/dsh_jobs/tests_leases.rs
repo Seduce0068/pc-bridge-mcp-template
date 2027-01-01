@@ -62,6 +62,7 @@ fn test_allow_actions_false_blocks_all_dsh_run_tools() {
         max_dsh_timeout_secs: 1800,
         max_concurrent_agy_jobs: 10,
         notify_on_job_finish: false,
+        require_notify_route: crate::dsh_jobs::RequireNotifyRouteMode::Warn,
         adb_model: "TEST".to_string(),
         ha_url: "http://127.0.0.1:8123".to_string(),
         ha_token_file: PathBuf::from("/nonexistent"),

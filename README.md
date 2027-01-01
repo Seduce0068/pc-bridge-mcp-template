@@ -3,8 +3,6 @@
 Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
 （Rust, std + serde_json + Unix 限定 signal-hook, `#![forbid(unsafe_code)]`）。
 
-> 非公開 upstream と同期（最終同期日: 2026-12-31）
-
 ## 構成
 
 | ファイル | 内容 |
@@ -56,6 +54,7 @@ PC_BRIDGE_ALLOWED_ROOTS="$HOME/workspace" \
 - `PC_BRIDGE_MAX_CONCURRENT_AGY_JOBS`（非同期 agy ジョブの同時実行上限。既定 `10`、許容範囲 `1`〜`32`）
 - `PC_BRIDGE_NOTIFY_ON_JOB_FINISH`（既定 `true`。非同期 DSH ジョブ終了時のスマホ通知を無効化する場合は `false` / `0`）
 - `PC_BRIDGE_DSH_DONE_EMAIL_ENABLED`（既定 `false`。非同期 DSH / agy ジョブ完了時の `[DSH-DONE]` メール通知（`gwscli gmail send_message`）を有効化する場合のみ `true` / `1`。`pc.dsh_run_start` / `pc.agy_run_start` に任意パラメータ `notify_route`（単一タグ）または `notify_route_lanes`（1〜4 件の配列、`notify_route` と排他）を渡すと件名末尾へ `[ROUTE:<TAG>]` を付与（`notify_route_lanes` 指定時は送信ワーカーがスレッド専用の候補レーン群から LRF で自動選択してクールダウン遅延を回避）。`notify_route` 未指定（既定ルート）時は、メール送信ワーカーが LRF（Least-Recently-Fired）で無印 `[DSH-DONE]` と追加レーン（既定 `DSH-L2`, `DSH-L3`）を自動選択してクールダウン遅延を回避する。モデル障害分類時のみ件名末尾へ `[MODEL:<TAG>]` を追加し、本文末尾へ `model:` / `failure_category:` / `failure_detail:` の 3 行を追記する（通常時は従来の 6 行）。補助 CLI `pc-done-notify` は `pc-done` / `ci-watch` / `merge-watch` と `--route <TAG>` をサポート。`PC_BRIDGE_DSH_DONE_EMAIL_TO` 未設定または不正メール形式では無効）・`PC_BRIDGE_DSH_DONE_EMAIL_TO`・`PC_BRIDGE_DSH_DONE_GWSCLI_PATH`（未設定時は `$HOME/.local/bin/gwscli`、未存在なら `gwscli`）・`PC_BRIDGE_DSH_DONE_EMAIL_TIMEOUT_SECS`（既定 `15`、`1`〜`60` にクランプ。capacity 16 の直列キュー、ジョブ単位の重複送信防止、3 連続失敗で 600 秒 Open のサーキットブレーカー付き）・`PC_BRIDGE_DSH_DONE_LRF_LANES`（任意・既定ルート向け LRF 追加レーンのカンマ区切りリスト。既定 `"DSH-L2,DSH-L3"`。空文字 / `off` / `none`（大文字小文字不問）で追加レーン無効・無印のみ。各要素は `validate_notify_route` で検証し重複除去・不正値は警告スキップ）・`PC_BRIDGE_DSH_DONE_LRF_COOLDOWN_SECS`（任意・LRF レーンのクールダウン秒数。既定 `930`、`60`〜`3600` にクランプ）
+- `PC_BRIDGE_REQUIRE_NOTIFY_ROUTE`（任意・`pc.dsh_run_start` / `pc.agy_run_start` のルート指定ガード。`off` / `warn` / `enforce`、既定 `warn`。不正値・非 UTF-8 値は起動時に Fail-Closed エラーとなり、設定変更の反映にはサービス再起動が必要。`PC_BRIDGE_DSH_DONE_EMAIL_ENABLED=false` 時も呼び出し元の事前抑止ガードとして動作する。`notify_route` / `notify_route_lanes` / `allow_default_route: true` がすべて未指定の呼び出しに対し、`warn` ではジョブ起動成功時に `stderr` 警告と応答 JSON への `notify_route_warning` / `next_required_steps` 付与を行い、`enforce` では構造化 `stderr` ログと 2 レーン `email_based` トリガー登録ヒント付きで拒否する。`off` 時も明示指定された `notify_route` / `notify_route_lanes` には `<TAG>` 展開済みの `next_required_steps`、および `allow_default_route: true` が応答に含まれる。`allow_default_route: true` は認可境界ではなくオーケストレーター／cron 向けの運用ガードであり、`enforce` 切替前に最新の `dsh-task-queue` バイナリへ更新すること）
 - `PC_BRIDGE_ADB_MODEL`（任意・優先する Android 端末モデル名。未指定時は最初に見つかった実機を選択）
 - `PC_BRIDGE_HA_URL`・`PC_BRIDGE_HA_TOKEN_FILE`・`PC_BRIDGE_NTFY_TOPIC_FILE`
 - `PC_BRIDGE_HUB_ROOT`（agent-hub のローカルパス。既定 `~/agent-hub`）

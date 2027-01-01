@@ -1283,14 +1283,12 @@ pub fn try_write_audit_log(
         builder.recursive(true);
         #[cfg(unix)]
         builder.mode(0o700);
-        builder
-            .create(parent)
-            .map_err(|e| {
-                format!(
-                    "failed to create audit log directory ({}): {e}",
-                    parent.display()
-                )
-            })?;
+        builder.create(parent).map_err(|e| {
+            format!(
+                "failed to create audit log directory ({}): {e}",
+                parent.display()
+            )
+        })?;
     }
     if let Ok(meta) = fs::symlink_metadata(audit_path)
         && meta.file_type().is_symlink()

@@ -1,6 +1,7 @@
 use super::*;
 use std::env;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -183,6 +184,7 @@ fn test_pc_system_status_includes_bridge_observability() {
     assert!(val["audit_log_failures"].is_u64());
 }
 
+#[cfg(unix)]
 #[test]
 fn test_pc_list_dir_filters_sensitive_and_escape_symlinks() {
     let base = unique_temp_dir("pc-bridge-listdir");

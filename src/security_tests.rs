@@ -9,6 +9,7 @@ fn home_dir_from_rejects_empty_and_missing() {
 }
 
 use super::*;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -217,6 +218,7 @@ fn test_sensitive_path_detection() {
     )));
 }
 
+#[cfg(unix)]
 #[test]
 fn test_resolve_allowed_path_guards() {
     let base = unique_temp_dir("pc-bridge-test");
@@ -521,6 +523,7 @@ fn test_parse_atomic_install_allowlist_and_banner() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn test_try_write_audit_log_rejects_symlink() {
     let base = unique_temp_dir("pc-bridge-audit-symlink");

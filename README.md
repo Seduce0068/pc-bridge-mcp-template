@@ -3,6 +3,10 @@
 Read-first な PC / Android 操作のための Streamable HTTP MCP サーバ
 （Rust, std + serde_json + Unix 限定 signal-hook, `#![forbid(unsafe_code)]`）。
 
+## 対応プラットフォーム
+
+本リポジトリは Linux / systemd 環境（Unix 限定 `std::os::unix` / `signal-hook` / mode `0o600`・`0o700` 前提）を対象としており、Windows でのビルド・実行は非対応です。
+
 ## 構成
 
 | ファイル | 内容 |

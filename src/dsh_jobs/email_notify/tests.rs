@@ -637,6 +637,7 @@ fn builds_model_failure_email_with_tag_and_route_preserved() {
         repo: "pc-bridge-mcp".to_string(),
         pr: None,
         summary: "Seduce0068/pc-bridge-mcp#101".to_string(),
+        salvage: None,
         failure: Some(DoneFailureMeta {
             model: "opendesign-go/deepseek-v4.1-flash-eco-1214".to_string(),
             classification: crate::dsh_models::FailureClassification {

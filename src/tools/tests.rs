@@ -32,12 +32,16 @@ fn dummy_config(allow_actions: bool) -> Config {
 
 #[test]
 fn test_phase1_excludes_and_blocks_open_url() {
-    let tools = tool_definitions(ToolPolicy {
-        allow_actions: false,
-        danger_full_access: DangerFullAccessPolicy::Disabled,
-        allow_agy_auto: false,
-        allow_dsbot_auto: false,
-    });
+    let cfg = dummy_config(false);
+    let tools = tool_definitions(
+        ToolPolicy {
+            allow_actions: false,
+            danger_full_access: DangerFullAccessPolicy::Disabled,
+            allow_agy_auto: false,
+            allow_dsbot_auto: false,
+        },
+        &cfg,
+    );
     assert_eq!(tools.len(), 16);
     assert!(tools.iter().any(|t| t["name"] == "hub.claim_list"));
     assert!(tools.iter().all(|t| t["name"] != "hub.claim_acquire"));
@@ -50,12 +54,16 @@ fn test_phase1_excludes_and_blocks_open_url() {
     assert!(tools.iter().all(|t| t["name"] != "pc.dsh_run_status"));
     assert!(tools.iter().all(|t| t["name"] != "pc.dsh_run_cancel"));
 
-    let action_tools = tool_definitions(ToolPolicy {
-        allow_actions: true,
-        danger_full_access: DangerFullAccessPolicy::Disabled,
-        allow_agy_auto: false,
-        allow_dsbot_auto: false,
-    });
+    let action_cfg = dummy_config(true);
+    let action_tools = tool_definitions(
+        ToolPolicy {
+            allow_actions: true,
+            danger_full_access: DangerFullAccessPolicy::Disabled,
+            allow_agy_auto: false,
+            allow_dsbot_auto: false,
+        },
+        &action_cfg,
+    );
     assert!(action_tools.iter().any(|t| t["name"] == "pc.dsh_run_start"));
     assert!(
         action_tools
@@ -68,7 +76,6 @@ fn test_phase1_excludes_and_blocks_open_url() {
             .any(|t| t["name"] == "pc.dsh_run_cancel")
     );
 
-    let cfg = dummy_config(false);
     let err = call_tool(
         "phone.open_url",
         &json!({ "url": "https://example.com" }),
@@ -104,12 +111,16 @@ fn test_phase1_excludes_and_blocks_open_url() {
 #[test]
 fn test_dsh_run_start_permission_mode_enum_reflects_danger_flag() {
     fn permission_modes(allow_danger_full_access: bool) -> Vec<String> {
-        let tools = tool_definitions(ToolPolicy {
-            allow_actions: true,
-            danger_full_access: DangerFullAccessPolicy::from_allowed(allow_danger_full_access),
-            allow_agy_auto: false,
-            allow_dsbot_auto: false,
-        });
+        let cfg = dummy_config(allow_danger_full_access);
+        let tools = tool_definitions(
+            ToolPolicy {
+                allow_actions: true,
+                danger_full_access: DangerFullAccessPolicy::from_allowed(allow_danger_full_access),
+                allow_agy_auto: false,
+                allow_dsbot_auto: false,
+            },
+            &cfg,
+        );
         let tool = tools
             .iter()
             .find(|t| t["name"] == "pc.dsh_run_start")

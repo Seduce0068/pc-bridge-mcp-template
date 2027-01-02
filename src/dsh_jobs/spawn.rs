@@ -560,6 +560,7 @@ pub(super) fn spawn_job_in_registry(
     spawn_job_in_registry_with_meta(registry, spec, max_concurrent_jobs, "dsh", None, None)
 }
 
+#[cfg(test)]
 pub(super) fn spawn_job_in_registry_with_meta(
     registry: &Mutex<JobRegistry>,
     spec: SpawnSpec,
@@ -616,7 +617,36 @@ pub(super) fn spawn_job_in_registry_full(
     agy_consult: Option<(String, String)>,
     borrowed_lease_holder: Option<String>,
 ) -> Result<Arc<JobRecord>, String> {
-    spawn_job_in_registry_with_peer(
+    spawn_job_in_registry_with_salvage(
+        registry,
+        spec,
+        max_concurrent_jobs,
+        job_prefix,
+        prompt_summary_override,
+        lease_ref_override,
+        temp_patch,
+        model_health,
+        agy_consult,
+        borrowed_lease_holder,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_job_in_registry_with_salvage(
+    registry: &Mutex<JobRegistry>,
+    spec: SpawnSpec,
+    max_concurrent_jobs: usize,
+    job_prefix: &'static str,
+    prompt_summary_override: Option<String>,
+    lease_ref_override: Option<String>,
+    temp_patch: Option<TempFileGuard>,
+    model_health: Option<ModelHealthHook>,
+    agy_consult: Option<(String, String)>,
+    borrowed_lease_holder: Option<String>,
+    salvage_plan: Option<super::salvage::JobSalvagePlan>,
+) -> Result<Arc<JobRecord>, String> {
+    spawn_job_in_registry_with_peer_and_salvage(
         registry,
         super::registry::sibling_registry_for(registry),
         spec,
@@ -628,9 +658,11 @@ pub(super) fn spawn_job_in_registry_full(
         model_health,
         agy_consult,
         borrowed_lease_holder,
+        salvage_plan,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_job_in_registry_with_peer(
     registry: &Mutex<JobRegistry>,
@@ -644,6 +676,37 @@ pub(super) fn spawn_job_in_registry_with_peer(
     model_health: Option<ModelHealthHook>,
     agy_consult: Option<(String, String)>,
     borrowed_lease_holder: Option<String>,
+) -> Result<Arc<JobRecord>, String> {
+    spawn_job_in_registry_with_peer_and_salvage(
+        registry,
+        peer_registry,
+        spec,
+        max_concurrent_jobs,
+        job_prefix,
+        prompt_summary_override,
+        lease_ref_override,
+        temp_patch,
+        model_health,
+        agy_consult,
+        borrowed_lease_holder,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_job_in_registry_with_peer_and_salvage(
+    registry: &Mutex<JobRegistry>,
+    peer_registry: Option<&Mutex<JobRegistry>>,
+    spec: SpawnSpec,
+    max_concurrent_jobs: usize,
+    job_prefix: &'static str,
+    prompt_summary_override: Option<String>,
+    lease_ref_override: Option<String>,
+    temp_patch: Option<TempFileGuard>,
+    model_health: Option<ModelHealthHook>,
+    agy_consult: Option<(String, String)>,
+    borrowed_lease_holder: Option<String>,
+    salvage_plan: Option<super::salvage::JobSalvagePlan>,
 ) -> Result<Arc<JobRecord>, String> {
     // Phase 1 (short lock): reserve a slot, then release the registry lock
     // before spawning so a slow spawn/stdin write cannot block other jobs.
@@ -738,6 +801,29 @@ pub(super) fn spawn_job_in_registry_with_peer(
         }
     }
 
+    let isolated_wt_guard = if let Some(plan) = salvage_plan.as_ref()
+        && plan.isolate_worktree
+    {
+        let (protected_worktrees, protected_job_ids) =
+            super::registry::collect_active_worktree_guards(registry, peer_registry);
+        Some(super::salvage::IsolatedWorktreeGuard::new(
+            super::salvage::create_isolated_worktree_with_active(
+                &spec.cwd,
+                &job_id,
+                &plan.redact_config.allowed_roots,
+                &protected_worktrees,
+                &protected_job_ids,
+            )?,
+        ))
+    } else {
+        None
+    };
+    let effective_cwd = isolated_wt_guard
+        .as_ref()
+        .and_then(|g| g.worktree_path())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| spec.cwd.clone());
+
     // Phase 2 (no registry lock held): build and spawn the child. On Unix
     // process_group(0) gives the child its own process group (pgid == pid).
     // When available, DSH runs inside a transient systemd user scope for Phase 1
@@ -765,7 +851,7 @@ pub(super) fn spawn_job_in_registry_with_peer(
             cmd
         }
     };
-    cmd.current_dir(&spec.cwd)
+    cmd.current_dir(&effective_cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -805,9 +891,12 @@ pub(super) fn spawn_job_in_registry_with_peer(
 
     let started_at = Instant::now();
     let started_at_unix_secs = current_unix_secs();
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn {}: {e}", spec.program))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return Err(format!("failed to spawn {}: {e}", spec.program));
+        }
+    };
 
     if let Some(mut stdin) = child.stdin.take()
         && let Err(e) = stdin.write_all(&spec.stdin_data)
@@ -838,6 +927,7 @@ pub(super) fn spawn_job_in_registry_with_peer(
         failure_category: None,
         failure_detail: None,
         lease_warning: None,
+        salvage: None,
     }));
     let stdout = Arc::new(Mutex::new(StreamBuf::new()));
     let stderr = Arc::new(Mutex::new(StreamBuf::new()));
@@ -846,13 +936,17 @@ pub(super) fn spawn_job_in_registry_with_peer(
 
     let record_prompt_summary =
         prompt_summary_override.unwrap_or_else(|| prompt_summary_from_stdin(&spec.stdin_data));
+    let is_write_job = is_write_permission_mode(&spec.permission_mode);
+    let hop_count = salvage_plan.as_ref().map(|p| p.hop_count).unwrap_or(0);
+    let salvage_cwd = effective_cwd.clone();
     let record = Arc::new(JobRecord {
         id: job_id.clone(),
         harness: job_prefix,
         scope_unit: scope_unit.clone(),
-        cwd: spec.cwd,
+        cwd: effective_cwd,
         permission_mode: spec.permission_mode,
         timeout_secs: spec.timeout_secs,
+        hop_count,
         lease_resource_key,
         add_dirs: record_add_dirs,
         prompt_summary: record_prompt_summary,
@@ -876,6 +970,7 @@ pub(super) fn spawn_job_in_registry_with_peer(
         cleanup_spawned_child(&mut child, scope_unit.as_deref());
         return Err(e);
     }
+    let isolated_wt = isolated_wt_guard.and_then(super::salvage::IsolatedWorktreeGuard::into_inner);
     if let Some(unit) = scope_unit.as_deref() {
         eprintln!(
             "INFO: pc-bridge-mcp {job_prefix} job {} started (cwd={}, mode={}, timeout={}s, scope_unit={unit})",
@@ -1009,6 +1104,34 @@ pub(super) fn spawn_job_in_registry_with_peer(
             Some(unit) => super::scope::stop_scope_unit(unit),
             None => true,
         };
+        drop(temp_patch);
+        drop(consult_auth_file);
+
+        let (salvage_summary, email_salvage) = super::salvage::finalize_job_salvage(
+            final_status,
+            is_write_job,
+            &salvage_cwd,
+            &job_id,
+            salvage_plan.as_ref(),
+            isolated_wt.as_ref(),
+            reaped && scope_reaped,
+        );
+
+        let update_state = |salvage: Option<super::salvage::SalvageSummary>| {
+            let elapsed = started_at.elapsed().as_secs();
+            if let Ok(mut st) = state.lock() {
+                st.status = final_status;
+                st.exit_code = exit_code;
+                st.finished_elapsed_secs = Some(elapsed);
+                st.error = err_msg;
+                st.salvage = salvage;
+            }
+            eprintln!(
+                "INFO: pc-bridge-mcp {job_prefix} job {job_id} finished (status={}, exit_code={exit_code:?}, elapsed={elapsed}s)",
+                final_status.as_str()
+            );
+        };
+
         if reaped && scope_reaped {
             for mut lease in auto_leases {
                 lease.release();
@@ -1021,27 +1144,11 @@ pub(super) fn spawn_job_in_registry_with_peer(
                 lease.abandon();
             }
         }
-        drop(temp_patch);
-        drop(consult_auth_file);
 
-        let update_state = || {
-            let elapsed = started_at.elapsed().as_secs();
-            if let Ok(mut st) = state.lock() {
-                st.status = final_status;
-                st.exit_code = exit_code;
-                st.finished_elapsed_secs = Some(elapsed);
-                st.error = err_msg;
-            }
-            eprintln!(
-                "INFO: pc-bridge-mcp {job_prefix} job {job_id} finished (status={}, exit_code={exit_code:?}, elapsed={elapsed}s)",
-                final_status.as_str()
-            );
-        };
-
-        // Mark the job terminal before touching the pipes: a grandchild that
-        // inherited the pipe ends must never keep the job Running (and its
-        // concurrency slot pinned).
-        update_state();
+        // Mark the job terminal (with salvage populated atomically) strictly
+        // after releasing workspace auto-leases so callers never observe
+        // terminal status while leases are still held.
+        update_state(salvage_summary);
 
         // The job owns its process group, so once the leader has exited for
         // any terminal status, any remaining member is an orphan that may
@@ -1085,6 +1192,7 @@ pub(super) fn spawn_job_in_registry_with_peer(
         } else {
             (None, None)
         };
+
         cleanup_done.store(true, Ordering::Release);
 
         if let Some(cfg) = notify_config {
@@ -1133,6 +1241,7 @@ pub(super) fn spawn_job_in_registry_with_peer(
                         classification,
                     }
                 }),
+                salvage: email_salvage,
             };
             let _ = crate::dsh_jobs::email_notify::notify_job_done_once(
                 &email_cfg,

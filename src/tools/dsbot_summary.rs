@@ -19,12 +19,25 @@ use super::{
     IO_TIMEOUT, MAX_HTTP_RESPONSE_BYTES, contains_forbidden_dsbot_marker, is_valid_run_id,
 };
 
+pub(super) const DEFAULT_DSBOT_OUTPUT_TAIL_BYTES: usize = status::DEFAULT_DSBOT_OUTPUT_TAIL_BYTES;
+pub(super) const MAX_DSBOT_OUTPUT_TAIL_BYTES: usize = status::MAX_DSBOT_OUTPUT_TAIL_BYTES;
+pub(super) const DSBOT_STALE_QUEUED_THRESHOLD_SECS: u64 = 30 * 60;
+
 pub(super) fn summarize_dsbot_run_status_body(
     config: &Config,
     body: &Value,
     now_unix_secs: u64,
 ) -> Value {
     status::summarize_dsbot_run_status_body(config, body, now_unix_secs)
+}
+
+pub(super) fn summarize_dsbot_single_run_with_output(
+    config: &Config,
+    body: &Value,
+    now_unix_secs: u64,
+    tail_bytes: usize,
+) -> Value {
+    status::summarize_dsbot_single_run_with_output(config, body, now_unix_secs, tail_bytes)
 }
 
 #[cfg(test)]
@@ -482,20 +495,26 @@ fn sanitize_dsbot_run(config: &Config, raw: RawDsbotRun, now_unix_secs: u64) -> 
     let created_at = normalize_dsbot_timestamp(raw.created_at.as_deref());
     let started_at = normalize_dsbot_timestamp(raw.started_at.as_deref());
     let finished_at = normalize_dsbot_timestamp(raw.finished_at.as_deref());
+    let created_ms = created_at.as_deref().and_then(parse_dsbot_utc_timestamp_ms);
     let started_ms = started_at.as_deref().and_then(parse_dsbot_utc_timestamp_ms);
     let finished_ms = finished_at
         .as_deref()
         .and_then(parse_dsbot_utc_timestamp_ms);
+    let now_ms = (now_unix_secs as i64).saturating_mul(1000);
     let elapsed_secs = if let (Some(start), Some(finish)) = (started_ms, finished_ms) {
         Some(((finish - start).max(0) / 1000) as u64)
     } else if let Some(start) = started_ms
         && !dsbot_status_is_terminal(&status)
     {
-        let now_ms = (now_unix_secs as i64).saturating_mul(1000);
         Some(((now_ms - start).max(0) / 1000) as u64)
     } else {
         None
     };
+    let stale_queued = status == "queued"
+        && started_ms.is_none()
+        && created_ms.is_some_and(|created| {
+            ((now_ms - created).max(0) / 1000) as u64 >= DSBOT_STALE_QUEUED_THRESHOLD_SECS
+        });
     let error = sanitize_dsbot_error(
         config,
         raw.error_code.as_deref(),
@@ -517,6 +536,7 @@ fn sanitize_dsbot_run(config: &Config, raw: RawDsbotRun, now_unix_secs: u64) -> 
         "started_at": started_at,
         "finished_at": finished_at,
         "elapsed_secs": elapsed_secs,
+        "stale_queued": stale_queued,
         "error": error,
     }))
 }

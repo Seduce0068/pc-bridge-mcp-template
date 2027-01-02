@@ -351,3 +351,61 @@ fn classify_known_code_text(lower: &str) -> Option<(FailureCategory, &'static st
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{FailureCategory, FailureClassification, classify_dsh_failure};
+
+    #[test]
+    fn classifies_anchored_http_and_prefixed_statuses() {
+        assert_eq!(
+            classify_dsh_failure("dsh: 429 too many requests"),
+            Some(FailureClassification {
+                category: FailureCategory::RateLimited,
+                http_status: Some(429),
+                code: Some("rate_limit"),
+            })
+        );
+        assert_eq!(
+            classify_dsh_failure("error: status code: 401 unauthorized"),
+            Some(FailureClassification {
+                category: FailureCategory::AuthError,
+                http_status: Some(401),
+                code: None,
+            })
+        );
+    }
+
+    #[test]
+    fn classifies_json_status_and_ignores_unanchored_noise() {
+        assert_eq!(
+            classify_dsh_failure(r#"{"error":{"message":"boom","type":"x"},"status":402}"#),
+            Some(FailureClassification {
+                category: FailureCategory::BillingRequired,
+                http_status: Some(402),
+                code: None,
+            })
+        );
+        assert_eq!(
+            classify_dsh_failure("random log mentioning 429 without anchor"),
+            None
+        );
+        assert_eq!(classify_dsh_failure("   \n\t"), None);
+    }
+
+    #[test]
+    fn classifies_leading_provider_codes_but_not_embedded_text() {
+        assert_eq!(
+            classify_dsh_failure("error: insufficient_quota: please top up"),
+            Some(FailureClassification {
+                category: FailureCategory::QuotaExhausted,
+                http_status: None,
+                code: Some("insufficient_quota"),
+            })
+        );
+        assert_eq!(
+            classify_dsh_failure("note: saw insufficient_quota in docs"),
+            None
+        );
+    }
+}

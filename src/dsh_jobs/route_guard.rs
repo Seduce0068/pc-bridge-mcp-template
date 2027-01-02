@@ -517,10 +517,11 @@ mod tests {
 
     #[test]
     fn test_tool_definitions_expose_allow_default_route_and_route_guidance() {
-        let mut policy = Config::test_default().tool_policy();
+        let cfg = Config::test_default();
+        let mut policy = cfg.tool_policy();
         policy.allow_actions = true;
         policy.allow_agy_auto = true;
-        let defs = crate::tools::tool_definitions(policy);
+        let defs = crate::tools::tool_definitions(policy, &cfg);
 
         for tool_name in ["pc.dsh_run_start", "pc.agy_run_start"] {
             let def = defs

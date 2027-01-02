@@ -19,8 +19,9 @@ use crate::security::{Config, validate_dsbot_api_token};
 #[cfg(test)]
 pub(crate) use dsbot_summary::dsbot_summary_json_from_api_body;
 use dsbot_summary::{
-    DsbotSummaryLimits, build_dsbot_summary_json, dsbot_summary_unavailable_json,
-    fetch_dsbot_runs_summary, send_loopback_http, summarize_dsbot_run_status_body,
+    DEFAULT_DSBOT_OUTPUT_TAIL_BYTES, DsbotSummaryLimits, MAX_DSBOT_OUTPUT_TAIL_BYTES,
+    build_dsbot_summary_json, dsbot_summary_unavailable_json, fetch_dsbot_runs_summary,
+    send_loopback_http, summarize_dsbot_run_status_body, summarize_dsbot_single_run_with_output,
 };
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,7 @@ use std::time::{Duration, Instant};
 pub const DSBOT_AUTO_DISABLED_ERROR: &str =
     "dsbot auto delegation disabled (set PC_BRIDGE_ALLOW_DSBOT_AUTO=true)";
 pub const DEFAULT_DSBOT_API_PORT: u16 = 17830;
+pub const DSBOT_LOCAL_BUILDER_AUTO_TARGET: &str = "local-builder-auto";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -58,6 +60,87 @@ pub fn default_dsbot_bot_allowlist() -> Vec<String> {
 
 pub fn default_dsbot_group_allowlist() -> Vec<String> {
     vec!["dev-office".to_string()]
+}
+
+fn is_local_builder_pool_member(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed == DSBOT_LOCAL_BUILDER_AUTO_TARGET
+        || is_forbidden_dsbot_target(trimmed)
+        || !is_valid_dsbot_target_name(trimmed)
+    {
+        return false;
+    }
+    trimmed == "local-builder"
+        || trimmed
+            .strip_prefix("local-builder-")
+            .is_some_and(|suffix| !suffix.is_empty())
+}
+
+pub fn local_builder_pool_candidates(config: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in &config.dsbot_bot_allowlist {
+        let trimmed = entry.trim();
+        if is_local_builder_pool_member(trimmed) && !out.iter().any(|v| v == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub(crate) fn select_idle_local_builder_from_runs(
+    config: &Config,
+    runs_body: &Value,
+) -> Result<String, String> {
+    let candidates = local_builder_pool_candidates(config);
+    if candidates.is_empty() {
+        return Err("no allowlisted local-builder pool workers configured".to_string());
+    }
+    let runs = runs_body
+        .get("runs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "dsbot /v1/runs response missing 'runs' array".to_string())?;
+    let mut busy = std::collections::BTreeSet::new();
+    for run in runs {
+        let status = run
+            .get("status")
+            .or_else(|| run.get("state"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(status.as_str(), "running" | "queued" | "waiting_human") {
+            continue;
+        }
+        match run.get("target") {
+            Some(Value::Object(map)) => {
+                for key in ["name", "id"] {
+                    if let Some(val) = map.get(key).and_then(Value::as_str) {
+                        let trimmed = val.trim();
+                        if !trimmed.is_empty() {
+                            busy.insert(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            Some(Value::String(val)) => {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    busy.insert(trimmed.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    candidates
+        .iter()
+        .find(|candidate| !busy.contains(candidate.as_str()))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "all allowlisted local-builder workers are busy: [{}]",
+                candidates.join(", ")
+            )
+        })
 }
 
 pub fn is_forbidden_dsbot_target(name: &str) -> bool {
@@ -214,16 +297,54 @@ pub fn pc_dsbot_run_start(args: &Value, config: &Config) -> Result<String, Strin
         return Err(format!("invalid dsbot target name: {target}"));
     }
 
-    let allowlist = if target_type == "bot" {
-        &config.dsbot_bot_allowlist
+    let mut auto_selected = false;
+    let resolved_target = if target == DSBOT_LOCAL_BUILDER_AUTO_TARGET {
+        if target_type != "bot" {
+            return Err(format!(
+                "target '{DSBOT_LOCAL_BUILDER_AUTO_TARGET}' is only supported for target_type 'bot'"
+            ));
+        }
+        let runs_resp = send_loopback_http(
+            config.dsbot_api_port,
+            "GET",
+            "/v1/runs",
+            token,
+            None,
+            None,
+            config,
+        )?;
+        if !(200..=299).contains(&runs_resp.status_code) {
+            return Err(format!(
+                "failed to query dsbot /v1/runs for auto worker selection: HTTP {}",
+                runs_resp.status_code
+            ));
+        }
+        let selected = select_idle_local_builder_from_runs(config, &runs_resp.body_json)?;
+        if is_forbidden_dsbot_target(&selected)
+            || !config
+                .dsbot_bot_allowlist
+                .iter()
+                .any(|allowed| allowed == &selected)
+        {
+            return Err(format!(
+                "selected dsbot bot '{selected}' is not permitted by allowlist"
+            ));
+        }
+        auto_selected = true;
+        selected
     } else {
-        &config.dsbot_group_allowlist
+        let allowlist = if target_type == "bot" {
+            &config.dsbot_bot_allowlist
+        } else {
+            &config.dsbot_group_allowlist
+        };
+        if !allowlist.iter().any(|allowed| allowed == target) {
+            return Err(format!(
+                "dsbot {target_type} '{target}' is not in allowlist"
+            ));
+        }
+        target.to_string()
     };
-    if !allowlist.iter().any(|allowed| allowed == target) {
-        return Err(format!(
-            "dsbot {target_type} '{target}' is not in allowlist"
-        ));
-    }
 
     let raw_text = args
         .get("text")
@@ -286,7 +407,7 @@ pub fn pc_dsbot_run_start(args: &Value, config: &Config) -> Result<String, Strin
             }
             payload.insert("title".to_string(), Value::String(title.to_string()));
         }
-        format!("/v1/bots/{target}/messages")
+        format!("/v1/bots/{resolved_target}/messages")
     } else {
         if let Some(mentions_val) = args.get("mentions")
             && !mentions_val.is_null()
@@ -312,7 +433,7 @@ pub fn pc_dsbot_run_start(args: &Value, config: &Config) -> Result<String, Strin
                 payload.insert("mentions".to_string(), Value::Array(validated));
             }
         }
-        format!("/v1/groups/{target}/messages")
+        format!("/v1/groups/{resolved_target}/messages")
     };
 
     let body_bytes = serde_json::to_vec(&Value::Object(payload))
@@ -328,29 +449,60 @@ pub fn pc_dsbot_run_start(args: &Value, config: &Config) -> Result<String, Strin
         config,
     )?;
 
-    let out = json!({
+    let mut out = json!({
         "status_code": resp.status_code,
         "target_type": target_type,
-        "target": target,
+        "target": resolved_target,
         "notify_route": notify_route,
         "response": resp.body_json,
     });
+    if auto_selected && let Some(map) = out.as_object_mut() {
+        map.insert(
+            "requested_target".to_string(),
+            Value::String(DSBOT_LOCAL_BUILDER_AUTO_TARGET.to_string()),
+        );
+    }
     serde_json::to_string(&out).map_err(|e| format!("failed to serialize output: {e}"))
 }
 
 pub fn pc_dsbot_run_status(args: &Value, config: &Config) -> Result<String, String> {
     let token = require_dsbot_enabled(config)?;
 
-    let path = match args.get("run_id") {
-        None | Some(Value::Null) => "/v1/runs".to_string(),
+    let include_output = match args.get("include_output") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(v)) => *v,
+        _ => return Err("invalid include_output: expected boolean".to_string()),
+    };
+    let tail_bytes = match args.get("tail_bytes") {
+        None | Some(Value::Null) => DEFAULT_DSBOT_OUTPUT_TAIL_BYTES,
+        Some(Value::Number(n)) => {
+            let v = n
+                .as_u64()
+                .ok_or_else(|| "invalid tail_bytes: expected positive integer".to_string())?;
+            if v == 0 || v > MAX_DSBOT_OUTPUT_TAIL_BYTES as u64 {
+                return Err(format!(
+                    "invalid tail_bytes: must be between 1 and {MAX_DSBOT_OUTPUT_TAIL_BYTES}"
+                ));
+            }
+            v as usize
+        }
+        _ => return Err("invalid tail_bytes: expected integer".to_string()),
+    };
+
+    let (path, has_run_id) = match args.get("run_id") {
+        None | Some(Value::Null) => ("/v1/runs".to_string(), false),
         Some(Value::String(id)) => {
             if !is_valid_run_id(id) {
                 return Err(format!("invalid run_id: {id}"));
             }
-            format!("/v1/runs/{id}")
+            (format!("/v1/runs/{id}"), true)
         }
         _ => return Err("invalid run_id: expected string".to_string()),
     };
+
+    if include_output && !has_run_id {
+        return Err("include_output requires run_id".to_string());
+    }
 
     let resp = send_loopback_http(
         config.dsbot_api_port,
@@ -362,11 +514,12 @@ pub fn pc_dsbot_run_status(args: &Value, config: &Config) -> Result<String, Stri
         config,
     )?;
 
-    let response = summarize_dsbot_run_status_body(
-        config,
-        &resp.body_json,
-        crate::dsh_models::current_unix_secs(),
-    );
+    let now = crate::dsh_models::current_unix_secs();
+    let response = if include_output && has_run_id {
+        summarize_dsbot_single_run_with_output(config, &resp.body_json, now, tail_bytes)
+    } else {
+        summarize_dsbot_run_status_body(config, &resp.body_json, now)
+    };
     let out = json!({
         "status_code": resp.status_code,
         "response": response,
@@ -672,3 +825,7 @@ pub fn dsbot_runs_summary_json(config: &Config) -> String {
 #[cfg(test)]
 #[path = "dsbot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dsbot_auto_tests.rs"]
+mod auto_tests;

@@ -261,6 +261,7 @@ fn test_format_job_status_reports_total_dropped_and_lease() {
         cwd: PathBuf::from("/tmp"),
         permission_mode: "read-only".to_string(),
         timeout_secs: 30,
+        hop_count: 0,
         lease_resource_key: Some("cwd:pc-bridge-mcp".to_string()),
         add_dirs: vec![PathBuf::from("/tmp")],
         prompt_summary: "hello prompt".to_string(),
@@ -274,6 +275,7 @@ fn test_format_job_status_reports_total_dropped_and_lease() {
             failure_category: None,
             failure_detail: None,
             lease_warning: None,
+            salvage: None,
         })),
         stdout: Arc::new(Mutex::new({
             let mut b = StreamBuf::new();
@@ -895,6 +897,7 @@ fn test_shutdown_aborts_and_waits_for_in_flight_spawn() {
             cwd: PathBuf::from("/tmp"),
             permission_mode: "read-only".to_string(),
             timeout_secs: 30,
+            hop_count: 0,
             lease_resource_key: None,
             add_dirs: Vec::new(),
             prompt_summary: String::new(),
@@ -908,6 +911,7 @@ fn test_shutdown_aborts_and_waits_for_in_flight_spawn() {
                 failure_category: None,
                 failure_detail: None,
                 lease_warning: None,
+                salvage: None,
             })),
             stdout: Arc::new(Mutex::new(StreamBuf::new())),
             stderr: Arc::new(Mutex::new(StreamBuf::new())),

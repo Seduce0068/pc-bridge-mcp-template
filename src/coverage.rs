@@ -395,6 +395,7 @@ mod tests {
             sync_unit_allowlist: crate::security::default_sync_unit_allowlist(),
             readonly_curl_allowlist: crate::security::default_readonly_curl_allowlist(),
             bind: "127.0.0.1:8088".to_string(),
+            allowed_origins: None,
             token: "test-token-with-sufficient-length-32chars".to_string(),
             jobs_token: None,
             allowed_roots: vec![PathBuf::from("/tmp")],
@@ -434,7 +435,7 @@ mod tests {
 
     #[test]
     fn test_coverage_matrix_bijection_with_tool_definitions() {
-        let defs = tool_definitions(max_policy());
+        let defs = tool_definitions(max_policy(), &Config::test_default());
         let def_names: BTreeSet<&str> = defs
             .iter()
             .map(|t| t["name"].as_str().expect("tool name must be string"))
@@ -462,7 +463,7 @@ mod tests {
 
     #[test]
     fn test_annotations_match_coverage_matrix() {
-        let defs = tool_definitions(max_policy());
+        let defs = tool_definitions(max_policy(), &Config::test_default());
         let def_map: BTreeMap<&str, &Value> = defs
             .iter()
             .map(|t| (t["name"].as_str().unwrap(), t))
@@ -494,12 +495,15 @@ mod tests {
 
     #[test]
     fn test_phase1_only_exposes_non_destructive_closed_world_tools() {
-        let phase1 = tool_definitions(ToolPolicy {
-            allow_actions: false,
-            danger_full_access: DangerFullAccessPolicy::Disabled,
-            allow_agy_auto: false,
-            allow_dsbot_auto: false,
-        });
+        let phase1 = tool_definitions(
+            ToolPolicy {
+                allow_actions: false,
+                danger_full_access: DangerFullAccessPolicy::Disabled,
+                allow_agy_auto: false,
+                allow_dsbot_auto: false,
+            },
+            &Config::test_default(),
+        );
         let phase1_names: BTreeSet<&str> =
             phase1.iter().map(|t| t["name"].as_str().unwrap()).collect();
 
@@ -589,12 +593,15 @@ mod tests {
         }
 
         // With allow_actions=true but danger_full_access=Disabled and allow_agy_auto=false:
-        let default_phase2 = tool_definitions(ToolPolicy {
-            allow_actions: true,
-            danger_full_access: DangerFullAccessPolicy::Disabled,
-            allow_agy_auto: false,
-            allow_dsbot_auto: false,
-        });
+        let default_phase2 = tool_definitions(
+            ToolPolicy {
+                allow_actions: true,
+                danger_full_access: DangerFullAccessPolicy::Disabled,
+                allow_agy_auto: false,
+                allow_dsbot_auto: false,
+            },
+            &Config::test_default(),
+        );
         let dsh_def = default_phase2
             .iter()
             .find(|t| t["name"] == "pc.dsh_run_start")

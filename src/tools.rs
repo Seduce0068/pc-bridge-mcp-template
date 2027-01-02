@@ -20,12 +20,161 @@ use std::time::Duration;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_HA_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
 const HA_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const NOTIFY_ROUTE_PATTERN: &str = "^[A-Za-z0-9_-]{1,24}$";
+const RESOURCE_KEY_PATTERN: &str = "^[a-z0-9][a-z0-9:._/#-]{0,127}$";
+const SHA_PATTERN: &str = "^[0-9a-fA-F]{7,40}$";
+const SHA256_PATTERN: &str = "^[0-9a-fA-F]{64}$";
+const JOB_ID_PATTERN: &str = "^[A-Za-z0-9._-]{1,64}$";
+const RUN_ID_PATTERN: &str = "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$";
+const RFC3339_PATTERN: &str =
+    "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})$";
+const HTTPS_URL_PATTERN: &str = "^https://\\S+$";
+const NOTIFY_ROUTE_DESC: &str = "Optional ASCII route tag appended as [ROUTE:<TAG>] to email subject; excludes notify_route_lanes and allow_default_route=true.";
+const NOTIFY_ROUTE_LANES_DESC: &str = "2-lane tags [\"<TAG>\", \"<TAG>-L2\"] (LRF cooldown); mutually exclusive email_based triggers with end_time; L1 excludes -subject:\"[ROUTE:<TAG>-L2]\"; excludes notify_route/allow_default_route.";
+const ALLOW_DEFAULT_ROUTE_DESC: &str = "Set true ONLY for orchestrator/cron unrouted [DSH-DONE] default route (bypasses PC_BRIDGE_REQUIRE_NOTIFY_ROUTE warn/enforce); excludes notify_route/notify_route_lanes.";
+const TIMEOUT_SECS_DESC: &str = "Timeout secs (0=unlimited; default PC_BRIDGE_MAX_DSH_TIMEOUT_SECS; 1..29 clamp to 30 and cap).";
+const CWD_DESC: &str =
+    "Optional cwd under allowed roots (default /tmp iff allowed; else required).";
+const DSBOT_NOTIFY_ROUTE_DESC: &str =
+    "Optional ASCII route tag for thread-scoped completion notification.";
 
-pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
+fn notify_route_property(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 24,
+        "pattern": NOTIFY_ROUTE_PATTERN,
+        "description": description
+    })
+}
+
+fn notify_route_lanes_property() -> Value {
+    json!({
+        "type": "array",
+        "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 24,
+            "pattern": NOTIFY_ROUTE_PATTERN
+        },
+        "minItems": 1,
+        "maxItems": 4,
+        "uniqueItems": true,
+        "description": NOTIFY_ROUTE_LANES_DESC
+    })
+}
+
+fn allow_default_route_property() -> Value {
+    json!({
+        "type": "boolean",
+        "default": false,
+        "description": ALLOW_DEFAULT_ROUTE_DESC
+    })
+}
+
+fn timeout_secs_property() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": TIMEOUT_SECS_DESC
+    })
+}
+
+fn cwd_property() -> Value {
+    json!({
+        "type": "string",
+        "description": CWD_DESC
+    })
+}
+
+fn job_id_property() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": JOB_ID_PATTERN
+    })
+}
+
+fn run_id_property() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": RUN_ID_PATTERN
+    })
+}
+
+fn allowlisted_string_property(
+    description: &str,
+    min_length: usize,
+    max_length: usize,
+    allowed: &[String],
+) -> Value {
+    let mut property = json!({
+        "type": "string",
+        "minLength": min_length,
+        "maxLength": max_length,
+        "description": description
+    });
+    let mut unique = Vec::new();
+    for value in allowed {
+        if !unique.iter().any(|existing| existing == value) {
+            unique.push(value.clone());
+        }
+    }
+    if !unique.is_empty() {
+        property["enum"] = json!(unique);
+    }
+    property
+}
+
+fn dsbot_target_allowlist(config: &Config) -> Vec<String> {
+    let mut targets = Vec::new();
+    for target in config
+        .dsbot_bot_allowlist
+        .iter()
+        .chain(config.dsbot_group_allowlist.iter())
+    {
+        if !dsbot::is_forbidden_dsbot_target(target) && !targets.iter().any(|v| v == target) {
+            targets.push(target.clone());
+        }
+    }
+    if !dsbot::local_builder_pool_candidates(config).is_empty()
+        && !targets
+            .iter()
+            .any(|v| v == dsbot::DSBOT_LOCAL_BUILDER_AUTO_TARGET)
+    {
+        targets.push(dsbot::DSBOT_LOCAL_BUILDER_AUTO_TARGET.to_string());
+    }
+    targets
+}
+
+pub fn tool_definitions(policy: ToolPolicy, config: &Config) -> Vec<Value> {
+    let sync_unit_prop = allowlisted_string_property(
+        "Allowlisted .service unit name.",
+        1,
+        128,
+        &config.sync_unit_allowlist,
+    );
+    let atomic_name_prop = allowlisted_string_property(
+        "Allowlisted destination binary under ~/.local/bin/.",
+        1,
+        64,
+        &config.atomic_install_allowlist,
+    );
+    let dsbot_targets = dsbot_target_allowlist(config);
+    let dsbot_target_prop = allowlisted_string_property(
+        "Allowlisted Bot or Group name (vault-keeper forbidden).",
+        1,
+        64,
+        &dsbot_targets,
+    );
     let mut tools = vec![
         json!({
             "name": "pc.system_status",
-            "description": "Get local Kubuntu PC uptime, loadavg, memory, disk usage, and key service statuses.",
+            "description": "Kubuntu PC uptime, load, memory, disk, and service statuses.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -35,11 +184,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.list_dir",
-            "description": "List entries in a readable directory (inside PC_BRIDGE_ALLOWED_ROOTS, or any non-sensitive path when PC_BRIDGE_ALLOW_WIDE_READ=true; omits sensitive paths). Omit path to list allowed roots.",
+            "description": "List entries in allowed roots (or non-sensitive wide-read paths; sensitive omitted). Omit path to list roots.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Directory path (inside allowed roots, or any non-sensitive path when wide read is enabled; optional)" },
+                    "path": { "type": "string", "description": "Optional directory path (allowed roots or non-sensitive wide-read path)." },
                     "max_entries": { "type": "integer", "minimum": 1, "maximum": 300, "default": 100 }
                 },
                 "additionalProperties": false
@@ -48,11 +197,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.read_file",
-            "description": "Read a UTF-8 text file slice (up to 64KB) inside PC_BRIDGE_ALLOWED_ROOTS (or any non-sensitive path when PC_BRIDGE_ALLOW_WIDE_READ=true). Sensitive files and binaries are blocked.",
+            "description": "Read UTF-8 slice (<=64KB) in allowed roots (or wide-read non-sensitive paths); blocks sensitive files/binaries.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "File path (inside allowed roots, or any non-sensitive path when wide read is enabled)" },
+                    "path": { "type": "string", "description": "File path (allowed roots or non-sensitive wide-read path)." },
                     "start_line": { "type": "integer", "minimum": 1, "default": 1 },
                     "end_line": { "type": "integer", "minimum": 1 }
                 },
@@ -63,11 +212,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.git_status",
-            "description": "Show git status --short --branch and last 5 commits for a repository inside PC_BRIDGE_ALLOWED_ROOTS (or any non-sensitive path when PC_BRIDGE_ALLOW_WIDE_READ=true).",
+            "description": "Show git status --short --branch and last 5 commits in allowed roots (or wide-read non-sensitive paths).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "repo_path": { "type": "string", "description": "Git repository path (inside allowed roots, or any non-sensitive path when wide read is enabled)" }
+                    "repo_path": { "type": "string", "description": "Git repository path (allowed roots or non-sensitive wide-read path)." }
                 },
                 "required": ["repo_path"],
                 "additionalProperties": false
@@ -76,11 +225,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.git_diff",
-            "description": "Show git diff --stat and diff (capped at 64KB) for a repository inside PC_BRIDGE_ALLOWED_ROOTS (or any non-sensitive path when PC_BRIDGE_ALLOW_WIDE_READ=true).",
+            "description": "Show git diff --stat and diff (<=64KB) in allowed roots (or wide-read non-sensitive paths).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "repo_path": { "type": "string", "description": "Git repository path (inside allowed roots, or any non-sensitive path when wide read is enabled)" },
+                    "repo_path": { "type": "string", "description": "Git repository path (allowed roots or non-sensitive wide-read path)." },
                     "staged": { "type": "boolean", "default": false }
                 },
                 "required": ["repo_path"],
@@ -90,7 +239,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.run_readonly_cmd",
-            "description": "Run an allowlisted read-only diagnostic command without a shell (systemctl --user, journalctl --user, readlink, ls, stat, sha256sum, ss, ps, df, free, curl http://127.0.0.1).",
+            "description": "Run an allowlisted read-only diagnostic command without a shell (enum lists allowed programs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -112,7 +261,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.dsh_models",
-            "description": "List allowed OpenCode Go DSH models, enabled flags, tier/pricing, and quota cooldown/recovery health state (read-only).",
+            "description": "List allowed DSH models with enabled flags, pricing, and quota cooldown/recovery state.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -126,7 +275,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.quota_status",
-            "description": "Return unified read-only quota status combining cached `agy usage` (120s TTL, 15s refresh throttle, stderr omitted) and `pc.dsh_models` health state.",
+            "description": "Read-only quota from cached `agy usage` (120s TTL, 15s refresh) + pc.dsh_models health.",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -138,7 +287,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                     "refresh": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Bypass TTL cache if at least 15s have elapsed since the last live agy usage fetch"
+                        "description": "Bypass TTL cache if >=15s since the last live agy usage fetch."
                     }
                 },
                 "additionalProperties": false
@@ -146,15 +295,15 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.dsh_ask",
-            "description": "Delegate a read-only question or investigation task to local DSH headless (--permission-mode read-only).",
+            "description": "Delegate a read-only question to local DSH headless.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "prompt": { "type": "string", "description": "Read-only prompt for DSH (max 4000 chars)" },
-                    "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp only when /tmp is inside PC_BRIDGE_ALLOWED_ROOTS; otherwise required)" },
+                    "prompt": { "type": "string", "minLength": 1, "maxLength": 4000, "description": "Read-only prompt (max 4000 chars)." },
+                    "cwd": cwd_property(),
                     "model": {
                         "type": "string",
-                        "description": "Optional allowlisted DSH model in provider/model format (defaults to headless profile opencode-go/deepseek-v4.1-flash). Examples: opencode-go/hy4-flash, opencode-go-responses/subq-savant-1.4-free, console-openrouter/google/gemma-4-31b-it:free, console-openrouter/nvidia/nemotron-3.5-super-vl:free"
+                        "description": "Allowlisted provider/model (default opencode-go/deepseek-v4.1-flash); e.g. opencode-go/hy4-flash, console-openrouter/google/gemma-4-31b-it:free."
                     }
                 },
                 "required": ["prompt"],
@@ -164,7 +313,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "pc.notify",
-            "description": "Send a desktop notification on the local Kubuntu PC via notify-send.",
+            "description": "Desktop notification via notify-send.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -178,7 +327,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "phone.status",
-            "description": "Get Android device battery, display, foreground app via ADB plus HA Companion & Muse node status.",
+            "description": "Android battery/display/foreground app via ADB + HA Companion/Muse status.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -188,7 +337,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "phone.list_files",
-            "description": "List files in /sdcard/Download or /sdcard/Documents on the phone via ADB (LAN).",
+            "description": "List phone Download/Documents files via ADB (LAN).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -201,7 +350,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "phone.notify",
-            "description": "Send a notification to the phone via Home Assistant mobile_app (if registered) or ntfy.sh fallback.",
+            "description": "Notify phone via Home Assistant mobile_app or ntfy.sh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -215,7 +364,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "hub.get_state",
-            "description": "Read the Tier 1 agent-hub state/current.json, context.md, and recent ledger entries (read-only).",
+            "description": "Read agent-hub state/current.json, context.md, and ledger entries.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -227,7 +376,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "hub.memory_search",
-            "description": "Search Tier 1 agent-hub memory Markdown files (read-only, secret lines are skipped).",
+            "description": "Search agent-hub memory Markdown (secret lines skipped).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -241,13 +390,13 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }),
         json!({
             "name": "hub.claim_list",
-            "description": "List active cross-harness task/PR/review leases and recent completed idempotency records (read-only).",
+            "description": "List active leases and recent completed idempotency records.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "prefix": { "type": "string", "maxLength": 128, "description": "Optional resource_key prefix filter (e.g. 'issue:agents#')" },
+                    "prefix": { "type": "string", "maxLength": 128, "description": "Optional resource_key prefix filter (e.g. 'issue:agents#')." },
                     "include_completed": { "type": "boolean", "default": true },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 100, "description": "Max entries returned per list (active and completed)" }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 256, "default": 100, "description": "Max entries per list (active and completed)." }
                 },
                 "additionalProperties": false
             },
@@ -258,11 +407,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
     if policy.allow_actions {
         tools.push(json!({
             "name": "hub.log_event",
-            "description": "Append one event to the Tier 1 agent-hub ledger (gated, rejects secrets/PII/absolute paths).",
+            "description": "Append one event to the Tier 1 agent-hub ledger (rejects secrets/PII/absolute paths).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "ts": { "type": "string", "description": "RFC 3339 with +HH:MM offset (optional, defaults to now)" },
+                    "ts": { "type": "string", "pattern": RFC3339_PATTERN, "description": "Optional RFC 3339 timestamp with Z or ±HH:MM offset (default now)." },
                     "harness": { "type": "string", "enum": ["dsh", "opencode", "t3", "gemini-task", "muse", "agy", "hermes"] },
                     "repo": { "type": "string", "minLength": 1, "maxLength": 120 },
                     "action": { "type": "string", "enum": ["init", "collect", "pr_created", "pr_merged", "task_done", "audit", "incident", "handoff"] },
@@ -277,17 +426,17 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "hub.claim_acquire",
-            "description": "Atomically acquire or re-enter a TTL lease for a task, prompt, PR, or review to prevent duplicate work across harnesses.",
+            "description": "Acquire/re-enter a TTL lease to prevent duplicate work across harnesses.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "resource_key": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Unique resource key (e.g. 'issue:agents#42', 'pr-review:pc-bridge-mcp#23', 'prompt:lock-design')" },
-                    "holder": { "type": "string", "minLength": 1, "maxLength": 80, "description": "Harness/session identifier (e.g. 'gemini:s1', 'dsh:job-1', 'opencode', 'muse', 't3-opencode', 'agy')" },
+                    "resource_key": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": RESOURCE_KEY_PATTERN, "description": "Unique resource key (e.g. 'issue:agents#42', 'prompt:lock-design')." },
+                    "holder": { "type": "string", "minLength": 1, "maxLength": 80, "description": "Harness/session ID (e.g. 'gemini:s1', 'dsh:job-1')." },
                     "ttl_secs": { "type": "integer", "minimum": 60, "maximum": 14400, "default": 2700 },
-                    "idempotency_key": { "type": "string", "maxLength": 128, "description": "Optional idempotency key scoped to (resource_key, idempotency_key); returns already_completed if found in the latest 100 completed history entries" },
-                    "base_sha": { "type": "string", "minLength": 7, "maxLength": 40 },
-                    "worktree": { "type": "string", "maxLength": 120, "description": "Optional relative worktree label (no absolute home paths)" },
-                    "ref": { "type": "string", "maxLength": 500, "description": "Optional related PR or Issue URL" }
+                    "idempotency_key": { "type": "string", "maxLength": 128, "description": "Optional key scoped to (resource_key, idempotency_key); returns already_completed from last 100 entries." },
+                    "base_sha": { "type": "string", "minLength": 7, "maxLength": 40, "pattern": SHA_PATTERN },
+                    "worktree": { "type": "string", "maxLength": 120, "description": "Optional relative worktree label (no absolute paths)." },
+                    "ref": { "type": "string", "maxLength": 500, "description": "Optional related PR/Issue URL." }
                 },
                 "required": ["resource_key", "holder"],
                 "additionalProperties": false
@@ -296,11 +445,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "hub.claim_renew",
-            "description": "Extend the TTL of an active lease held by the same holder.",
+            "description": "Extend the TTL of an active lease for the same holder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "resource_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "resource_key": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": RESOURCE_KEY_PATTERN },
                     "holder": { "type": "string", "minLength": 1, "maxLength": 80 },
                     "ttl_secs": { "type": "integer", "minimum": 60, "maximum": 14400, "default": 2700 }
                 },
@@ -311,15 +460,15 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "hub.claim_release",
-            "description": "Release an active lease and record its completion or aborted tombstone (with releaser audit on force=true) in the bounded history (max 100).",
+            "description": "Release an active lease and record completion/aborted tombstone (max 100; force=true audits releaser).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "resource_key": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "resource_key": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": RESOURCE_KEY_PATTERN },
                     "holder": { "type": "string", "minLength": 1, "maxLength": 80 },
                     "outcome": { "type": "string", "enum": ["completed", "aborted"], "default": "completed" },
                     "result_ref": { "type": "string", "maxLength": 500 },
-                    "result_sha": { "type": "string", "minLength": 7, "maxLength": 40 },
+                    "result_sha": { "type": "string", "minLength": 7, "maxLength": 40, "pattern": SHA_PATTERN },
                     "force": { "type": "boolean", "default": false }
                 },
                 "required": ["resource_key", "holder"],
@@ -329,7 +478,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "hub.memory_upsert",
-            "description": "Create or replace one Tier 1 agent-hub memory file (gated, rejects secrets/PII/absolute paths).",
+            "description": "Create/replace a Tier 1 agent-hub memory file (rejects secrets/PII/absolute paths).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -345,11 +494,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "phone.open_url",
-            "description": "Open an https:// URL on the phone via ADB VIEW intent (Phase 2 gated).",
+            "description": "Open an https URL on phone via ADB VIEW intent (Phase 2).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "maxLength": 1024 }
+                    "url": { "type": "string", "maxLength": 1024, "pattern": HTTPS_URL_PATTERN }
                 },
                 "required": ["url"],
                 "additionalProperties": false
@@ -358,46 +507,33 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "pc.dsh_run_start",
-            "description": "Start an asynchronous local DSH headless job (gated by PC_BRIDGE_ALLOW_ACTIONS) to avoid HTTP proxy timeouts. Non-orchestrator threads should pass 2-lane notify_route_lanes ([\"<TAG>\", \"<TAG>-L2\"]) with mutually exclusive email_based triggers; orchestrator/cron callers using the default route should pass allow_default_route: true.",
+            "description": "Start async local DSH headless job (PC_BRIDGE_ALLOW_ACTIONS). Non-orchestrator: 2-lane notify_route_lanes; orchestrator/cron: allow_default_route: true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "minLength": 1, "maxLength": 8000 },
-                    "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp only when /tmp is inside PC_BRIDGE_ALLOWED_ROOTS; otherwise required)" },
+                    "cwd": cwd_property(),
                     "model": {
                         "type": "string",
-                        "description": "Optional allowlisted DSH model in provider/model format (defaults to headless profile opencode-go/deepseek-v4.1-flash). Examples: opencode-go/hy4-flash, opencode-go-responses/subq-savant-1.4-free, console-openrouter/google/gemma-4-31b-it:free, console-openrouter/nvidia/nemotron-3.5-super-vl:free"
+                        "description": "Allowlisted provider/model (default opencode-go/deepseek-v4.1-flash); e.g. opencode-go/hy4-flash, console-openrouter/google/gemma-4-31b-it:free."
                     },
                     "permission_mode": {
                         "type": "string",
                         "enum": permission_mode_enum(policy.danger_full_access),
                         "default": PermissionMode::DEFAULT.as_str()
                     },
-                    "timeout_secs": { "type": "integer", "minimum": 0, "default": 0, "description": "Timeout in seconds (0 = unlimited; when omitted, defaults to PC_BRIDGE_MAX_DSH_TIMEOUT_SECS if positive or 0/unlimited otherwise; positive values 1..29 clamp to 30 and are capped by PC_BRIDGE_MAX_DSH_TIMEOUT_SECS when positive)" },
+                    "timeout_secs": timeout_secs_property(),
                     "add_dirs": {
                         "type": "array",
                         "items": { "type": "string" },
                         "maxItems": 4,
-                        "description": "Optional extra writable directories inside allowed roots (--add-dir)"
+                        "description": "Optional extra writable dirs inside allowed roots."
                     },
-                    "notify_route": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 24,
-                        "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing (mutually exclusive with notify_route_lanes and allow_default_route: true; prefer 2-lane notify_route_lanes for repeated delegations within 15 min)"
-                    },
-                    "notify_route_lanes": {
-                        "type": "array",
-                        "items": { "type": "string", "minLength": 1, "maxLength": 24 },
-                        "minItems": 1,
-                        "maxItems": 4,
-                        "description": "Recommended 2-lane list of 1..=4 ASCII route tags (e.g. [\"<TAG>\", \"<TAG>-L2\"], [A-Z0-9_-], normalized to uppercase, deduplicated) for per-thread LRF cooldown avoidance; register mutually exclusive email_based triggers with L1 excluding -subject:\"[ROUTE:<TAG>-L2]\" and end_time (mutually exclusive with notify_route and allow_default_route: true)"
-                    },
-                    "allow_default_route": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Set true ONLY for orchestrator/cron callers intentionally using the default unrouted [DSH-DONE] route (bypasses PC_BRIDGE_REQUIRE_NOTIFY_ROUTE warn/enforce; mutually exclusive with notify_route and notify_route_lanes)"
-                    }
+                    "notify_route": notify_route_property(NOTIFY_ROUTE_DESC),
+                    "notify_route_lanes": notify_route_lanes_property(),
+                    "allow_default_route": allow_default_route_property(),
+                    "hop_count": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 },
+                    "salvage_mode": { "type": "string", "enum": ["inspect", "wip_branch", "clean"], "default": "inspect" }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -406,11 +542,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "pc.dsh_run_status",
-            "description": "Check status and tail output of an async DSH headless job, or list recent jobs if job_id is omitted.",
+            "description": "Check DSH job status/tail by job_id, or list recent jobs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "job_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "job_id": job_id_property(),
                     "tail_bytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16384 }
                 },
                 "additionalProperties": false
@@ -419,13 +555,13 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "pc.atomic_install_binary",
-            "description": "Atomically back up and replace an allowlisted binary in ~/.local/bin/<name> from a regular file inside PC_BRIDGE_ALLOWED_ROOTS (gated by PC_BRIDGE_ALLOW_ACTIONS, O_NOFOLLOW, optional sha256 check).",
+            "description": "Back up and atomically replace an allowlisted ~/.local/bin binary from allowed roots (O_NOFOLLOW, optional sha256; Phase 2).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "src": { "type": "string", "description": "Source regular file inside PC_BRIDGE_ALLOWED_ROOTS" },
-                    "name": { "type": "string", "description": "Allowlisted destination binary name under ~/.local/bin/" },
-                    "expected_sha256": { "type": "string", "description": "Optional expected 64-char hex SHA-256 digest" }
+                    "src": { "type": "string", "description": "Source regular file inside PC_BRIDGE_ALLOWED_ROOTS." },
+                    "name": atomic_name_prop,
+                    "expected_sha256": { "type": "string", "pattern": SHA256_PATTERN, "description": "Optional expected 64-char hex SHA-256." }
                 },
                 "required": ["src", "name"],
                 "additionalProperties": false
@@ -434,16 +570,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         }));
         tools.push(json!({
             "name": "pc.trigger_sync_unit",
-            "description": "Trigger an allowlisted systemd --user .service unit with --no-block (gated by PC_BRIDGE_ALLOW_ACTIONS, fail-closed allowlist, in-process mutex + cooldown, active-state deduplication).",
+            "description": "Trigger an allowlisted systemd --user .service with --no-block (Phase 2; mutex/cooldown/dedup).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "unit": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 128,
-                        "description": "Allowlisted systemd --user .service unit name (e.g. 'all-repos-notebook.service')"
-                    }
+                    "unit": sync_unit_prop
                 },
                 "required": ["unit"],
                 "additionalProperties": false
@@ -456,7 +587,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "job_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+                    "job_id": job_id_property()
                 },
                 "required": ["job_id"],
                 "additionalProperties": false
@@ -466,36 +597,24 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         if policy.allow_agy_auto {
             tools.push(json!({
                 "name": "pc.agy_run_start",
-                "description": "Start a single-shot asynchronous local agy -p job (gated by PC_BRIDGE_ALLOW_ACTIONS and PC_BRIDGE_ALLOW_AGY_AUTO; configurable concurrency limit, default 10). Non-orchestrator threads should pass 2-lane notify_route_lanes ([\"<TAG>\", \"<TAG>-L2\"]) with mutually exclusive email_based triggers; orchestrator/cron callers using the default route should pass allow_default_route: true.",
+                "description": "Start async local agy -p job (PC_BRIDGE_ALLOW_ACTIONS + PC_BRIDGE_ALLOW_AGY_AUTO; concurrency 10). Non-orchestrator: 2-lane notify_route_lanes; orchestrator/cron: allow_default_route: true.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "prompt": { "type": "string", "minLength": 1, "maxLength": 8000 },
-                        "cwd": { "type": "string", "description": "Optional working directory inside allowed roots (defaults to /tmp only when /tmp is inside PC_BRIDGE_ALLOWED_ROOTS; otherwise required)" },
+                        "cwd": cwd_property(),
                         "model": {
                             "type": "string",
                             "default": crate::dsh_jobs::DEFAULT_AGY_MODEL,
-                            "description": "Allowed model ID: gemini-4-neon-{low,medium,high,xhigh} (default gemini-4-neon-medium), gemini-4-carbon-{low,medium,high,xhigh}, claude-opus-5-5-high, or claude-sonnet-5-5-*"
+                            "description": "Allowed model: gemini-4-{neon,carbon}-{low..xhigh}, claude-opus-5-5-high, claude-sonnet-5-5-*."
                         },
-                        "timeout_secs": { "type": "integer", "minimum": 0, "default": 0, "description": "Timeout in seconds (0 = unlimited; when omitted, defaults to PC_BRIDGE_MAX_DSH_TIMEOUT_SECS if positive or 0/unlimited otherwise; positive values 1..29 clamp to 30 and are capped by PC_BRIDGE_MAX_DSH_TIMEOUT_SECS when positive)" },
-                        "notify_route": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": 24,
-                            "description": "Optional ASCII route tag ([A-Z0-9_-], normalized to uppercase) appended as [ROUTE:<TAG>] to the [DSH-DONE] email subject for thread-specific routing (mutually exclusive with notify_route_lanes and allow_default_route: true; prefer 2-lane notify_route_lanes for repeated delegations within 15 min)"
-                        },
-                        "notify_route_lanes": {
-                            "type": "array",
-                            "items": { "type": "string", "minLength": 1, "maxLength": 24 },
-                            "minItems": 1,
-                            "maxItems": 4,
-                            "description": "Recommended 2-lane list of 1..=4 ASCII route tags (e.g. [\"<TAG>\", \"<TAG>-L2\"], [A-Z0-9_-], normalized to uppercase, deduplicated) for per-thread LRF cooldown avoidance; register mutually exclusive email_based triggers with L1 excluding -subject:\"[ROUTE:<TAG>-L2]\" and end_time (mutually exclusive with notify_route and allow_default_route: true)"
-                        },
-                        "allow_default_route": {
-                            "type": "boolean",
-                            "default": false,
-                            "description": "Set true ONLY for orchestrator/cron callers intentionally using the default unrouted [DSH-DONE] route (bypasses PC_BRIDGE_REQUIRE_NOTIFY_ROUTE warn/enforce; mutually exclusive with notify_route and notify_route_lanes)"
-                        }
+                        "timeout_secs": timeout_secs_property(),
+                        "notify_route": notify_route_property(NOTIFY_ROUTE_DESC),
+                        "notify_route_lanes": notify_route_lanes_property(),
+                        "allow_default_route": allow_default_route_property(),
+                        "hop_count": { "type": "integer", "minimum": 0, "maximum": 3, "default": 0 },
+                        "salvage_mode": { "type": "string", "enum": ["inspect", "wip_branch", "clean"], "default": "inspect" },
+                        "isolate_worktree": { "type": "boolean", "default": false }
                     },
                     "required": ["prompt"],
                     "additionalProperties": false
@@ -504,11 +623,11 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
             }));
             tools.push(json!({
                 "name": "pc.agy_run_status",
-                "description": "Check status and tail output of an async agy -p job, or list recent jobs if job_id is omitted.",
+                "description": "Check agy job status/tail by job_id, or list recent jobs.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "job_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "job_id": job_id_property(),
                         "tail_bytes": { "type": "integer", "minimum": 256, "maximum": 65536, "default": 16384 }
                     },
                     "additionalProperties": false
@@ -521,7 +640,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "job_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+                        "job_id": job_id_property()
                     },
                     "required": ["job_id"],
                     "additionalProperties": false
@@ -532,18 +651,18 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
         if policy.allow_dsbot_auto {
             tools.push(json!({
                 "name": "pc.dsbot_run_start",
-                "description": "Delegate a message or task to an allowlisted DS Bot target (bot or group) via loopback Local API (127.0.0.1; gated by PC_BRIDGE_ALLOW_ACTIONS and PC_BRIDGE_ALLOW_DSBOT_AUTO; vault-keeper forbidden).",
+                "description": "Delegate to allowlisted DS Bot target via loopback Local API (127.0.0.1; PC_BRIDGE_ALLOW_ACTIONS + PC_BRIDGE_ALLOW_DSBOT_AUTO; vault-keeper forbidden).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "target_type": { "type": "string", "enum": ["bot", "group"] },
-                        "target": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Allowlisted Bot name (e.g. local-builder, hub-librarian) or Group name (e.g. dev-office); vault-keeper is unconditionally forbidden" },
+                        "target": dsbot_target_prop,
                         "text": { "type": "string", "minLength": 1, "maxLength": 16000 },
-                        "mode": { "type": "string", "enum": ["chat", "task"], "default": "chat", "description": "Only applies when target_type is 'bot' (DS Bot v0.4.15+ retired 'task' in favor of 'chat')" },
-                        "title": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Optional task title when target_type is 'bot'" },
-                        "mentions": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 }, "description": "Optional allowlisted Bot names to mention when target_type is 'group'" },
+                        "mode": { "type": "string", "enum": ["chat", "task"], "default": "chat", "description": "Only for target_type 'bot' (v0.4.15+ uses 'chat')." },
+                        "title": { "type": "string", "minLength": 1, "maxLength": 120, "description": "Optional task title for target_type 'bot'." },
+                        "mentions": { "type": "array", "items": { "type": "string", "minLength": 1, "maxLength": 64 }, "description": "Optional allowlisted Bot names for target_type 'group'." },
                         "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 },
-                        "notify_route": { "type": "string", "minLength": 1, "maxLength": 24, "description": "Optional ASCII route tag ([A-Z0-9_-]) appended as a pc-done-notify routing instruction for thread-scoped completion notification" }
+                        "notify_route": notify_route_property(DSBOT_NOTIFY_ROUTE_DESC)
                     },
                     "required": ["target_type", "target", "text"],
                     "additionalProperties": false
@@ -552,11 +671,13 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
             }));
             tools.push(json!({
                 "name": "pc.dsbot_run_status",
-                "description": "Check status of a DS Bot Local API run by run_id, or list recent runs if run_id is omitted.",
+                "description": "Check a DS Bot run by run_id, or list recent runs.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "run_id": { "type": "string", "minLength": 1, "maxLength": 128 }
+                        "run_id": run_id_property(),
+                        "include_output": { "type": "boolean" },
+                        "tail_bytes": { "type": "integer", "minimum": 1, "maximum": 65536, "default": 16384 }
                     },
                     "additionalProperties": false
                 },
@@ -568,7 +689,7 @@ pub fn tool_definitions(policy: ToolPolicy) -> Vec<Value> {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "run_id": { "type": "string", "minLength": 1, "maxLength": 128 }
+                        "run_id": run_id_property()
                     },
                     "required": ["run_id"],
                     "additionalProperties": false

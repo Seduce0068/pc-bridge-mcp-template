@@ -108,6 +108,7 @@ pub(super) struct JobState {
     pub(super) failure_category: Option<String>,
     pub(super) failure_detail: Option<String>,
     pub(super) lease_warning: Option<String>,
+    pub(super) salvage: Option<super::salvage::SalvageSummary>,
 }
 
 pub(super) struct JobRecord {
@@ -117,6 +118,7 @@ pub(super) struct JobRecord {
     pub(super) cwd: PathBuf,
     pub(super) permission_mode: String,
     pub(super) timeout_secs: u64,
+    pub(super) hop_count: u32,
     pub(super) lease_resource_key: Option<String>,
     pub(super) add_dirs: Vec<PathBuf>,
     pub(super) prompt_summary: String,
@@ -161,6 +163,41 @@ pub(super) fn paths_overlap(a: &Path, b: &Path) -> bool {
 
 pub(super) fn is_write_permission_mode(mode: &str) -> bool {
     mode != PermissionMode::ReadOnly.as_str()
+}
+
+pub(super) fn collect_active_worktree_guards(
+    registry: &Mutex<JobRegistry>,
+    peer_registry: Option<&Mutex<JobRegistry>>,
+) -> (
+    std::collections::HashSet<PathBuf>,
+    std::collections::HashSet<String>,
+) {
+    let mut raw_paths = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut collect_from = |reg: &Mutex<JobRegistry>| {
+        if let Ok(guard) = reg.lock() {
+            for record in &guard.jobs {
+                let is_active = record
+                    .state
+                    .lock()
+                    .map(|s| !s.status.is_terminal())
+                    .unwrap_or(true);
+                if is_active {
+                    ids.insert(super::salvage::sanitize_job_ref_component(&record.id));
+                    raw_paths.push(record.cwd.clone());
+                }
+            }
+        }
+    };
+    collect_from(registry);
+    if let Some(peer) = peer_registry {
+        collect_from(peer);
+    }
+    let paths = raw_paths
+        .into_iter()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect();
+    (paths, ids)
 }
 
 pub(super) struct JobRegistry {

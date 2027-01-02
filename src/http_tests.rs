@@ -591,3 +591,530 @@ fn test_jobs_readonly_token_auth_boundary() {
     );
     assert!(unset_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
 }
+
+fn send_mcp_post_raw(cfg: &Config, headers: &[(&str, &str)], body: &str) -> String {
+    let mut req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\n",
+        cfg.token
+    );
+    for (key, value) in headers {
+        req.push_str(&format!("{key}: {value}\r\n"));
+    }
+    req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+    send_raw_http(cfg, &req)
+}
+
+fn split_http_response(resp: &str) -> (&str, &str) {
+    resp.split_once("\r\n\r\n")
+        .expect("HTTP response header separator")
+}
+
+fn modern_mcp_body(id: u64, method: &str, extra_params: serde_json::Value) -> String {
+    let mut params = match extra_params {
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::Null => serde_json::Map::new(),
+        _ => panic!("modern_mcp_body params must be an object"),
+    };
+    params.insert(
+        "_meta".to_string(),
+        serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {
+                "name": "http-test-client",
+                "version": "1.0"
+            }
+        }),
+    );
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": serde_json::Value::Object(params)
+    })
+    .to_string()
+}
+
+#[test]
+fn test_http_legacy_mcp_initialize_notification_tools_flow() {
+    let (mut cfg, _tmp) = test_cfg();
+    cfg.allow_actions = true;
+
+    let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"legacy-client","version":"1.0"}}}"#;
+    let resp = send_mcp_post_raw(&cfg, &[], init_body);
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+    assert!(resp.contains("Mcp-Session-Id: pc-bridge-session-1\r\n"));
+    assert!(resp.contains("Cache-Control: no-store\r\n"));
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(v["result"]["serverInfo"]["name"], "pc-bridge-mcp");
+    assert!(v["result"].get("resultType").is_none());
+
+    let default_init = r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}"#;
+    let resp = send_mcp_post_raw(&cfg, &[], default_init);
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["result"]["protocolVersion"], "2025-03-26");
+
+    let notification = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let resp = send_mcp_post_raw(&cfg, &[], notification);
+    assert!(resp.starts_with("HTTP/1.1 202 Accepted\r\n"), "resp={resp}");
+    assert!(resp.contains("Mcp-Session-Id: pc-bridge-session-1\r\n"));
+
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[],
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+    assert!(resp.contains("Mcp-Session-Id: pc-bridge-session-1\r\n"));
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert!(v["result"].get("resultType").is_none());
+    assert!(v["result"].get("ttlMs").is_none());
+    assert!(v["result"].get("cacheScope").is_none());
+    let tools = v["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "pc.dsh_run_status"));
+
+    let call_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "pc.dsh_run_status", "arguments": {}}
+    })
+    .to_string();
+    let resp = send_mcp_post_raw(&cfg, &[], &call_body);
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+    assert!(resp.contains("Mcp-Session-Id: pc-bridge-session-1\r\n"));
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert!(v["result"].get("resultType").is_none());
+    assert_eq!(v["result"]["isError"], false);
+    let text = v["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert!(parsed["jobs"].is_array());
+
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[("MCP-Protocol-Version", "2025-06-18")],
+        r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#,
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+    assert!(resp.contains("Mcp-Session-Id: pc-bridge-session-1\r\n"));
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["result"], serde_json::json!({}));
+}
+
+#[test]
+fn test_http_modern_2026_07_28_discovery_and_tools_flow() {
+    let (mut cfg, _tmp) = test_cfg();
+    cfg.allow_actions = true;
+
+    let discover_body = modern_mcp_body(1, "server/discover", serde_json::json!({}));
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "server/discover"),
+        ],
+        &discover_body,
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+    assert!(!resp.contains("Mcp-Session-Id"));
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    let result = &v["result"];
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(result["protocolVersion"], "2026-07-28");
+    assert_eq!(result["capabilities"]["tools"]["listChanged"], false);
+    assert_eq!(result["ttlMs"], crate::mcp::DISCOVER_TTL_MS);
+    assert_eq!(result["cacheScope"], "private");
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "pc-bridge-mcp"
+    );
+
+    let tools_list_body = modern_mcp_body(2, "tools/list", serde_json::json!({}));
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/list"),
+        ],
+        &tools_list_body,
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+    assert!(!resp.contains("Mcp-Session-Id"));
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["result"]["resultType"], "complete");
+    assert_eq!(v["result"]["ttlMs"], crate::mcp::TOOLS_LIST_TTL_MS);
+    assert_eq!(v["result"]["cacheScope"], "private");
+    assert!(
+        v["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "pc.dsh_run_status")
+    );
+
+    let tools_call_body = modern_mcp_body(
+        3,
+        "tools/call",
+        serde_json::json!({"name": "pc.dsh_run_status", "arguments": {}}),
+    );
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "pc.dsh_run_status"),
+        ],
+        &tools_call_body,
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+    assert!(!resp.contains("Mcp-Session-Id"));
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["result"]["resultType"], "complete");
+    assert_eq!(v["result"]["isError"], false);
+    assert_eq!(
+        v["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "pc-bridge-mcp"
+    );
+
+    let notification_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    })
+    .to_string();
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "notifications/initialized"),
+        ],
+        &notification_body,
+    );
+    assert!(resp.starts_with("HTTP/1.1 202 Accepted\r\n"), "resp={resp}");
+    assert!(!resp.contains("Mcp-Session-Id"));
+}
+
+#[test]
+fn test_http_modern_header_validation_and_error_statuses() {
+    let (mut cfg, _tmp) = test_cfg();
+    cfg.allow_actions = true;
+
+    let tools_list_body = modern_mcp_body(1, "tools/list", serde_json::json!({}));
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[("MCP-Protocol-Version", "2026-07-28")],
+        &tools_list_body,
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "resp={resp}"
+    );
+    assert!(!resp.contains("Mcp-Session-Id"));
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["code"], -32020);
+
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+        ],
+        &tools_list_body,
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "resp={resp}"
+    );
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["code"], -32020);
+
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/list"),
+            ("Mcp-Method", "tools/list"),
+        ],
+        &tools_list_body,
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "resp={resp}"
+    );
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["code"], -32020);
+
+    let tools_call_body = modern_mcp_body(
+        2,
+        "tools/call",
+        serde_json::json!({"name": "pc.dsh_run_status", "arguments": {}}),
+    );
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+        ],
+        &tools_call_body,
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "resp={resp}"
+    );
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["code"], -32020);
+
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "pc.other_tool"),
+        ],
+        &tools_call_body,
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "resp={resp}"
+    );
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["code"], -32020);
+
+    let param_body = modern_mcp_body(
+        3,
+        "tools/call",
+        serde_json::json!({
+            "name": "pc.read_file",
+            "arguments": {"path": "/tmp/pc-bridge-mcp-http-param-a.txt"}
+        }),
+    );
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "pc.read_file"),
+            ("Mcp-Param-path", "/tmp/pc-bridge-mcp-http-param-b.txt"),
+        ],
+        &param_body,
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "resp={resp}"
+    );
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["code"], -32020);
+
+    let unknown_body = modern_mcp_body(4, "unknown/method", serde_json::json!({}));
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "unknown/method"),
+        ],
+        &unknown_body,
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "resp={resp}"
+    );
+    assert!(!resp.contains("Mcp-Session-Id"));
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["code"], -32601);
+
+    let legacy_unknown = r#"{"jsonrpc":"2.0","id":5,"method":"unknown/method"}"#;
+    let resp = send_mcp_post_raw(&cfg, &[], legacy_unknown);
+    assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+    assert!(resp.contains("Mcp-Session-Id: pc-bridge-session-1\r\n"));
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["code"], -32601);
+
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "initialize"),
+        ],
+        &modern_mcp_body(
+            6,
+            "initialize",
+            serde_json::json!({"protocolVersion": "2025-06-18"}),
+        ),
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "resp={resp}"
+    );
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["code"], -32601);
+
+    let resp = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("MCP-Protocol-Version", "2026-07-29"),
+            ("Mcp-Method", "tools/list"),
+        ],
+        &tools_list_body,
+    );
+    assert!(
+        resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "resp={resp}"
+    );
+    let (_, body) = split_http_response(&resp);
+    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["code"], -32022);
+    assert_eq!(v["error"]["data"]["requested"], "2026-07-29");
+    assert_eq!(v["error"]["data"]["supported"][0], "2026-07-28");
+
+    let get_legacy = send_raw_http(
+        &cfg,
+        &format!(
+            "GET /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\n\r\n",
+            cfg.token
+        ),
+    );
+    assert!(get_legacy.contains("Allow: POST, DELETE\r\n"));
+    let get_modern = send_raw_http(
+        &cfg,
+        &format!(
+            "GET /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\nMCP-Protocol-Version: 2026-07-28\r\n\r\n",
+            cfg.token
+        ),
+    );
+    assert!(get_modern.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+    assert!(get_modern.contains("Allow: POST\r\n"));
+    let delete_modern = send_raw_http(
+        &cfg,
+        &format!(
+            "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nX-Bridge-Token: {}\r\nMCP-Protocol-Version: 2026-07-28\r\n\r\n",
+            cfg.token
+        ),
+    );
+    assert!(
+        delete_modern.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+        "resp={delete_modern}"
+    );
+    assert!(delete_modern.contains("Allow: POST\r\n"));
+}
+
+#[test]
+fn test_http_origin_validation_rejects_disallowed_browser_origins() {
+    let (cfg, _tmp) = test_cfg();
+    let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+    let no_origin = send_mcp_post_raw(&cfg, &[], ping_body);
+    assert!(
+        no_origin.starts_with("HTTP/1.1 200 OK\r\n"),
+        "resp={no_origin}"
+    );
+
+    for origin in [
+        "http://localhost:8088",
+        "http://127.0.0.1:8088",
+        "https://[::1]:8443",
+    ] {
+        let resp = send_mcp_post_raw(&cfg, &[("Origin", origin)], ping_body);
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "allowed loopback origin {origin}: {resp}"
+        );
+    }
+
+    for origin in [
+        "https://evil.example",
+        "http://localhost.evil.example",
+        "http://192.0.2.10:8088",
+        "null",
+        "file://",
+        "http://127.0.0.1:8088/path",
+    ] {
+        let resp = send_mcp_post_raw(&cfg, &[("Origin", origin)], ping_body);
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "disallowed origin {origin}: {resp}"
+        );
+        assert!(resp.contains(r#"{"error":"origin not allowed"}"#));
+        assert!(!resp.contains("Mcp-Session-Id"));
+    }
+
+    let duplicate_origin = send_mcp_post_raw(
+        &cfg,
+        &[
+            ("Origin", "http://localhost:8088"),
+            ("Origin", "http://localhost:8088"),
+        ],
+        ping_body,
+    );
+    assert!(
+        duplicate_origin.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "resp={duplicate_origin}"
+    );
+
+    let mut custom_cfg = cfg.clone();
+    custom_cfg.allowed_origins = crate::security::parse_allowed_origins(Some(
+        "https://app.example.com, http://localhost:3000",
+    ));
+    for origin in ["https://app.example.com", "http://localhost:3000"] {
+        let resp = send_mcp_post_raw(&custom_cfg, &[("Origin", origin)], ping_body);
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "allowed custom origin {origin}: {resp}"
+        );
+    }
+    for origin in ["http://localhost:8088", "https://evil.example"] {
+        let resp = send_mcp_post_raw(&custom_cfg, &[("Origin", origin)], ping_body);
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "disallowed custom origin {origin}: {resp}"
+        );
+    }
+    let custom_no_origin = send_mcp_post_raw(&custom_cfg, &[], ping_body);
+    assert!(custom_no_origin.starts_with("HTTP/1.1 200 OK\r\n"));
+
+    let mut empty_cfg = cfg.clone();
+    empty_cfg.allowed_origins = crate::security::parse_allowed_origins(Some(""));
+    let empty_no_origin = send_mcp_post_raw(&empty_cfg, &[], ping_body);
+    assert!(empty_no_origin.starts_with("HTTP/1.1 200 OK\r\n"));
+    let empty_with_origin = send_mcp_post_raw(
+        &empty_cfg,
+        &[("Origin", "http://localhost:8088")],
+        ping_body,
+    );
+    assert!(
+        empty_with_origin.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "resp={empty_with_origin}"
+    );
+
+    let consult = send_raw_http(
+        &cfg,
+        "POST /internal/agy-consult HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(
+        consult.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+        "resp={consult}"
+    );
+}

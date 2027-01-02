@@ -941,3 +941,181 @@ fn test_dsbot_run_status_handles_multibyte_text_after_session_prefix() {
         synthetic_text
     );
 }
+
+#[test]
+fn test_dsbot_run_status_include_output_preserves_messages_usage_and_redacts() {
+    let synthetic_secret = format!("{}{}", "ghp_", "123456".repeat(6));
+    let long_report = format!(
+        "調査結果:\n1. 50 ファイル / 36,732 行\n2. token={synthetic_secret}\n3. 詳細: {}",
+        "あ".repeat(100)
+    );
+    let run = json!({
+        "runId": "run_f0a413a09020",
+        "target": {
+            "kind": "bot",
+            "id": "session-local-builder",
+            "name": "local-builder"
+        },
+        "mode": "chat",
+        "status": "completed",
+        "createdAt": "2027-01-01T08:36:02.740Z",
+        "startedAt": "2027-01-01T08:36:02.956Z",
+        "finishedAt": "2027-01-01T08:39:22.283Z",
+        "usage": {
+            "inputTokens": 1200,
+            "outputTokens": 450,
+            "cacheReadTokens": 800,
+            "calls": 5
+        },
+        "output": {
+            "text": "final summary line",
+            "truncated": false,
+            "messages": [
+                {"role": "assistant", "text": "step 1"},
+                {"role": "assistant", "text": "vault-keeper secret note"},
+                {"role": "assistant", "text": long_report}
+            ],
+            "deliverables": [{"title": "report.md"}]
+        },
+        "error": Value::Null
+    });
+    let cfg = Config::test_default();
+
+    let summary = summarize_dsbot_run_status_body(&cfg, &run, 1_798_792_800);
+    assert_eq!(summary["summary"], true);
+    assert_eq!(summary["output_truncated"], true);
+    assert!(summary["output_total_bytes"].as_u64().unwrap() > 120);
+    assert_eq!(summary["usage"]["calls"], 5);
+
+    let full =
+        dsbot_summary::summarize_dsbot_single_run_with_output(&cfg, &run, 1_798_792_800, 16_384);
+    assert_eq!(full["summary"], false);
+    assert_eq!(full["include_output"], true);
+    assert_eq!(full["tail_bytes_applied"], 16_384);
+    assert_eq!(full["output_truncated"], false);
+    assert_eq!(full["output_text"], "final summary line");
+    assert_eq!(full["usage"]["inputTokens"], 1200);
+    assert_eq!(full["usage"]["outputTokens"], 450);
+
+    let msgs = full["output_messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2, "forbidden marker message must be excluded");
+    assert_eq!(msgs[0]["text"], "step 1");
+    let final_text = msgs[1]["text"].as_str().unwrap();
+    assert!(final_text.contains("50 ファイル / 36,732 行"));
+    assert!(final_text.contains('\n'));
+    assert!(!final_text.contains(&synthetic_secret));
+    assert_eq!(full["output_deliverables"][0]["title"], "report.md");
+
+    let tight =
+        dsbot_summary::summarize_dsbot_single_run_with_output(&cfg, &run, 1_798_792_800, 60);
+    assert_eq!(tight["output_truncated"], true);
+    assert!(tight["output_messages"].as_array().unwrap().len() <= 1);
+}
+
+#[test]
+fn test_dsbot_run_status_rejects_include_output_without_run_id() {
+    let mut cfg = Config::test_default();
+    cfg.allow_actions = true;
+    cfg.allow_dsbot_auto = true;
+    cfg.dsbot_api_token = Some("a".repeat(32));
+    let err = pc_dsbot_run_status(&json!({"include_output": true}), &cfg).unwrap_err();
+    assert!(err.contains("include_output requires run_id"));
+}
+
+#[test]
+fn test_dsbot_run_status_blocks_control_char_split_and_role_leaks() {
+    let synthetic_role_secret = format!("{}{}", "ghp_", "abcdef".repeat(6));
+    let run = json!({
+        "runId": "run_sec_01",
+        "target": { "kind": "bot", "id": "session-local-builder", "name": "local-builder" },
+        "mode": "chat",
+        "status": "completed",
+        "output": {
+            "text": "vault-\u{0000}keeper",
+            "messages": [
+                {"role": "assistant", "text": "vault-\u{0000}keeper"},
+                {"role": "vault-keeper", "text": "benign"},
+                {"role": synthetic_role_secret, "text": "hello"}
+            ]
+        }
+    });
+    let cfg = Config::test_default();
+    let full =
+        dsbot_summary::summarize_dsbot_single_run_with_output(&cfg, &run, 1_798_792_800, 16_384);
+    assert_ne!(
+        full.get("output_text").and_then(Value::as_str),
+        Some("vault-keeper")
+    );
+    let msgs = full["output_messages"].as_array().unwrap();
+    for msg in msgs {
+        let text = msg["text"].as_str().unwrap_or("");
+        assert!(!text.contains("vault-keeper"));
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        assert!(!role.contains("vault-keeper"));
+        assert!(!role.contains(&synthetic_role_secret));
+    }
+}
+
+#[test]
+fn test_dsbot_run_status_tight_budget_multibyte_and_deliverables() {
+    let messages: Vec<Value> = (0..50)
+        .map(|_| json!({"role": "assistant", "text": "あ"}))
+        .collect();
+    let run = json!({
+        "runId": "run_tight_01",
+        "target": { "kind": "bot", "id": "session-local-builder", "name": "local-builder" },
+        "mode": "chat",
+        "status": "completed",
+        "output": {
+            "messages": messages,
+            "deliverables": [{"title": "very-long-deliverable-name.md", "bytes": 12345}]
+        }
+    });
+    let cfg = Config::test_default();
+    let tight = dsbot_summary::summarize_dsbot_single_run_with_output(&cfg, &run, 1_798_792_800, 1);
+    assert_eq!(tight["output_truncated"], true);
+    assert_eq!(tight["output_messages"].as_array().unwrap().len(), 0);
+    assert_eq!(tight["output_deliverables"].as_array().unwrap().len(), 0);
+    assert!(tight["output_total_bytes"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn test_dsbot_run_status_filtered_state_and_arg_validation() {
+    let cfg = Config::test_default();
+    let bad_state_run = json!({
+        "runId": "run_state_01",
+        "target": { "kind": "bot", "id": "session-local-builder", "name": "local-builder" },
+        "status": "completed",
+        "state": "vault-keeper"
+    });
+    let filtered = dsbot_summary::summarize_dsbot_single_run_with_output(
+        &cfg,
+        &bad_state_run,
+        1_798_792_800,
+        512,
+    );
+    assert_eq!(filtered["summary"], false);
+    assert_eq!(filtered["include_output"], true);
+    assert_eq!(filtered["tail_bytes_applied"], 512);
+    assert_eq!(filtered["filtered"], true);
+    assert_eq!(filtered["output_messages"].as_array().unwrap().len(), 0);
+
+    let mut enabled = Config::test_default();
+    enabled.allow_actions = true;
+    enabled.allow_dsbot_auto = true;
+    enabled.dsbot_api_token = Some("a".repeat(32));
+    assert!(
+        pc_dsbot_run_status(
+            &json!({"run_id": "run_1", "include_output": "yes"}),
+            &enabled
+        )
+        .is_err()
+    );
+    assert!(pc_dsbot_run_status(&json!({"run_id": "run_1", "tail_bytes": 0}), &enabled).is_err());
+    assert!(
+        pc_dsbot_run_status(&json!({"run_id": "run_1", "tail_bytes": 65537}), &enabled).is_err()
+    );
+    assert!(
+        pc_dsbot_run_status(&json!({"run_id": "run_1", "tail_bytes": "12"}), &enabled).is_err()
+    );
+}

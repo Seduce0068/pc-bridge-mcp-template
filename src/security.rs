@@ -9,6 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::allowed_roots::canonicalize_allowed_roots;
 
+mod origin;
+pub use origin::{NormalizedOrigin, is_origin_allowed, parse_allowed_origins};
+
 pub const DEFAULT_MAX_CONCURRENT_DSH_JOBS: usize = 10;
 pub const DEFAULT_MAX_CONCURRENT_AGY_JOBS: usize = 10;
 pub const MIN_MAX_CONCURRENT_DSH_JOBS: usize = 1;
@@ -59,6 +62,7 @@ pub struct Config {
     pub token: String,
     pub jobs_token: Option<String>,
     pub allowed_roots: Vec<PathBuf>,
+    pub allowed_origins: Option<Vec<NormalizedOrigin>>,
     pub allow_actions: bool,
     pub allow_danger_full_access: bool,
     pub allow_agy_auto: bool,
@@ -229,6 +233,8 @@ impl Config {
         };
 
         let allowed_roots = canonicalize_allowed_roots(&raw_roots, |msg| eprintln!("WARN: {msg}"))?;
+        let allowed_origins =
+            parse_allowed_origins(env::var("PC_BRIDGE_ALLOWED_ORIGINS").ok().as_deref());
 
         let allow_actions = parse_bool_env("PC_BRIDGE_ALLOW_ACTIONS");
         let allow_danger_full_access = parse_bool_env("PC_BRIDGE_ALLOW_DANGER_FULL_ACCESS");
@@ -346,6 +352,7 @@ impl Config {
             token,
             jobs_token,
             allowed_roots,
+            allowed_origins,
             allow_actions,
             allow_danger_full_access,
             allow_agy_auto,
@@ -437,6 +444,7 @@ impl Config {
             token: "test-token".to_string(),
             jobs_token: None,
             allowed_roots: vec![PathBuf::from("/tmp")],
+            allowed_origins: None,
             allow_actions: false,
             allow_danger_full_access: false,
             allow_agy_auto: false,

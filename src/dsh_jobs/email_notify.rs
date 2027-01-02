@@ -255,6 +255,18 @@ pub(crate) struct DoneFailureMeta {
     pub(crate) classification: crate::dsh_models::FailureClassification,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DoneSalvageMeta {
+    pub(crate) branch: Option<String>,
+    pub(crate) salvage_branch: Option<String>,
+    pub(crate) changed_files: usize,
+    pub(crate) unpushed_commits: usize,
+    pub(crate) diff_stat: Option<String>,
+    pub(crate) worktree_path: Option<String>,
+    pub(crate) worktree_cleaned: bool,
+    pub(crate) note: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct DoneEmailFields {
     pub(crate) harness: String,
@@ -265,6 +277,7 @@ pub(crate) struct DoneEmailFields {
     pub(crate) pr: Option<String>,
     pub(crate) summary: String,
     pub(crate) failure: Option<DoneFailureMeta>,
+    pub(crate) salvage: Option<DoneSalvageMeta>,
 }
 
 #[derive(Clone)]
@@ -848,7 +861,7 @@ fn build_email_message(
         "job_id: {}\nstatus: {status}\nexit_code: {exit_code}\nrepo: {repo}\npr: {pr}\nsummary: {summary}",
         fields.job_id
     );
-    let expected_lines = if let Some(failure) = fields.failure.as_ref() {
+    let mut expected_lines = if let Some(failure) = fields.failure.as_ref() {
         let model = sanitize_summary(&failure.model, redact_config);
         let category = failure.classification.category.as_str();
         let detail = failure.classification.safe_detail();
@@ -859,6 +872,38 @@ fn build_email_message(
     } else {
         6
     };
+    if let Some(salvage) = fields.salvage.as_ref() {
+        let source_branch = salvage
+            .branch
+            .as_deref()
+            .map(|b| sanitize_summary(b, redact_config))
+            .unwrap_or_else(|| "none".to_string());
+        let salvage_branch = salvage
+            .salvage_branch
+            .as_deref()
+            .map(|b| sanitize_summary(b, redact_config))
+            .unwrap_or_else(|| "none".to_string());
+        let diff_stat = salvage
+            .diff_stat
+            .as_deref()
+            .map(|d| sanitize_summary(d, redact_config))
+            .unwrap_or_else(|| "none".to_string());
+        let worktree_path = salvage
+            .worktree_path
+            .as_deref()
+            .map(|w| sanitize_summary(w, redact_config))
+            .unwrap_or_else(|| "none".to_string());
+        let note = salvage
+            .note
+            .as_deref()
+            .map(|n| sanitize_summary(n, redact_config))
+            .unwrap_or_else(|| "none".to_string());
+        body.push_str(&format!(
+            "\nsalvage_source_branch: {source_branch}\nsalvage_branch: {salvage_branch}\nsalvage_changed_files: {}\nsalvage_unpushed_commits: {}\nsalvage_diff_stat: {diff_stat}\nsalvage_worktree_path: {worktree_path}\nsalvage_worktree_cleaned: {}\nsalvage_note: {note}",
+            salvage.changed_files, salvage.unpushed_commits, salvage.worktree_cleaned
+        ));
+        expected_lines += 8;
+    }
     if body.split('\n').count() != expected_lines
         || !body.chars().all(|c| c == '\n' || is_safe_line_char(c))
     {

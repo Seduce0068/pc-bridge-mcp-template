@@ -48,6 +48,7 @@ fn test_allow_actions_false_blocks_all_dsh_run_tools() {
         token: "tok".to_string(),
         jobs_token: None,
         allowed_roots: vec![PathBuf::from("/tmp")],
+        allowed_origins: None,
         allow_actions: false,
         allow_danger_full_access: false,
         allow_agy_auto: false,

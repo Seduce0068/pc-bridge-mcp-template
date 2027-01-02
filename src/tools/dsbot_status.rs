@@ -7,8 +7,13 @@ use std::collections::BTreeMap;
 use super::super::{DSBOT_SUMMARY_MAX_RUNS, contains_forbidden_dsbot_marker};
 use super::{RawDsbotRun, RawDsbotTarget, sanitize_dsbot_run, sanitize_dsbot_text};
 
+pub(super) const DEFAULT_DSBOT_OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+pub(super) const MAX_DSBOT_OUTPUT_TAIL_BYTES: usize = 64 * 1024;
+
 const MAX_RECENT_MESSAGES: usize = 3;
 const MAX_MESSAGE_CHARS: usize = 120;
+const MAX_DELIVERABLES: usize = 20;
+const MAX_OUTPUT_MESSAGES: usize = 200;
 const MAX_ROLE_CHARS: usize = 32;
 const MAX_STATUS_IDENTIFIER_CHARS: usize = 128;
 const MAX_STATUS_SESSIONS: usize = 20;
@@ -26,6 +31,7 @@ struct StatusRun {
     target_name: String,
     status: String,
     created_at: Option<String>,
+    stale_queued: bool,
     message_count: usize,
     recent_messages: Vec<Value>,
 }
@@ -36,6 +42,7 @@ struct StatusSession {
     run_count: usize,
     running_count: usize,
     queued_count: usize,
+    stale_queued_count: usize,
     latest_run_id: String,
     latest_status: String,
     latest_at: Option<String>,
@@ -135,17 +142,35 @@ fn message_text(value: &Value) -> Option<String> {
     }
 }
 
-fn message_role(value: &Value) -> Option<String> {
-    let map = value.as_object()?;
+enum RoleCheck {
+    None,
+    Forbidden,
+    Allowed(String),
+}
+
+fn message_role_checked(config: &Config, value: &Value) -> RoleCheck {
+    let Some(map) = value.as_object() else {
+        return RoleCheck::None;
+    };
     for key in ["role", "sender", "author"] {
-        if let Some(role) = map.get(key).and_then(Value::as_str) {
-            let sanitized = sanitize_dsbot_text(role, MAX_ROLE_CHARS);
+        if let Some(raw_role) = map.get(key).and_then(Value::as_str) {
+            let normalized = sanitize_dsbot_text(raw_role, MAX_ROLE_CHARS);
+            if contains_forbidden_dsbot_marker(raw_role)
+                || contains_forbidden_dsbot_marker(&normalized)
+            {
+                return RoleCheck::Forbidden;
+            }
+            let redacted = redact_secrets(&normalized, config);
+            if contains_forbidden_dsbot_marker(&redacted) {
+                return RoleCheck::Forbidden;
+            }
+            let sanitized = sanitize_dsbot_text(&redacted, MAX_ROLE_CHARS);
             if !sanitized.is_empty() {
-                return Some(sanitized);
+                return RoleCheck::Allowed(sanitized);
             }
         }
     }
-    None
+    RoleCheck::None
 }
 
 fn recent_messages(config: &Config, run: &Value) -> (usize, Vec<Value>) {
@@ -172,8 +197,13 @@ fn recent_messages(config: &Config, run: &Value) -> (usize, Vec<Value>) {
         if text.is_empty() {
             continue;
         }
+        let role = match message_role_checked(config, message) {
+            RoleCheck::Forbidden => continue,
+            RoleCheck::Allowed(r) => Some(r),
+            RoleCheck::None => None,
+        };
         let mut compact = Map::new();
-        if let Some(role) = message_role(message) {
+        if let Some(role) = role {
             compact.insert("role".to_string(), Value::String(role));
         }
         compact.insert("text".to_string(), Value::String(text));
@@ -193,6 +223,10 @@ fn build_status_run(config: &Config, run: &Value, now_unix_secs: u64) -> Option<
         .get("created_at")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let stale_queued = summary
+        .get("stale_queued")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let (message_count, recent_messages) = recent_messages(config, run);
     Some(StatusRun {
         summary,
@@ -201,6 +235,7 @@ fn build_status_run(config: &Config, run: &Value, now_unix_secs: u64) -> Option<
         target_name,
         status,
         created_at,
+        stale_queued,
         message_count,
         recent_messages,
     })
@@ -214,6 +249,7 @@ fn summarize_runs(config: &Config, raw_runs: &[Value], now_unix_secs: u64) -> Va
     let mut run_count = 0usize;
     let mut running_count = 0usize;
     let mut queued_count = 0usize;
+    let mut stale_queued_count = 0usize;
 
     for raw_run in raw_runs {
         let Some(run) = build_status_run(config, raw_run, now_unix_secs) else {
@@ -225,6 +261,9 @@ fn summarize_runs(config: &Config, raw_runs: &[Value], now_unix_secs: u64) -> Va
             running_count += 1;
         } else if run.status == "queued" {
             queued_count += 1;
+            if run.stale_queued {
+                stale_queued_count += 1;
+            }
         }
         if matches!(run.status.as_str(), "running" | "queued")
             && active_runs.len() < MAX_STATUS_ACTIVE_RUNS
@@ -234,6 +273,7 @@ fn summarize_runs(config: &Config, raw_runs: &[Value], now_unix_secs: u64) -> Va
                 "target_kind": run.target_kind,
                 "target_name": run.target_name,
                 "status": run.status,
+                "stale_queued": run.stale_queued,
             }));
         }
         update_session(&mut sessions, &run);
@@ -272,6 +312,7 @@ fn summarize_runs(config: &Config, raw_runs: &[Value], now_unix_secs: u64) -> Va
                 "run_count": session.run_count,
                 "running_count": session.running_count,
                 "queued_count": session.queued_count,
+                "stale_queued_count": session.stale_queued_count,
                 "latest_run_id": session.latest_run_id,
                 "latest_status": session.latest_status,
                 "latest_at": session.latest_at,
@@ -288,6 +329,7 @@ fn summarize_runs(config: &Config, raw_runs: &[Value], now_unix_secs: u64) -> Va
         "state": overall_state,
         "running_count": running_count,
         "queued_count": queued_count,
+        "stale_queued_count": stale_queued_count,
         "run_count": run_count,
         "status_counts": Value::Object(status_counts_json),
         "active_runs": active_runs,
@@ -337,6 +379,9 @@ fn update_session(sessions: &mut Vec<StatusSession>, run: &StatusRun) {
             session.running_count += 1;
         } else if run.status == "queued" {
             session.queued_count += 1;
+            if run.stale_queued {
+                session.stale_queued_count += 1;
+            }
         }
         if sort_key >= session.latest_sort_key {
             session.latest_sort_key = sort_key;
@@ -356,6 +401,7 @@ fn update_session(sessions: &mut Vec<StatusSession>, run: &StatusRun) {
         run_count: 1,
         running_count: usize::from(run.status == "running"),
         queued_count: usize::from(run.status == "queued"),
+        stale_queued_count: usize::from(run.stale_queued),
         latest_run_id: run.run_id.clone(),
         latest_status: run.status.clone(),
         latest_at,
@@ -393,7 +439,16 @@ fn summarize_single_run(config: &Config, run: &Value, now_unix_secs: u64) -> Val
     }
     let state = match string_field(run, "state") {
         Some(raw_state) => {
-            let redacted = redact_secrets(&raw_state, config);
+            let normalized = sanitize_dsbot_text(&raw_state, MAX_STATUS_IDENTIFIER_CHARS);
+            if contains_forbidden_dsbot_marker(&raw_state)
+                || contains_forbidden_dsbot_marker(&normalized)
+            {
+                return json!({
+                    "summary": true,
+                    "filtered": true,
+                });
+            }
+            let redacted = redact_secrets(&normalized, config);
             sanitize_dsbot_text(&redacted, MAX_STATUS_IDENTIFIER_CHARS)
         }
         None => match entry.status.as_str() {
@@ -403,12 +458,280 @@ fn summarize_single_run(config: &Config, run: &Value, now_unix_secs: u64) -> Val
         },
     };
     out.insert("state".to_string(), Value::String(state));
+    let (output_total_bytes, output_truncated) = output_summary_metrics(config, run);
     out.insert("message_count".to_string(), json!(entry.message_count));
     out.insert(
         "recent_messages".to_string(),
         Value::Array(entry.recent_messages),
     );
+    out.insert("output_total_bytes".to_string(), json!(output_total_bytes));
+    out.insert(
+        "output_truncated".to_string(),
+        Value::Bool(output_truncated),
+    );
+    if let Some(usage) = extract_usage(run) {
+        out.insert("usage".to_string(), usage);
+    }
     Value::Object(out)
+}
+
+pub(super) fn summarize_dsbot_single_run_with_output(
+    config: &Config,
+    run: &Value,
+    now_unix_secs: u64,
+    tail_bytes: usize,
+) -> Value {
+    let budget_limit = tail_bytes.clamp(1, MAX_DSBOT_OUTPUT_TAIL_BYTES);
+    let base_summary = summarize_single_run(config, run, now_unix_secs);
+    let mut out = base_summary.as_object().cloned().unwrap_or_default();
+    if out.get("filtered").and_then(Value::as_bool) == Some(true) {
+        return json!({
+            "summary": false,
+            "include_output": true,
+            "tail_bytes_applied": budget_limit,
+            "filtered": true,
+            "output_messages": [],
+            "output_total_bytes": 0,
+            "output_truncated": false,
+        });
+    }
+    let mut remaining = budget_limit;
+    let mut truncated = run
+        .get("output")
+        .and_then(|o| o.get("truncated"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut total_bytes = 0usize;
+
+    out.insert("summary".to_string(), Value::Bool(false));
+    out.insert("include_output".to_string(), Value::Bool(true));
+    out.insert("tail_bytes_applied".to_string(), json!(budget_limit));
+
+    if let Some(raw_output_text) = run
+        .get("output")
+        .and_then(|o| o.get("text"))
+        .and_then(Value::as_str)
+        && let Some(sanitized) = prepare_output_text(raw_output_text, config)
+    {
+        total_bytes = total_bytes.saturating_add(sanitized.len());
+        let (slice, was_trunc) = tail_utf8_bytes(&sanitized, remaining);
+        if was_trunc {
+            truncated = true;
+        }
+        if !slice.is_empty() || !was_trunc {
+            remaining = remaining.saturating_sub(slice.len());
+            out.insert("output_text".to_string(), Value::String(slice.to_string()));
+        } else {
+            remaining = 0;
+        }
+    }
+
+    let messages = run
+        .get("output")
+        .and_then(|o| o.get("messages"))
+        .and_then(Value::as_array)
+        .or_else(|| run.get("messages").and_then(Value::as_array));
+    let mut collected_messages = Vec::new();
+    if let Some(messages) = messages {
+        // Walk from newest to oldest so the final answer is preserved first under tight budgets.
+        for message in messages.iter().rev() {
+            let role = match message_role_checked(config, message) {
+                RoleCheck::Forbidden => continue,
+                RoleCheck::Allowed(r) => Some(r),
+                RoleCheck::None => None,
+            };
+            let Some(raw_text) = message_text(message) else {
+                continue;
+            };
+            let Some(sanitized) = prepare_output_text(&raw_text, config) else {
+                continue;
+            };
+            if sanitized.is_empty() {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(sanitized.len());
+            if remaining == 0 || collected_messages.len() >= MAX_OUTPUT_MESSAGES {
+                truncated = true;
+                continue;
+            }
+            let (slice, was_trunc) = tail_utf8_bytes(&sanitized, remaining);
+            if was_trunc {
+                truncated = true;
+            }
+            if slice.is_empty() {
+                // Remaining budget is smaller than one UTF-8 character; stop pushing empty items.
+                remaining = 0;
+                continue;
+            }
+            remaining = remaining.saturating_sub(slice.len());
+            let mut item = Map::new();
+            if let Some(role) = role {
+                item.insert("role".to_string(), Value::String(role));
+            }
+            item.insert("text".to_string(), Value::String(slice.to_string()));
+            if was_trunc {
+                item.insert("truncated".to_string(), Value::Bool(true));
+            }
+            collected_messages.push(Value::Object(item));
+        }
+        collected_messages.reverse();
+    }
+    out.insert(
+        "output_messages".to_string(),
+        Value::Array(collected_messages),
+    );
+
+    if let Some(deliverables) = run
+        .get("output")
+        .and_then(|o| o.get("deliverables"))
+        .and_then(Value::as_array)
+    {
+        if deliverables.len() > MAX_DELIVERABLES {
+            truncated = true;
+        }
+        let mut sanitized_deliverables = Vec::new();
+        for item in deliverables.iter().take(MAX_DELIVERABLES) {
+            let Ok(raw) = serde_json::to_string(item) else {
+                continue;
+            };
+            let normalized_raw = sanitize_output_text(&raw);
+            if contains_forbidden_dsbot_marker(&raw)
+                || contains_forbidden_dsbot_marker(&normalized_raw)
+            {
+                continue;
+            }
+            let mut compactor = GenericCompactor {
+                config,
+                budget: remaining.min(MAX_GENERIC_BUDGET_BYTES),
+            };
+            let compacted = compactor.compact(item, 0);
+            let Ok(encoded) = serde_json::to_string(&compacted) else {
+                continue;
+            };
+            if contains_forbidden_dsbot_marker(&encoded) {
+                continue;
+            }
+            let encoded_len = encoded.len();
+            total_bytes = total_bytes.saturating_add(encoded_len);
+            if encoded_len > remaining {
+                truncated = true;
+                continue;
+            }
+            remaining = remaining.saturating_sub(encoded_len);
+            sanitized_deliverables.push(compacted);
+        }
+        out.insert(
+            "output_deliverables".to_string(),
+            Value::Array(sanitized_deliverables),
+        );
+    }
+
+    out.insert("output_total_bytes".to_string(), json!(total_bytes));
+    out.insert("output_truncated".to_string(), Value::Bool(truncated));
+
+    Value::Object(out)
+}
+
+fn extract_usage(run: &Value) -> Option<Value> {
+    let usage = run.get("usage")?.as_object()?;
+    let mut out = Map::new();
+    for key in ["inputTokens", "outputTokens", "cacheReadTokens", "calls"] {
+        if let Some(val) = usage.get(key).and_then(Value::as_u64) {
+            out.insert(key.to_string(), json!(val));
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    }
+}
+
+fn sanitize_output_text(value: &str) -> String {
+    // Replace non-whitespace control chars with space so split markers/secrets cannot reassemble.
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn prepare_output_text(raw: &str, config: &Config) -> Option<String> {
+    let normalized = sanitize_output_text(raw);
+    if contains_forbidden_dsbot_marker(raw) || contains_forbidden_dsbot_marker(&normalized) {
+        return None;
+    }
+    let redacted = redact_secrets(&normalized, config);
+    if contains_forbidden_dsbot_marker(&redacted) {
+        return None;
+    }
+    Some(sanitize_output_text(&redacted))
+}
+
+fn tail_utf8_bytes(value: &str, max_bytes: usize) -> (&str, bool) {
+    if value.len() <= max_bytes {
+        return (value, false);
+    }
+    let mut start = value.len() - max_bytes;
+    while !value.is_char_boundary(start) {
+        start += 1;
+    }
+    (&value[start..], true)
+}
+
+fn output_summary_metrics(config: &Config, run: &Value) -> (usize, bool) {
+    let mut total_bytes = 0usize;
+    let mut truncated = run
+        .get("output")
+        .and_then(|o| o.get("truncated"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if let Some(raw_text) = run
+        .get("output")
+        .and_then(|o| o.get("text"))
+        .and_then(Value::as_str)
+        && let Some(sanitized) = prepare_output_text(raw_text, config)
+    {
+        total_bytes = total_bytes.saturating_add(sanitized.len());
+        if !sanitized.is_empty() {
+            truncated = true;
+        }
+    }
+
+    let messages = run
+        .get("output")
+        .and_then(|o| o.get("messages"))
+        .and_then(Value::as_array)
+        .or_else(|| run.get("messages").and_then(Value::as_array));
+    if let Some(messages) = messages {
+        if messages.len() > MAX_RECENT_MESSAGES {
+            truncated = true;
+        }
+        for message in messages {
+            if matches!(message_role_checked(config, message), RoleCheck::Forbidden) {
+                continue;
+            }
+            let Some(raw_text) = message_text(message) else {
+                continue;
+            };
+            let Some(sanitized) = prepare_output_text(&raw_text, config) else {
+                continue;
+            };
+            total_bytes = total_bytes.saturating_add(sanitized.len());
+            if sanitized.chars().count() > MAX_MESSAGE_CHARS {
+                truncated = true;
+            }
+        }
+    }
+    (total_bytes, truncated)
 }
 
 struct GenericCompactor<'a> {
@@ -422,7 +745,11 @@ impl GenericCompactor<'_> {
             return Value::Null;
         }
         match value {
-            Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+            Value::Null | Value::Bool(_) | Value::Number(_) => {
+                let cost = serde_json::to_string(value).map_or(4, |s| s.len().max(1));
+                self.budget = self.budget.saturating_sub(cost);
+                value.clone()
+            }
             Value::String(raw) => {
                 let redacted = redact_secrets(raw, self.config);
                 let text = sanitize_dsbot_text(&redacted, MAX_GENERIC_STRING_CHARS);

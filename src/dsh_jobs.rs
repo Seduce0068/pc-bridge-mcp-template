@@ -2,6 +2,7 @@ mod agy_consult;
 mod email_notify;
 mod registry;
 mod route_guard;
+mod salvage;
 mod scope;
 mod spawn;
 pub(crate) use agy_consult::agy_consult_sync;
@@ -54,6 +55,8 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
     let wide_read = false;
     let cwd = resolve_dsh_cwd_for_mode(args, &config.allowed_roots, wide_read)?;
     let timeout_secs = parse_dsh_timeout_secs(args, config.max_dsh_timeout_secs)?;
+    let hop_count = salvage::parse_hop_count(args, salvage::resolve_max_hop_count())?;
+    let salvage_mode = salvage::parse_salvage_mode(args)?;
     let parsed_route = route_guard::parse_notify_route_args(args)?;
     let route_guard_outcome = route_guard::evaluate_route_guard(
         "pc.dsh_run_start",
@@ -151,7 +154,7 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
     } else {
         None
     };
-    let record = spawn_job_in_registry_full(
+    let record = spawn_job_in_registry_with_salvage(
         global_registry(),
         SpawnSpec {
             program: "dsh".to_string(),
@@ -173,6 +176,12 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         model_health_hook,
         agy_consult,
         None,
+        Some(salvage::JobSalvagePlan {
+            hop_count,
+            mode: salvage_mode,
+            isolate_worktree: false,
+            redact_config: config.clone(),
+        }),
     )?;
 
     let mut resp = json!({
@@ -182,6 +191,8 @@ pub fn dsh_run_start(args: &Value, config: &Config) -> Result<String, String> {
         "model": response_model,
         "permission_mode": permission_mode,
         "timeout_secs": timeout_secs,
+        "hop_count": hop_count,
+        "salvage_mode": salvage_mode.as_str(),
         "lease_resource_key": record.lease_resource_key,
     });
     route_guard::emit_route_guard_warning("pc.dsh_run_start", &route_guard_outcome);
@@ -222,6 +233,7 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Res
         "cwd": job.cwd.display().to_string(),
         "permission_mode": job.permission_mode,
         "timeout_secs": job.timeout_secs,
+        "hop_count": job.hop_count,
         "started_at_unix_secs": job.started_at_unix_secs,
         "elapsed_secs": job.elapsed_secs(&st),
         "cancel_requested": job.cancel_requested.load(Ordering::Relaxed),
@@ -230,6 +242,7 @@ fn format_job_status(job: &JobRecord, tail_bytes: usize, config: &Config) -> Res
         "failure_category": st.failure_category,
         "failure_detail": st.failure_detail,
         "lease_warning": st.lease_warning,
+        "salvage": st.salvage.as_ref().map(salvage::SalvageSummary::to_json),
         "stdout": redacted_stdout,
         "stderr": redacted_stderr,
         "stdout_bytes": stdout_bytes,
@@ -303,6 +316,7 @@ fn dsh_run_status_in_registry(
                 "cwd": job.cwd.display().to_string(),
                 "permission_mode": job.permission_mode,
                 "timeout_secs": job.timeout_secs,
+                "hop_count": job.hop_count,
                 "started_at_unix_secs": job.started_at_unix_secs,
                 "elapsed_secs": job.elapsed_secs(&st),
                 "cancel_requested": job.cancel_requested.load(Ordering::Relaxed),
@@ -311,6 +325,7 @@ fn dsh_run_status_in_registry(
                 "failure_category": st.failure_category,
                 "failure_detail": st.failure_detail,
                 "lease_warning": st.lease_warning,
+                "salvage": st.salvage.as_ref().map(salvage::SalvageSummary::to_json),
                 "stdout_bytes": stdout_bytes,
                 "stderr_bytes": stderr_bytes,
                 "stdout_total_bytes": stdout_total,
@@ -614,6 +629,9 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
         .unwrap_or(DEFAULT_AGY_MODEL);
     let model = validate_agy_model(model_raw)?;
     let timeout_secs = parse_dsh_timeout_secs(args, config.max_dsh_timeout_secs)?;
+    let hop_count = salvage::parse_hop_count(args, salvage::resolve_max_hop_count())?;
+    let salvage_mode = salvage::parse_salvage_mode(args)?;
+    let isolate_worktree = salvage::parse_isolate_worktree(args)?;
     let parsed_route = route_guard::parse_notify_route_args(args)?;
     let route_guard_outcome = route_guard::evaluate_route_guard(
         "pc.agy_run_start",
@@ -631,7 +649,7 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
     };
     let (cmd_args, stdin_data) = agy_args_and_stdin(prompt, &model);
 
-    let record = spawn_job_in_registry_with_meta(
+    let record = spawn_job_in_registry_with_salvage(
         agy_registry(),
         SpawnSpec {
             program: resolve_agy_program(),
@@ -649,14 +667,27 @@ pub fn agy_run_start(args: &Value, config: &Config) -> Result<String, String> {
         "agy",
         Some(summary),
         Some(format!("agy_run_start ({model})")),
+        None,
+        None,
+        None,
+        None,
+        Some(salvage::JobSalvagePlan {
+            hop_count,
+            mode: salvage_mode,
+            isolate_worktree,
+            redact_config: config.clone(),
+        }),
     )?;
 
     let mut resp = json!({
         "job_id": record.id,
         "status": JobStatus::Running.as_str(),
-        "cwd": cwd.display().to_string(),
+        "cwd": record.cwd.display().to_string(),
         "model": model,
         "timeout_secs": timeout_secs,
+        "hop_count": hop_count,
+        "salvage_mode": salvage_mode.as_str(),
+        "isolate_worktree": isolate_worktree,
         "lease_resource_key": record.lease_resource_key,
     });
     route_guard::emit_route_guard_warning("pc.agy_run_start", &route_guard_outcome);

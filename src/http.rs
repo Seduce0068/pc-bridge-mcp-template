@@ -1,7 +1,9 @@
-use crate::mcp::{McpOutcome, handle_payload};
-use crate::security::{Config, constant_time_eq};
+use crate::mcp::{
+    HttpMcpHeaders, McpOutcome, ProtocolEra, handle_http_payload, is_modern_protocol_version,
+};
+use crate::security::{Config, constant_time_eq, is_origin_allowed};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -166,6 +168,7 @@ struct HttpRequest {
     path: String,
     query: String,
     headers: HashMap<String, String>,
+    duplicate_headers: BTreeSet<String>,
     body: String,
 }
 
@@ -176,6 +179,7 @@ fn reason_phrase(status: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -300,6 +304,7 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
     };
 
     let mut headers = HashMap::new();
+    let mut duplicate_headers = BTreeSet::new();
     let mut total_header_bytes = request_line.len();
     loop {
         let remaining = MAX_HEADER_BYTES.saturating_sub(total_header_bytes);
@@ -328,7 +333,7 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
         if key.is_empty() {
             return Err((400, "malformed header"));
         }
-        let val = v.trim().to_string();
+        let val = v.trim_matches([' ', '\t']).to_string();
         if key == "content-length"
             && let Some(prev) = headers.get(&key)
             && prev != &val
@@ -345,7 +350,9 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
         {
             return Err((400, "duplicate auth header"));
         }
-        headers.insert(key, val);
+        if headers.insert(key.clone(), val).is_some() {
+            duplicate_headers.insert(key);
+        }
     }
 
     let has_te = headers.contains_key("transfer-encoding");
@@ -384,8 +391,50 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static st
         path,
         query,
         headers,
+        duplicate_headers,
         body,
     })
+}
+
+fn is_request_origin_allowed(req: &HttpRequest, config: &Config) -> bool {
+    if req.duplicate_headers.contains("origin") {
+        return false;
+    }
+    match req.headers.get("origin") {
+        None => true,
+        Some(origin) => is_origin_allowed(origin, config.allowed_origins.as_deref()),
+    }
+}
+
+fn is_mcp_routing_header(name: &str) -> bool {
+    matches!(name, "mcp-protocol-version" | "mcp-method" | "mcp-name")
+        || name.starts_with("mcp-param-")
+}
+
+fn extract_mcp_headers(req: &HttpRequest) -> HttpMcpHeaders<'_> {
+    let mut param_headers: Vec<(&str, &str)> = req
+        .headers
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix("mcp-param-")
+                .map(|suffix| (suffix, v.as_str()))
+        })
+        .collect();
+    param_headers.sort_unstable_by_key(|(suffix, _)| *suffix);
+
+    let duplicate_routing_header = req
+        .duplicate_headers
+        .iter()
+        .find(|k| is_mcp_routing_header(k))
+        .map(String::as_str);
+
+    HttpMcpHeaders {
+        protocol_version: req.headers.get("mcp-protocol-version").map(String::as_str),
+        method: req.headers.get("mcp-method").map(String::as_str),
+        name: req.headers.get("mcp-name").map(String::as_str),
+        param_headers,
+        duplicate_routing_header,
+    }
 }
 
 fn read_chunked<R: BufRead>(
@@ -602,6 +651,25 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
     }
 
     if req.path == "/internal/agy-consult" {
+        if !is_request_origin_allowed(&req, config) {
+            eprintln!(
+                "WARN: pc-bridge-mcp rejected disallowed Origin ({} {})",
+                sanitize_log_field(&req.method, 16),
+                sanitize_log_field(&req.path, 128)
+            );
+            send_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+                Some("application/json"),
+                br#"{"error":"origin not allowed"}"#,
+            );
+            return;
+        }
         if req.method != "POST" {
             send_response(
                 &mut stream,
@@ -700,6 +768,26 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
             ],
             Some("application/json"),
             br#"{"error":"not found"}"#,
+        );
+        return;
+    }
+
+    if req.path == "/mcp" && !is_request_origin_allowed(&req, config) {
+        eprintln!(
+            "WARN: pc-bridge-mcp rejected disallowed Origin ({} {})",
+            sanitize_log_field(&req.method, 16),
+            sanitize_log_field(&req.path, 128)
+        );
+        send_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            &[
+                ("Cache-Control", "no-store"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+            Some("application/json"),
+            br#"{"error":"origin not allowed"}"#,
         );
         return;
     }
@@ -950,31 +1038,97 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
         .map(String::as_str)
         .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
         .unwrap_or("pc-bridge-session-1");
+    let modern_header = req
+        .headers
+        .get("mcp-protocol-version")
+        .is_some_and(|v| is_modern_protocol_version(v));
 
     match req.method.as_str() {
-        "POST" => match handle_payload(&req.body, config) {
-            McpOutcome::Json(val) => {
-                let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+        "POST" => {
+            let mcp_headers = extract_mcp_headers(&req);
+            let resp = handle_http_payload(&req.body, &mcp_headers, config);
+            let include_session_id =
+                resp.era == ProtocolEra::Legacy && matches!(resp.status, 200 | 202);
+            match resp.outcome {
+                McpOutcome::Json(val) => {
+                    let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+                    if include_session_id {
+                        send_response(
+                            &mut stream,
+                            resp.status,
+                            reason_phrase(resp.status),
+                            &[
+                                ("Mcp-Session-Id", session_id),
+                                ("Cache-Control", "no-store"),
+                                ("X-Content-Type-Options", "nosniff"),
+                            ],
+                            Some("application/json"),
+                            text.as_bytes(),
+                        );
+                    } else {
+                        send_response(
+                            &mut stream,
+                            resp.status,
+                            reason_phrase(resp.status),
+                            &[
+                                ("Cache-Control", "no-store"),
+                                ("X-Content-Type-Options", "nosniff"),
+                            ],
+                            Some("application/json"),
+                            text.as_bytes(),
+                        );
+                    }
+                }
+                McpOutcome::AcceptedEmpty => {
+                    if include_session_id {
+                        send_response(
+                            &mut stream,
+                            202,
+                            "Accepted",
+                            &[
+                                ("Mcp-Session-Id", session_id),
+                                ("Cache-Control", "no-store"),
+                                ("X-Content-Type-Options", "nosniff"),
+                            ],
+                            None,
+                            &[],
+                        );
+                    } else {
+                        send_response(
+                            &mut stream,
+                            202,
+                            "Accepted",
+                            &[
+                                ("Cache-Control", "no-store"),
+                                ("X-Content-Type-Options", "nosniff"),
+                            ],
+                            None,
+                            &[],
+                        );
+                    }
+                }
+            }
+        }
+        "DELETE" => {
+            if modern_header {
                 send_response(
                     &mut stream,
-                    200,
-                    "OK",
+                    405,
+                    "Method Not Allowed",
                     &[
-                        ("Mcp-Session-Id", session_id),
+                        ("Allow", "POST"),
                         ("Cache-Control", "no-store"),
                         ("X-Content-Type-Options", "nosniff"),
                     ],
                     Some("application/json"),
-                    text.as_bytes(),
+                    br#"{"error":"method not allowed"}"#,
                 );
-            }
-            McpOutcome::AcceptedEmpty => {
+            } else {
                 send_response(
                     &mut stream,
-                    202,
-                    "Accepted",
+                    204,
+                    "No Content",
                     &[
-                        ("Mcp-Session-Id", session_id),
                         ("Cache-Control", "no-store"),
                         ("X-Content-Type-Options", "nosniff"),
                     ],
@@ -982,36 +1136,41 @@ fn handle_connection(mut stream: TcpStream, config: &Config, shutdown: &AtomicBo
                     &[],
                 );
             }
-        },
-        "DELETE" => {
-            send_response(
-                &mut stream,
-                204,
-                "No Content",
-                &[
-                    ("Cache-Control", "no-store"),
-                    ("X-Content-Type-Options", "nosniff"),
-                ],
-                None,
-                &[],
-            );
         }
         "GET" => {
+            let allow = if modern_header {
+                "POST"
+            } else {
+                "POST, DELETE"
+            };
             send_response(
                 &mut stream,
                 405,
                 "Method Not Allowed",
-                &[("Allow", "POST, DELETE")],
+                &[
+                    ("Allow", allow),
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
                 Some("application/json"),
                 br#"{"error":"method not allowed"}"#,
             );
         }
         _ => {
+            let allow = if modern_header {
+                "POST"
+            } else {
+                "POST, DELETE"
+            };
             send_response(
                 &mut stream,
                 405,
                 "Method Not Allowed",
-                &[("Allow", "POST, DELETE")],
+                &[
+                    ("Allow", allow),
+                    ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
                 Some("application/json"),
                 br#"{"error":"method not allowed"}"#,
             );
